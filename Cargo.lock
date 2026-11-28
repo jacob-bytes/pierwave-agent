@@ -902,7 +902,7 @@ dependencies = [
 [[package]]
 name = "pierwave-common"
 version = "0.18.9"
-source = "git+https://github.com/jacob-bytes/pierwave.git?tag=common-v0.2.0#05cd742802e646d1df27fabd2d4f5ba03b6a2411"
+source = "git+https://github.com/jacob-bytes/pierwave.git?tag=common-v0.2.1#329d460fe6d48852bf672b8a980a59d4b750f9d3"
 dependencies = [
  "anyhow",
  "base64",

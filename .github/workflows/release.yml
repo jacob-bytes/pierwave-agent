@@ -38,6 +38,21 @@ jobs:
             target
           key: release-${{ matrix.target }}-${{ hashFiles('**/Cargo.lock') }}
 
+      - name: Check signing key
+        env:
+          KEY: ${{ secrets.PIERWAVE_RELEASE_SIGNING_KEY }}
+        run: |
+          if [ -z "$KEY" ]; then
+            echo "::error::未设置 PIERWAVE_RELEASE_SIGNING_KEY，拒绝发布无签名产物"
+            exit 1
+          fi
+          compact=$(printf '%s' "$KEY" | tr -d '[:space:]')
+          bytes=$(printf '%s' "$compact" | base64 -d 2>/dev/null | wc -c | tr -d ' ')
+          if [ "$bytes" != "32" ]; then
+            echo "::error::私钥应为 32 字节（base64 44 字符），当前 $bytes 字节"
+            exit 1
+          fi
+
       - name: Build
         run: cross build --release --locked --target ${{ matrix.target }} -p pierwave-agent
 
