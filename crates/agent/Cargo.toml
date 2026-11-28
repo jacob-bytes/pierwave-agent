@@ -1,0 +1,53 @@
+[package]
+name = "pierwave-agent"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "PierWave 节点 Agent：把主控下发的期望状态收敛到本机"
+repository = "https://github.com/jacob-bytes/pierwave-agent"
+
+[[bin]]
+name = "pierwave-agent"
+path = "src/main.rs"
+
+# 发布流程用同一份 common 代码给 SHA256SUMS 签名，不再借道主控二进制。
+[[bin]]
+name = "pierwave-sign"
+path = "src/bin/sign_release.rs"
+
+[dependencies]
+# 协议与通用工具都按 tag 固定，主控仓库的改动不会悄悄进入本仓构建。
+pierwave-common = { git = "https://github.com/jacob-bytes/pierwave.git", tag = "common-v0.1.0" }
+pierwave-proto = { git = "https://github.com/jacob-bytes/pierwave.git", tag = "proto-v0.1.0" }
+anyhow = "1"
+tokio = { version = "1", features = ["full"] }
+tokio-tungstenite = "0.24"
+# nft spawn 的重试判定：EAGAIN / EINTR / EMFILE / ENFILE 的 errno 只有 libc
+# 能跨平台给出（Linux 与 macOS 的 EAGAIN 数值不同）。
+libc = "0.2"
+tower-http = { version = "0.6", features = ["fs", "trace", "cors", "compression-gzip"] }
+if-addrs = "0.13"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+toml = "0.8"
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+uuid = { version = "1", features = ["v4", "v7", "serde"] }
+futures-util = "0.3"
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12", "logging"] }
+tokio-rustls = { version = "0.26", default-features = false, features = ["ring", "tls12"] }
+webpki-roots = "1"
+hmac = "0.12"
+sha2 = "0.10"
+base64 = "0.22"
+snow = "0.9"
+quinn = { version = "0.11", default-features = false, features = [
+    "runtime-tokio",
+    "rustls-ring",
+    "log",
+] }
+rcgen = { version = "0.14", default-features = false, features = ["ring"] }
+
+[dev-dependencies]
+ed25519-dalek = { version = "2", features = ["rand_core"] }
+hex = "0.4"

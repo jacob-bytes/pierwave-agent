@@ -1,0 +1,15 @@
+[workspace]
+resolver = "2"
+members = ["crates/agent"]
+
+[workspace.package]
+version = "0.19.0"
+edition = "2021"
+license = "MIT"
+
+[profile.dev]
+debug = 1
+
+[profile.release]
+lto = "thin"
+strip = true

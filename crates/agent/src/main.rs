@@ -1,0 +1,2889 @@
+mod config;
+mod forward;
+mod network;
+mod nftables;
+mod probe;
+mod proxy_protocol;
+mod realm;
+mod selector;
+mod system_info;
+mod tc;
+mod tls_probe;
+mod traffic;
+mod tunnel;
+mod udp;
+mod upgrade;
+
+use std::path::{Path, PathBuf};
+use std::process::Output;
+use std::sync::atomic::{AtomicI64, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+
+use anyhow::{bail, Context, Result};
+use futures_util::{SinkExt, StreamExt};
+use pierwave_common::fs_security;
+use pierwave_proto::{
+    AgentHello, AgentMessage, AgentUpgradePlan, ApplyResult, DesiredForward, DesiredState,
+    ForwardEngine, ForwardStatus, Heartbeat, MasterMessage, NetworkInterface, TrafficReport,
+    PROTOCOL_VERSION,
+};
+use tokio_tungstenite::tungstenite::Message;
+
+use crate::config::{allow_insecure_from_env, Config};
+use crate::traffic::TrafficSampler;
+
+const AGENT_VERSION: &str = env!("CARGO_PKG_VERSION");
+
+/// 校验失败时回传主控的输出上限
+const ERROR_OUTPUT_LIMIT: usize = 2048;
+/// 默认备份后缀；配置里留空也退回这个值
+const DEFAULT_BACKUP_SUFFIX: &str = ".bak";
+
+/// 本进程已成功应用的配置版本；跨重连保留，重启后归零（会重新收敛一次）。
+static APPLIED_VERSION: AtomicI64 = AtomicI64::new(0);
+
+/// 进程级不变的身份与系统信息，跨重连保留。
+///
+/// 打包成一个结构体送给 `run_once`，避免参数列表继续膨胀（clippy 上限 7 个）。
+struct AgentContext {
+    boot_id: String,
+    system_info: system_info::SystemInfo,
+}
+
+/// 一次收敛的结果；`upgraded` 表示新二进制已替换、需要当前进程退场。
+struct ApplyOutcome {
+    result: ApplyResult,
+    upgraded: bool,
+}
+
+/// 两个转发引擎的收敛集合。
+///
+/// 期望态里每条规则自带 `engine`，这里按引擎分流：`native` 交给原有的
+/// [`forward::ForwardSupervisor`]（监听行为一字未改），`realm` 交给
+/// [`realm::RealmSupervisor`]（一份配置 + 一个受管子进程），`nftables` 交给
+/// [`nftables::NftablesSupervisor`]（内核 DNAT，不开用户态 socket）。
+///
+/// 三者共享同一份端口冲突校验（主控侧保证同一个端口只会有一条规则），
+/// 所以这里可以放心让它们各自处理自己的端口。
+struct ForwardEngines {
+    native: forward::ForwardSupervisor,
+    realm: realm::RealmSupervisor,
+    nftables: nftables::NftablesSupervisor,
+    tunnel: tunnel::TunnelSupervisor,
+}
+
+impl ForwardEngines {
+    fn new(cfg: &Config) -> Self {
+        let mut realm = realm::RealmSupervisor::new(
+            cfg.realm_bin.clone(),
+            cfg.state_dir.clone(),
+            cfg.forward_bind.clone(),
+        );
+        realm.set_log_level(&cfg.realm_log_level);
+        Self {
+            native: forward::ForwardSupervisor::new(cfg.forward_bind.clone()),
+            realm,
+            nftables: nftables::NftablesSupervisor::new(
+                cfg.nft_bin.clone(),
+                cfg.state_dir.clone(),
+                cfg.forward_bind.clone(),
+            ),
+            tunnel: tunnel::TunnelSupervisor::new(),
+        }
+    }
+
+    /// 先撤/建 nftables 表，再对齐 native、realm，最后给 native 一次重试机会。
+    ///
+    /// 引擎切换（同一条规则 native ↔ realm）时端口会短暂被另一边占着：
+    /// native 的 apply 是幂等的，只重试绑定失败的规则，再跑一次就能在
+    /// realm 释放端口后立刻恢复，不必等下一轮期望态。
+    /// nftables 不占用端口；先处理它能保证 native 重新绑定时旧 DNAT 已撤掉。
+    async fn apply(&mut self, desired: &[DesiredForward]) {
+        let by_engine = |engine: ForwardEngine| -> Vec<DesiredForward> {
+            desired
+                .iter()
+                .filter(|spec| spec.engine == engine)
+                .cloned()
+                .collect()
+        };
+        let nftables = by_engine(ForwardEngine::Nftables);
+        let native = by_engine(ForwardEngine::Native);
+        let realm = by_engine(ForwardEngine::Realm);
+        let tunnel = by_engine(ForwardEngine::Tunnel);
+        self.nftables.apply(&nftables).await;
+        self.native.apply(&native).await;
+        self.realm.apply(&realm).await;
+        self.tunnel.apply(&tunnel).await;
+        // 引擎切换时旧引擎可能还占着端口；native 的 apply 幂等，
+        // 再跑一次就能在端口释放后立刻恢复。
+        self.native.apply(&native).await;
+    }
+
+    /// 心跳周期对账：realm 子进程 / tunnel 端点退出后不必等主控重新下发期望态。
+    ///
+    /// 顺序固定 realm → tunnel，两者互不阻塞：任一引擎本轮失败只会写日志和
+    /// 自己的状态，不会让另一个引擎跳过对账。
+    ///
+    /// native 监听没有「子进程」这一层，崩溃不存在；绑定失败的规则仍由
+    /// 下一次 apply / 重连补发重试。
+    async fn reconcile(&mut self) {
+        self.nftables.reconcile().await;
+        self.realm.ensure_running().await;
+        self.tunnel.reconcile().await;
+    }
+
+    /// 本机 nftables 是否可用（心跳上报；旧 Agent 没有这个字段）。
+    ///
+    /// 探测本身是异步 + 2s 超时 + 60s 缓存：`reconcile()` 刚测过就命中缓存，
+    /// 不会在心跳任务里 spawn 子进程。
+    async fn nftables_available(&mut self) -> bool {
+        self.nftables.available().await
+    }
+
+    /// 退出信号清理 nftables 表用；nft 规则不会随进程退出自动消失。
+    fn nftables_cleanup(&self) -> nftables::NftablesCleanup {
+        self.nftables.cleanup_handle()
+    }
+
+    /// 本机 realm 是否支持 transport（心跳上报；按二进制缓存，换二进制会重测）。
+    ///
+    /// 探测失败（超时 / 起不来 / 非零退出）是**未知**，上报 `null`：不能折叠成
+    /// `false`，否则主控会把「暂时探测不到」当成「realm 不支持 transport」，
+    /// 高负载时误伤整条加密链。
+    async fn realm_transport(&mut self) -> Option<bool> {
+        self.realm.transport_capability().await.as_known()
+    }
+
+    /// 心跳用的状态快照：两个引擎各读自己的句柄，不会互相覆盖。
+    fn status_snapshot(&self) -> Vec<ForwardStatus> {
+        let mut statuses = self.native.status_handle().snapshot();
+        statuses.extend(self.realm.status_handle().snapshot());
+        statuses.extend(self.nftables.status_handle().snapshot());
+        statuses.extend(self.tunnel.status_handle().snapshot());
+        statuses
+    }
+}
+
+fn should_apply(incoming: i64, applied: i64) -> bool {
+    incoming > applied
+}
+
+#[tokio::main]
+async fn main() -> Result<()> {
+    if std::env::args().any(|arg| arg == "--version" || arg == "-V") {
+        println!("{}", env!("CARGO_PKG_VERSION"));
+        return Ok(());
+    }
+
+    // 看门狗 helper 入口：必须在读配置之前处理。新版本如果连配置都读不了，
+    // `--rollback-check` 仍然要能把旧二进制换回去。
+    if let Some((ok_marker, backup, restart_command)) = rollback_args() {
+        init_tracing();
+        let outcome = match restart_command.as_deref() {
+            Some(command) => upgrade::rollback_check_with(&ok_marker, &backup, command),
+            None => upgrade::rollback_check(&ok_marker, &backup),
+        };
+        match outcome {
+            Ok(outcome) => {
+                tracing::info!(?outcome, "rollback check finished");
+                return Ok(());
+            }
+            Err(e) => {
+                tracing::error!(error = %e, "rollback check failed");
+                return Err(e);
+            }
+        }
+    }
+
+    init_tracing();
+
+    let path = std::env::args()
+        .skip_while(|a| a != "-c")
+        .nth(1)
+        .or_else(|| std::env::var("PIERWAVE_CONFIG").ok())
+        .unwrap_or_else(|| "/etc/pierwave-agent/config.toml".into());
+    let cfg = Config::load(std::path::Path::new(&path))?;
+    // 启动前拒绝「明文 ws:// 连非回环主控」，除非运维显式设置
+    // PIERWAVE_AGENT_ALLOW_INSECURE=1 承担风险。
+    cfg.check_transport_security(allow_insecure_from_env())
+        .with_context(|| format!("配置安全校验未通过：{path}"))?;
+    tracing::info!(%path, master = %cfg.master_url, "agent starting");
+
+    // 启动自检：升级前落下的秘密文件可能是 0644（旧版本按 umask 写），
+    // 这里统一 warn + 收紧，避免同机其它用户读到 token / 私钥 / 配置。
+    harden_existing_secret_files(&cfg, Path::new(&path));
+
+    // 发行版 / 虚拟化在进程生命周期内不会变：只在这里采集一次，心跳只读缓存。
+    // 这样每 15 秒的心跳不会 fork `systemd-detect-virt`。
+    let system_info = system_info::collect();
+    tracing::info!(
+        os_name = system_info.os_name.as_deref().unwrap_or("-"),
+        os_version = system_info.os_version.as_deref().unwrap_or("-"),
+        virt = system_info.virt.as_deref().unwrap_or("-"),
+        "collected system info"
+    );
+
+    // 上次升级是否已经确认成功：成功就清标记；遗留的旧版本 pending 也在这里清理。
+    let current_exe = std::env::current_exe().ok();
+    if let Err(e) = upgrade::startup_check(
+        Path::new(&cfg.upgrade_state_dir),
+        AGENT_VERSION,
+        current_exe.as_deref(),
+        cfg.upgrade_watchdog_secs,
+    ) {
+        tracing::warn!(error = %e, "启动自检失败（继续运行）");
+    }
+
+    // 断线重连：指数退避，上限 60s。
+    // boot_id / 流量 seq / 采样基线都放在重连循环外：进程级身份不变，
+    // 重连后既不会换 id，也不会把已经上报过的累计流量再报一遍。
+    let context = AgentContext {
+        boot_id: uuid::Uuid::new_v4().to_string(),
+        system_info,
+    };
+    let mut sampler = TrafficSampler::new();
+    let mut traffic_seq = 0u64;
+    let mut backoff = 1u64;
+    // 探测任务跨重连常驻：每轮结果写进缓存，心跳只读缓存，不阻塞发送。
+    let probe_cache = probe::spawn(
+        cfg.probe_target.clone(),
+        cfg.probe_timeout_ms,
+        cfg.probe_interval_secs,
+    );
+    // 端口转发监听跨重连常驻：断线时继续服务，重连后主控重放期望态只做空 diff。
+    let mut forward_engines = ForwardEngines::new(&cfg);
+    // nft 表不会随进程退出自动消失：信号处理任务持有清理句柄，优雅退出时删除。
+    let nft_cleanup = forward_engines.nftables_cleanup();
+    // tc 状态跨重连保留：断线期间安全阀仍要能删掉自己的 qdisc，所以单独起一个
+    // 每秒检查一次的看门狗，而不是只在 websocket 的 select 循环里检查。
+    let tc_manager = Arc::new(Mutex::new(tc::TcManager::new(
+        cfg.tc_interface.clone(),
+        PathBuf::from(&cfg.tc_state_path),
+    )));
+    {
+        // 上次进程可能被杀，先收敛残留的 1f00: 并恢复原始根队列。
+        let mut manager = tc_manager
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        manager.recover_startup();
+    }
+    {
+        let manager = tc_manager.clone();
+        tokio::spawn(async move {
+            wait_for_shutdown_signal().await;
+            let mut guard = manager
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            guard.cleanup();
+            nft_cleanup.cleanup();
+            tracing::info!("收到退出信号，已清理节点限速与 nftables 表");
+            std::process::exit(0);
+        });
+    }
+    {
+        let manager = tc_manager.clone();
+        tokio::spawn(async move {
+            let mut tick = tokio::time::interval(Duration::from_secs(1));
+            loop {
+                tick.tick().await;
+                let mut guard = manager
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner());
+                guard.safety_check(Instant::now());
+            }
+        });
+    }
+    loop {
+        match run_once(
+            &cfg,
+            &context,
+            &mut sampler,
+            &mut traffic_seq,
+            &probe_cache,
+            &tc_manager,
+            &mut forward_engines,
+        )
+        .await
+        {
+            Ok(()) => {
+                // 没有 Close 帧的干净 EOF 也要退避：立即重连等于空转。
+                tracing::warn!(
+                    delay_secs = CLEAN_CLOSE_BACKOFF_SECS,
+                    "connection ended without a close frame; reconnecting with backoff"
+                );
+                backoff = 1;
+                tokio::time::sleep(Duration::from_secs(CLEAN_CLOSE_BACKOFF_SECS)).await;
+            }
+            Err(e) => {
+                let delay = reconnect_delay(&e, backoff);
+                tracing::warn!(error = %e, backoff, delay_secs = delay, "connection dropped");
+                tokio::time::sleep(Duration::from_secs(delay)).await;
+                backoff = (backoff * 2).min(60);
+            }
+        }
+    }
+}
+
+/// 等 SIGINT / SIGTERM；收到后由调用方清理 tc 再退出。
+async fn wait_for_shutdown_signal() {
+    #[cfg(unix)]
+    {
+        let mut terminate =
+            match tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate()) {
+                Ok(signal) => Some(signal),
+                Err(error) => {
+                    tracing::warn!(%error, "注册 SIGTERM 失败，只监听 Ctrl-C");
+                    None
+                }
+            };
+        tokio::select! {
+            _ = tokio::signal::ctrl_c() => {}
+            _ = async {
+                match &mut terminate {
+                    Some(signal) => { signal.recv().await; }
+                    None => std::future::pending::<()>().await,
+                }
+            } => {}
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = tokio::signal::ctrl_c().await;
+    }
+}
+
+fn init_tracing() {
+    tracing_subscriber::fmt()
+        .with_env_filter(
+            tracing_subscriber::EnvFilter::try_from_default_env()
+                .unwrap_or_else(|_| "info,pierwave_agent=debug".into()),
+        )
+        .init();
+}
+
+/// 解析 `pierwave-agent --rollback-check <ok-marker> <backup-path> [restart-command]`。
+///
+/// 第三个参数是可选的：升级时的重启命令可能被配置成非默认值，回滚必须用同一条。
+/// 参数不全时直接退 2：这是看门狗调用的内部入口，不能悄悄当成正常启动。
+fn rollback_args() -> Option<(PathBuf, PathBuf, Option<String>)> {
+    let args: Vec<String> = std::env::args().collect();
+    let idx = args.iter().position(|arg| arg == "--rollback-check")?;
+    if idx + 2 >= args.len() {
+        eprintln!(
+            "用法: pierwave-agent --rollback-check <ok-marker> <backup-path> [restart-command]"
+        );
+        std::process::exit(2);
+    }
+    Some((
+        PathBuf::from(&args[idx + 1]),
+        PathBuf::from(&args[idx + 2]),
+        args.get(idx + 3).cloned(),
+    ))
+}
+
+/// 干净关闭（EOF / 普通 Close）后的最小重连退避。
+///
+/// 之前 `Ok(())` 分支直接重连、不 sleep：主控用 Close 关闭连接时 Agent 会立刻
+/// 重新握手，两个共享同一 token 的实例会互相顶替成热循环。
+const CLEAN_CLOSE_BACKOFF_SECS: u64 = 1;
+
+/// 主控 Close(AWAY, 1001)：通常表示「这条连接被同 token 的新连接顶替」，
+/// 用更长的最小退避避免两个实例互相顶替。
+const AWAY_CLOSE_BACKOFF_SECS: u64 = 5;
+const AWAY_CLOSE_CODE: u16 = 1001;
+
+/// 主控主动 Close 时返回的错误；外层重连循环据此选择最小退避。
+#[derive(Debug)]
+struct MasterClosed {
+    code: Option<u16>,
+    reason: String,
+}
+
+impl std::fmt::Display for MasterClosed {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let code = self
+            .code
+            .map(|code| code.to_string())
+            .unwrap_or_else(|| "none".into());
+        if self.reason.is_empty() {
+            write!(f, "master closed the connection (code {code})")
+        } else {
+            write!(
+                f,
+                "master closed the connection (code {code}): {}",
+                self.reason
+            )
+        }
+    }
+}
+
+impl std::error::Error for MasterClosed {}
+
+fn master_closed_error(code: Option<u16>, reason: String) -> anyhow::Error {
+    anyhow::Error::new(MasterClosed { code, reason })
+}
+
+/// 重连前至少等多久（秒）。Close 帧有下限，其它错误沿用指数退避。
+fn reconnect_delay(error: &anyhow::Error, backoff: u64) -> u64 {
+    let floor = match error.downcast_ref::<MasterClosed>() {
+        Some(closed) if closed.code == Some(AWAY_CLOSE_CODE) => AWAY_CLOSE_BACKOFF_SECS,
+        Some(_) => CLEAN_CLOSE_BACKOFF_SECS,
+        None => 0,
+    };
+    backoff.max(floor)
+}
+
+async fn run_once(
+    cfg: &Config,
+    context: &AgentContext,
+    sampler: &mut TrafficSampler,
+    traffic_seq: &mut u64,
+    probe_cache: &probe::ProbeCache,
+    tc_manager: &Arc<Mutex<tc::TcManager>>,
+    forwards: &mut ForwardEngines,
+) -> Result<()> {
+    let boot_id = &context.boot_id;
+    let system_info = &context.system_info;
+    let url = cfg.ws_url();
+    let (mut ws, _) = tokio_tungstenite::connect_async(&url)
+        .await
+        .with_context(|| format!("连接主控失败: {url}"))?;
+
+    let hello = AgentMessage::Hello(AgentHello {
+        token: cfg.token.clone(),
+        hostname: hostname(),
+        agent_version: AGENT_VERSION.into(),
+        xray_mode: cfg.xray_mode.clone(),
+        capabilities: vec!["xray".into(), "nginx".into()],
+    });
+    ws.send(Message::Text(serde_json::to_string(&hello)?))
+        .await?;
+
+    let mut heartbeat = tokio::time::interval(Duration::from_secs(15));
+    let traffic_interval = cfg.stats_interval_secs.max(1);
+    let mut traffic = tokio::time::interval(Duration::from_secs(traffic_interval));
+    let uptime_start = std::time::Instant::now();
+    let mut seq = 0u64;
+
+    loop {
+        tokio::select! {
+            incoming = ws.next() => {
+                let Some(frame) = incoming else { return Ok(()) };
+                let frame = frame?;
+                // 主控主动 Close（顶替 / 重置 token / 补发失败）：识别出来走
+                // 带下限的重连退避，不能像 Ping/Pong 一样 continue。
+                if let Message::Close(frame) = &frame {
+                    let code = frame.as_ref().map(|frame| u16::from(frame.code));
+                    let reason = frame
+                        .as_ref()
+                        .map(|frame| frame.reason.to_string())
+                        .unwrap_or_default();
+                    tracing::warn!(?code, %reason, "master closed the connection");
+                    return Err(master_closed_error(code, reason));
+                }
+                let Message::Text(text) = frame else { continue };
+                // 任何主控消息都证明链路还活着，刷新 tc 安全阀。
+                tc_manager
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner())
+                    .mark_contact(Instant::now());
+                match serde_json::from_str::<MasterMessage>(&text) {
+                    Ok(MasterMessage::Ack(ack)) => {
+                        tracing::info!(server_id = %ack.server_id, config_version = ack.config_version,
+                            protocol = ack.protocol_version, "registered");
+                        // 升级后的新进程只有「连上主控 + 收到 Ack」才算成功；
+                        // 看门狗看到 upgrade-ok 就不会回滚。
+                        let watchdog_unit = if cfg.upgrade_watchdog_secs > 0
+                            && !cfg.upgrade_systemd_run.trim().is_empty()
+                        {
+                            Some(upgrade::DEFAULT_WATCHDOG_UNIT)
+                        } else {
+                            None
+                        };
+                        match upgrade::confirm_upgrade(
+                            Path::new(&cfg.upgrade_state_dir),
+                            watchdog_unit,
+                        ) {
+                            Ok(true) => tracing::info!("agent upgrade confirmed by master ack"),
+                            Ok(false) => {}
+                            Err(e) => tracing::error!(
+                                error = %e,
+                                "写入 upgrade-ok 失败，看门狗可能回滚本次升级"
+                            ),
+                        }
+                    }
+                    Ok(MasterMessage::Desired(state)) => {
+                        let applied = APPLIED_VERSION.load(Ordering::Relaxed);
+                        let outcome = if should_apply(state.version, applied) {
+                            let outcome = apply_state(&state, cfg, forwards).await;
+                            if outcome.result.ok {
+                                APPLIED_VERSION.store(state.version, Ordering::Relaxed);
+                            }
+                            outcome
+                        } else {
+                            tracing::info!(
+                                version = state.version,
+                                applied,
+                                "desired state already applied, skipping restart"
+                            );
+                            // 转发与 xray 版本无关：版本重放时也重新对齐一次。
+                            // supervisor 内部做 diff，同一份列表不会重建监听，
+                            // 但绑定失败的规则会借机重试（端口可能刚被释放）。
+                            forwards.apply(&state.forwards).await;
+                            ApplyOutcome {
+                                result: ApplyResult { version: state.version, ok: true, error: None },
+                                upgraded: false,
+                            }
+                        };
+                        // tc 是独立于 xray 的收敛项：即使版本没变（重连补发同一版），
+                        // 也要重新对齐——安全阀可能刚在断线期间拆过规则。
+                        // 失败只 warn，绝不影响上面的 xray 配置应用。
+                        if !outcome.upgraded {
+                            if let Err(error) = tc_manager
+                                .lock()
+                                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                                .apply(&state.nodes, Instant::now())
+                            {
+                                tracing::warn!(
+                                    error = %error,
+                                    "应用节点限速失败（不影响 xray 配置）"
+                                );
+                            }
+                        }
+                        // 新二进制已替换、重启命令已执行：当前进程必须退场，
+                        // 让 systemd 拉起新版本（也避免旧进程和新进程同时在线）。
+                        if outcome.upgraded {
+                            // 升级退出前拆掉自己的 qdisc：新进程拉起前如果失败，
+                            // 没有 Agent 的安全阀兜底，限速规则会永久残留。
+                            tc_manager
+                                .lock()
+                                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                                .cleanup();
+                            tracing::info!("agent upgraded; exiting current process");
+                            std::process::exit(0);
+                        }
+                        let msg = AgentMessage::ApplyResult(outcome.result);
+                        ws.send(Message::Text(serde_json::to_string(&msg)?)).await?;
+                    }
+                    Ok(MasterMessage::Error { message }) => {
+                        tracing::error!(%message, "master rejected agent");
+                        anyhow::bail!("master rejected agent: {message}");
+                    }
+                    Ok(MasterMessage::Ping) => {
+                        let realm_transport = forwards.realm_transport().await;
+                        let forwards = forwards.status_snapshot();
+                        let (net_rx_bytes, net_tx_bytes, net_at) = net_heartbeat_fields();
+                        let fallback = serde_json::json!({
+                            "type": "heartbeat",
+                            "seq": 0,
+                            "uptime_secs": 0,
+                            "load1": 0.0,
+                            "mem_used": 0,
+                            "mem_total": 0,
+                            "disk_used": 0,
+                            "disk_total": 0,
+                            "xray_running": false,
+                            "nginx_running": false,
+                            "agent_version": env!("CARGO_PKG_VERSION"),
+                            "arch": std::env::consts::ARCH,
+                            "os_name": system_info.os_name,
+                            "os_version": system_info.os_version,
+                            "virt": system_info.virt,
+                            "realm_available": realm::is_available(Path::new(&cfg.realm_bin)),
+                            "realm_transport": realm_transport,
+                            "latency_ms": probe_cache.load(),
+                            "forwards": forwards,
+                            "interfaces": network::collect_or_warn(),
+                            "interfaces_reported": true,
+                            "net_rx_bytes": net_rx_bytes,
+                            "net_tx_bytes": net_tx_bytes,
+                            "net_at": net_at,
+                        });
+                        ws.send(Message::Text(fallback.to_string())).await.ok();
+                    }
+                    Err(e) => tracing::warn!(error = %e, "unknown master message"),
+                }
+            }
+            _ = heartbeat.tick() => {
+                // 先做一次轻量对账：realm 崩溃时最多一个心跳周期就恢复。
+                forwards.reconcile().await;
+                seq += 1;
+                let realm_transport = forwards.realm_transport().await;
+                let nftables_available = forwards.nftables_available().await;
+                let interfaces = network::collect_or_warn();
+                let hb = AgentMessage::Heartbeat(sample_heartbeat(
+                    seq,
+                    uptime_start.elapsed().as_secs(),
+                    probe_cache.load(),
+                    forwards.status_snapshot(),
+                    system_info,
+                    interfaces,
+                    EngineCapabilities {
+                        realm_available: realm::is_available(Path::new(&cfg.realm_bin)),
+                        realm_transport,
+                        nftables_available,
+                        tunnel_available: true,
+                    },
+                ));
+                ws.send(Message::Text(serde_json::to_string(&hb)?)).await?;
+                tc_manager
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner())
+                    .mark_contact(Instant::now());
+            }
+            _ = traffic.tick() => {
+                match sampler.sample(&cfg.stats_query_command) {
+                    Ok(sample) => {
+                        if sample.reset {
+                            tracing::warn!(
+                                "Xray 计数器归零（可能已重启），本轮按当前计数全量上报"
+                            );
+                        }
+                        if !sample.deltas.is_empty() {
+                            *traffic_seq += 1;
+                            let uplink: u64 = sample.deltas.iter().map(|delta| delta.uplink).sum();
+                            let downlink: u64 =
+                                sample.deltas.iter().map(|delta| delta.downlink).sum();
+                            tracing::debug!(
+                                seq = *traffic_seq,
+                                users = sample.deltas.len(),
+                                uplink,
+                                downlink,
+                                "上报流量增量"
+                            );
+                            let report = TrafficReport {
+                                seq: *traffic_seq,
+                                boot_id: boot_id.to_string(),
+                                deltas: sample.deltas,
+                            };
+                            ws.send(Message::Text(serde_json::to_string(
+                                &AgentMessage::Traffic(report),
+                            )?))
+                            .await?;
+                        }
+                    }
+                    // 失败不 panic、也不回滚基线：下一轮从上一份成功快照继续算增量。
+                    Err(e) => tracing::warn!(error = %e, "采集 Xray 流量失败，跳过本轮"),
+                }
+            }
+        }
+    }
+}
+
+/// 收敛到期望态：受管文件 → 转发监听 → xray 配置。
+///
+/// 顺序不能反：证书/私钥必须先落盘，realm（以及随后的 xray）重启时新路径
+/// 才已经存在；反过来会让 realm 拿着不存在的文件路径进入崩溃循环。
+/// `apply_files` 失败时整轮直接失败，**不碰任何正在跑的监听/子进程**：
+/// 旧 realm 继续用旧证书服务，链路不中断。
+/// 转发监听本身仍与 xray 成败无关，单条绑定失败只体现在 `ForwardStatus` 里。
+async fn apply_state(
+    state: &DesiredState,
+    cfg: &Config,
+    forwards: &mut ForwardEngines,
+) -> ApplyOutcome {
+    if let Err(e) = apply_files(state, cfg) {
+        match e.downcast_ref::<ApplyFilesError>() {
+            Some(failure) => tracing::error!(
+                version = state.version,
+                stage = failure.stage.label(),
+                committed = failure.committed.len(),
+                total = failure.total,
+                partial = failure.partial(),
+                error = %e,
+                "apply files failed"
+            ),
+            None => tracing::error!(version = state.version, error = %e, "apply files failed"),
+        }
+        return ApplyOutcome {
+            result: ApplyResult {
+                version: state.version,
+                ok: false,
+                error: Some(e.to_string()),
+            },
+            upgraded: false,
+        };
+    }
+    forwards.apply(&state.forwards).await;
+    let backup_suffix = match cfg.backup_suffix.as_deref() {
+        Some(s) if !s.is_empty() => s,
+        _ => DEFAULT_BACKUP_SUFFIX,
+    };
+    let result = (|| {
+        let content = serde_json::to_vec_pretty(&state.xray).context("序列化 xray 配置失败")?;
+        apply_xray_atomic(
+            Path::new(&cfg.xray_config_path),
+            &content,
+            &cfg.xray_test_command,
+            backup_suffix,
+            &cfg.restart_command,
+        )
+    })();
+    if let Err(e) = result {
+        tracing::error!(version = state.version, error = %e, "apply failed");
+        return ApplyOutcome {
+            result: ApplyResult {
+                version: state.version,
+                ok: false,
+                error: Some(e.to_string()),
+            },
+            upgraded: false,
+        };
+    }
+    tracing::info!(version = state.version, "desired state applied");
+
+    // 配置成功之后才尝试升级：升级会重启进程，不能把没落盘的配置带过去。
+    if let Some(plan) = &state.agent_upgrade {
+        match run_agent_upgrade(plan, cfg).await {
+            Ok(upgrade::UpgradeOutcome::Noop) => {}
+            Ok(upgrade::UpgradeOutcome::Upgraded { version }) => {
+                tracing::info!(%version, "agent upgrade applied");
+                return ApplyOutcome {
+                    result: ApplyResult {
+                        version: state.version,
+                        ok: true,
+                        error: None,
+                    },
+                    upgraded: true,
+                };
+            }
+            Err(e) => {
+                tracing::error!(version = %plan.version, error = %e, "agent upgrade failed");
+                return ApplyOutcome {
+                    result: ApplyResult {
+                        version: state.version,
+                        ok: false,
+                        error: Some(format!("Agent 升级失败: {e:#}")),
+                    },
+                    upgraded: false,
+                };
+            }
+        }
+    }
+
+    ApplyOutcome {
+        result: ApplyResult {
+            version: state.version,
+            ok: true,
+            error: None,
+        },
+        upgraded: false,
+    }
+}
+
+async fn run_agent_upgrade(
+    plan: &AgentUpgradePlan,
+    cfg: &Config,
+) -> Result<upgrade::UpgradeOutcome> {
+    let current_exe = std::env::current_exe().context("无法确定 Agent 可执行文件路径")?;
+    let watchdog = if cfg.upgrade_watchdog_secs == 0 || cfg.upgrade_systemd_run.trim().is_empty() {
+        None
+    } else {
+        Some(upgrade::WatchdogConfig {
+            program: cfg.upgrade_systemd_run.clone(),
+            unit: upgrade::DEFAULT_WATCHDOG_UNIT.into(),
+            delay_secs: cfg.upgrade_watchdog_secs,
+        })
+    };
+    let ctx = upgrade::UpgradeContext {
+        current_version: AGENT_VERSION.into(),
+        current_exe,
+        state_dir: PathBuf::from(&cfg.upgrade_state_dir),
+        restart_command: cfg.upgrade_restart_command.clone(),
+        public_key: pierwave_common::release::embedded_public_key().to_string(),
+        watchdog,
+    };
+    upgrade::run(
+        plan,
+        &ctx,
+        &upgrade::HttpDownloader::bearer(cfg.token.clone()),
+    )
+    .await
+}
+
+/// 启动时收紧已存在的秘密文件：config.toml（含 token）、xray 配置及其备份、
+/// realm.toml、nftables 脚本，以及 state_dir 本身。
+///
+/// 失败只 `warn`：文件可能不存在（首次启动）、或被只读挂载保护；收紧失败
+/// 不应该让 Agent 起不来，但必须留下日志让管理员知道。
+fn harden_existing_secret_files(cfg: &Config, config_path: &Path) {
+    let backup_suffix = match cfg.backup_suffix.as_deref() {
+        Some(suffix) if !suffix.is_empty() => suffix,
+        _ => DEFAULT_BACKUP_SUFFIX,
+    };
+    let xray_config = Path::new(&cfg.xray_config_path);
+    let state_dir = Path::new(&cfg.state_dir);
+    let paths = [
+        config_path.to_path_buf(),
+        xray_config.to_path_buf(),
+        with_suffix(xray_config, backup_suffix),
+        state_dir.join(realm::CONFIG_FILE_NAME),
+        state_dir.join(nftables::SCRIPT_FILE_NAME),
+    ];
+    for path in paths {
+        if let Err(error) = fs_security::ensure_private_file(&path) {
+            tracing::warn!(
+                path = %path.display(),
+                %error,
+                "收紧文件权限失败（继续运行）"
+            );
+        }
+    }
+    if let Err(error) = fs_security::ensure_private_dir(state_dir) {
+        tracing::warn!(
+            path = %state_dir.display(),
+            %error,
+            "收紧状态目录权限失败（继续运行）"
+        );
+    }
+}
+
+/// 受管文件允许落盘的固定根目录（主控下发的证书 / 隧道材料都在这两处）。
+const XRAY_CONFIG_ROOT: &str = "/usr/local/etc/xray";
+const PIERWAVE_CONFIG_ROOT: &str = "/usr/local/etc/pierwave";
+
+/// 受管文件允许的根目录：两个固定目录 + Agent 的 state_dir。
+///
+/// `state_dir` 为空或不是绝对路径时回退到内置默认目录并写日志：白名单不能
+/// 因为一条配置写成 `state_dir = ""` 就退化成「任意路径可写」。
+fn allowed_file_roots(cfg: &Config) -> Vec<PathBuf> {
+    let mut roots = vec![
+        PathBuf::from(XRAY_CONFIG_ROOT),
+        PathBuf::from(PIERWAVE_CONFIG_ROOT),
+    ];
+    let configured = cfg.state_dir.trim();
+    let state_dir = if configured.is_empty() {
+        tracing::warn!(
+            default = config::DEFAULT_STATE_DIR,
+            "state_dir 为空，受管文件白名单回退到默认目录 / state_dir is empty; falling back to the default directory"
+        );
+        PathBuf::from(config::DEFAULT_STATE_DIR)
+    } else {
+        match normalize_absolute_path(Path::new(configured)) {
+            Some(path) => path,
+            None => {
+                tracing::warn!(
+                    configured,
+                    default = config::DEFAULT_STATE_DIR,
+                    "state_dir 必须是绝对路径且不能包含 `..`，白名单回退到默认目录 / state_dir must be an absolute path without `..`; falling back to the default directory"
+                );
+                PathBuf::from(config::DEFAULT_STATE_DIR)
+            }
+        }
+    };
+    roots.push(state_dir);
+    roots
+}
+
+/// 词法规范化：只保留根与普通组件，拒绝 `..`（不做 IO，不跟随符号链接）。
+fn normalize_absolute_path(path: &Path) -> Option<PathBuf> {
+    if !path.is_absolute() {
+        return None;
+    }
+    let mut normalized = PathBuf::new();
+    for component in path.components() {
+        match component {
+            std::path::Component::RootDir => normalized.push(Path::new("/")),
+            std::path::Component::Normal(part) => normalized.push(part),
+            std::path::Component::CurDir => {}
+            std::path::Component::ParentDir | std::path::Component::Prefix(_) => return None,
+        }
+    }
+    normalized.is_absolute().then_some(normalized)
+}
+
+/// `.key` / `privkey.pem` / 名字里带 private/secret 的一律按私钥处理。
+fn looks_like_private_key(path: &Path) -> bool {
+    let Some(name) = path.file_name().and_then(|name| name.to_str()) else {
+        return false;
+    };
+    let name = name.to_ascii_lowercase();
+    // `*.key` / `privkey.pem` / `private-*`，以及 OpenSSH 的 `id_rsa` / `id_ed25519`。
+    name.contains("key")
+        || name.contains("private")
+        || name.contains("secret")
+        || name.starts_with("id_")
+}
+
+/// 校验单条受管文件路径，返回规范化后的落盘路径。
+///
+/// 规则：绝对路径、无 `..`、不以 `/` 结尾、规范化后位于某个允许根目录内；
+/// 私钥类文件的 mode 必须不宽于 0600（无 group/other 位、无可执行位）。
+fn validate_managed_file(file: &pierwave_proto::ManagedFile, roots: &[PathBuf]) -> Result<PathBuf> {
+    let raw = file.path.as_str();
+    if raw.is_empty() {
+        bail!("受管文件路径为空 / managed file path is empty");
+    }
+    let path = Path::new(raw);
+    if !path.is_absolute() {
+        bail!("受管文件路径必须是绝对路径 / managed file path must be an absolute path: {raw}");
+    }
+    if raw.ends_with('/') {
+        bail!("受管文件路径不能以 / 结尾 / managed file path must not end with /: {raw}");
+    }
+    if path
+        .components()
+        .any(|component| matches!(component, std::path::Component::ParentDir))
+    {
+        bail!("受管文件路径不能包含 `..` / managed file path must not contain `..`: {raw}");
+    }
+    let Some(normalized) = normalize_absolute_path(path) else {
+        bail!("受管文件路径不合法 / invalid managed file path: {raw}");
+    };
+    if !roots.iter().any(|root| normalized.starts_with(root)) {
+        let allowed = roots
+            .iter()
+            .map(|root| root.display().to_string())
+            .collect::<Vec<_>>()
+            .join(", ");
+        bail!(
+            "受管文件路径不在允许的目录内 / managed file path is outside the allowed roots: {raw}（允许 / allowed: {allowed}）"
+        );
+    }
+    if looks_like_private_key(&normalized) {
+        // mode == 0（旧主控没给）按 0600 处理，保持与 write_file_with_mode 一致。
+        let mode = if file.mode == 0 { 0o600 } else { file.mode };
+        if mode & 0o7777 & !0o600 != 0 {
+            bail!(
+                "私钥文件权限过宽，必须不宽于 0600 / private key mode is too permissive, must be 0600 or stricter: {raw}（mode {mode:04o}）"
+            );
+        }
+    }
+    Ok(normalized)
+}
+
+/// 受管文件落盘失败所处的阶段，用于排障。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ApplyFilesStage {
+    /// 写临时文件阶段：还没有任何线上文件被替换。
+    Prepare,
+    /// rename 提交阶段：失败点之前的文件可能已经生效。
+    Commit,
+}
+
+impl ApplyFilesStage {
+    fn label(self) -> &'static str {
+        match self {
+            Self::Prepare => "写临时文件 / write-temp",
+            Self::Commit => "提交 rename / commit",
+        }
+    }
+}
+
+/// 受管文件应用失败：带阶段与已提交清单，调用方据此区分「全失败」与「部分成功」。
+///
+/// 错误文本里带稳定的机器可读标记（`[agent.apply_files.partial]` /
+/// `[agent.apply_files.write_failed]` / `[agent.apply_files.commit_failed]`），
+/// 因为 [`ApplyResult`] 只能回传字符串，主控侧靠标记与已生效路径列表判断。
+#[derive(Debug)]
+struct ApplyFilesError {
+    stage: ApplyFilesStage,
+    /// 已经 rename 成功、对线上生效的目标文件（按提交顺序）。
+    committed: Vec<PathBuf>,
+    /// 本轮期望落盘的文件总数。
+    total: usize,
+    cause: anyhow::Error,
+}
+
+impl ApplyFilesError {
+    /// 提交阶段失败且至少有一个文件已生效：这是「部分成功」，不是「全失败」。
+    fn partial(&self) -> bool {
+        self.stage == ApplyFilesStage::Commit && !self.committed.is_empty()
+    }
+}
+
+impl std::fmt::Display for ApplyFilesError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let stage = self.stage.label();
+        if self.partial() {
+            let committed = self
+                .committed
+                .iter()
+                .map(|path| path.display().to_string())
+                .collect::<Vec<_>>()
+                .join(", ");
+            write!(
+                f,
+                "[agent.apply_files.partial] 受管文件部分生效（partial success），阶段: {stage}；\
+                 已生效 {}/{}: {committed}；其余文件未生效、临时文件已清理；失败原因: {:#}",
+                self.committed.len(),
+                self.total,
+                self.cause
+            )
+        } else {
+            let code = match self.stage {
+                ApplyFilesStage::Prepare => "write_failed",
+                ApplyFilesStage::Commit => "commit_failed",
+            };
+            write!(
+                f,
+                "[agent.apply_files.{code}] 受管文件应用失败（managed files apply failed），\
+                 阶段: {stage}；没有任何文件生效（no managed file was changed）；失败原因: {:#}",
+                self.cause
+            )
+        }
+    }
+}
+
+impl std::error::Error for ApplyFilesError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        Some(self.cause.as_ref())
+    }
+}
+
+/// 清理临时文件；失败只记日志，避免覆盖真正要返回的错误。
+fn remove_temp_quietly(path: &Path) {
+    if let Err(error) = std::fs::remove_file(path) {
+        if error.kind() != std::io::ErrorKind::NotFound {
+            tracing::warn!(path = %path.display(), %error, "清理临时文件失败（继续返回原始错误）");
+        }
+    }
+}
+
+/// 其它受管文件按两阶段提交落盘，但不参与 xray 校验：
+/// 1. 先校验全部路径（任何一条不合法都整体失败，不动文件系统）；
+/// 2. 逐个写 `.new` 临时文件，全部成功后才进入提交；任一失败删掉全部 `.new`，
+///    线上文件一行都不动；
+/// 3. 逐个 rename 提交；提交阶段失败时，失败点之前的文件已经生效，错误里
+///    明确列出「已生效」清单（部分成功），失败点之后的临时文件全部清理。
+///
+/// 证书与私钥因此不会出现「证书新、私钥旧」的错配：最坏情况是全部旧，或
+/// 在提交阶段极窄的窗口内被报告为部分成功，而不是伪装成整体失败。
+///
+/// 权限必须按 `ManagedFile.mode` 落：证书私钥是 0600，忽略 mode 会按 umask
+/// 写成 0644，同机其它用户就能读到。临时文件按目标 mode 创建，写完再校正
+/// （umask 只会去掉权限位，创建时就不会比目标更宽），最后 fsync + rename。
+fn apply_files(state: &DesiredState, cfg: &Config) -> Result<()> {
+    apply_files_with_roots(state, &allowed_file_roots(cfg))
+}
+
+fn apply_files_with_roots(state: &DesiredState, roots: &[PathBuf]) -> Result<()> {
+    // 先校验全部文件再动手：任何一条不合法都整体失败，不留下半套证书。
+    let targets = state
+        .files
+        .iter()
+        .map(|file| validate_managed_file(file, roots))
+        .collect::<Result<Vec<_>>>()?;
+    let total = targets.len();
+
+    // 阶段一：写全部临时文件。失败时删掉本轮已写的全部 `.new`，线上文件不动。
+    let mut staged: Vec<(PathBuf, PathBuf)> = Vec::with_capacity(total);
+    for (f, path) in state.files.iter().zip(targets) {
+        let tmp = with_suffix(&path, ".new");
+        if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
+            if let Err(e) = std::fs::create_dir_all(parent) {
+                remove_staged_temps(&staged);
+                return Err(ApplyFilesError {
+                    stage: ApplyFilesStage::Prepare,
+                    committed: Vec::new(),
+                    total,
+                    cause: anyhow::Error::new(e)
+                        .context(format!("创建目录失败: {}", parent.display())),
+                }
+                .into());
+            }
+        }
+        if let Err(e) = write_file_with_mode(&tmp, f.content.as_bytes(), f.mode) {
+            // 写一半失败（ENOSPC 等）时不要留下半份临时文件。
+            remove_temp_quietly(&tmp);
+            remove_staged_temps(&staged);
+            return Err(ApplyFilesError {
+                stage: ApplyFilesStage::Prepare,
+                committed: Vec::new(),
+                total,
+                cause: anyhow::Error::new(e)
+                    .context(format!("写入临时文件失败: {}", tmp.display())),
+            }
+            .into());
+        }
+        staged.push((tmp, path));
+    }
+
+    // 阶段二：逐个 rename 提交。失败点之前的文件已生效，如实报告为部分成功。
+    for (index, (tmp, path)) in staged.iter().enumerate() {
+        if let Err(e) = std::fs::rename(tmp, path) {
+            remove_temp_quietly(tmp);
+            remove_staged_temps(&staged[index + 1..]);
+            let committed = staged[..index]
+                .iter()
+                .map(|(_, path)| path.clone())
+                .collect();
+            return Err(ApplyFilesError {
+                stage: ApplyFilesStage::Commit,
+                committed,
+                total,
+                cause: anyhow::anyhow!("替换文件失败（{}）: {e}", path.display()),
+            }
+            .into());
+        }
+    }
+    Ok(())
+}
+
+/// 删除尚未提交的临时文件（失败只告警）。
+fn remove_staged_temps(staged: &[(PathBuf, PathBuf)]) {
+    for (tmp, _) in staged {
+        remove_temp_quietly(tmp);
+    }
+}
+
+/// 按目标权限写文件：创建时就带 mode，写完再精确校正并 fsync。
+///
+/// `mode == 0` 表示主控没给（旧版本协议），按最保守的 0600 处理。
+fn write_file_with_mode(path: &Path, content: &[u8], mode: u32) -> std::io::Result<()> {
+    let mode = if mode == 0 { 0o600 } else { mode };
+    #[cfg(unix)]
+    {
+        use std::io::Write;
+        use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+
+        let mut file = std::fs::OpenOptions::new()
+            .write(true)
+            .create(true)
+            .truncate(true)
+            .mode(mode)
+            .open(path)?;
+        // 创建时的 mode 会被 umask 收窄（例如 077 会把 0644 变 0600）；
+        // 写完后校正到目标值，保证最终权限精确。
+        file.set_permissions(std::fs::Permissions::from_mode(mode))?;
+        file.write_all(content)?;
+        file.sync_all()?;
+        Ok(())
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = mode;
+        std::fs::write(path, content)
+    }
+}
+
+/// 原子应用 xray 配置：
+/// 1. 写 `<path>.new`；2. 校验，失败只删 `.new`、不碰线上文件；
+/// 3. 备份线上文件到 `<path><backup_suffix>`；4. rename 替换；
+/// 5. 重启失败用备份还原；6. 全部成功才返回 Ok。
+fn apply_xray_atomic(
+    path: &Path,
+    content: &[u8],
+    test_command: &str,
+    backup_suffix: &str,
+    restart_command: &str,
+) -> Result<()> {
+    let new_path = with_suffix(path, ".new");
+    if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
+        std::fs::create_dir_all(parent)
+            .with_context(|| format!("创建配置目录失败: {}", parent.display()))?;
+    }
+
+    // a. 新配置写在同目录的 `.new`，保证后续 rename 原子
+    fs_security::write_private_file(&new_path, content)
+        .with_context(|| format!("写入临时配置失败: {}", new_path.display()))?;
+
+    // b. 校验失败：删掉 `.new` 原样返回，线上文件一行都不动
+    if let Err(e) = validate_xray(test_command, &new_path) {
+        let _ = std::fs::remove_file(&new_path);
+        return Err(e);
+    }
+
+    // c. 线上文件存在才备份，内容保持旧版本
+    let backup_path = with_suffix(path, backup_suffix);
+    let has_backup = path.exists();
+    if has_backup {
+        std::fs::copy(path, &backup_path)
+            .with_context(|| format!("备份现有配置失败: {}", backup_path.display()))?;
+        // 旧配置可能是升级前留下的 0644；备份同样含凭据，必须一并收紧。
+        fs_security::ensure_private_file(&backup_path)
+            .with_context(|| format!("收紧配置备份权限失败: {}", backup_path.display()))?;
+    }
+
+    // d. 原子替换
+    if let Err(e) = std::fs::rename(&new_path, path) {
+        let _ = std::fs::remove_file(&new_path);
+        return Err(anyhow::anyhow!("替换配置失败（{}）: {e}", path.display()));
+    }
+    fs_security::ensure_private_file(path)
+        .with_context(|| format!("收紧配置文件权限失败: {}", path.display()))?;
+
+    // e. 重启失败：有备份就还原，原本没有配置则删掉刚写入的文件
+    if let Err(restart_err) = restart_xray(restart_command) {
+        let restore = if has_backup {
+            std::fs::rename(&backup_path, path).map_err(|e| e.to_string())
+        } else {
+            std::fs::remove_file(path).map_err(|e| e.to_string())
+        };
+        return match restore {
+            Ok(()) => Err(anyhow::anyhow!(
+                "重启 xray 失败，已回滚到上一版配置：{restart_err:#}"
+            )),
+            Err(e) => Err(anyhow::anyhow!(
+                "重启 xray 失败，且回滚失败（{e}）：{restart_err:#}"
+            )),
+        };
+    }
+
+    // f. 全部成功
+    Ok(())
+}
+
+/// 把 `.new` 交给 `xray run -test -config` 之类的命令校验；命令与路径分属独立 argv。
+fn validate_xray(command: &str, config: &Path) -> Result<()> {
+    if command.trim().is_empty() {
+        anyhow::bail!("xray_test_command 为空，拒绝应用未校验的配置");
+    }
+    let out = run_program(command, Some(config))?;
+    if out.status.success() {
+        return Ok(());
+    }
+    let detail = command_output(&out);
+    if detail.is_empty() {
+        anyhow::bail!("xray 配置校验失败（{}）", out.status);
+    }
+    anyhow::bail!("xray 配置校验失败（{}）：{}", out.status, detail)
+}
+
+fn restart_xray(command: &str) -> Result<()> {
+    if command.trim().is_empty() {
+        return Ok(());
+    }
+    let out = run_program(command, None)?;
+    if out.status.success() {
+        return Ok(());
+    }
+    let detail = command_output(&out);
+    if detail.is_empty() {
+        anyhow::bail!("`{command}` 执行失败（{}）", out.status);
+    }
+    anyhow::bail!("`{command}` 执行失败（{}）：{}", out.status, detail)
+}
+
+/// 按空白切分命令后直接 exec（不经过 shell），可追加一个独立参数。
+pub(crate) fn run_program(command: &str, extra_arg: Option<&Path>) -> Result<Output> {
+    let mut parts = command.split_whitespace();
+    let Some(program) = parts.next() else {
+        anyhow::bail!("命令为空");
+    };
+    let mut cmd = std::process::Command::new(program);
+    cmd.args(parts);
+    if let Some(arg) = extra_arg {
+        cmd.arg(arg);
+    }
+    cmd.output()
+        .with_context(|| format!("无法执行 `{command}`"))
+}
+
+/// 合并 stdout/stderr，去 ANSI 后截断到 2KB。
+pub(crate) fn command_output(out: &Output) -> String {
+    let mut parts = Vec::new();
+    let stdout = strip_ansi(&String::from_utf8_lossy(&out.stdout));
+    if !stdout.trim().is_empty() {
+        parts.push(format!("标准输出: {}", stdout.trim()));
+    }
+    let stderr = strip_ansi(&String::from_utf8_lossy(&out.stderr));
+    if !stderr.trim().is_empty() {
+        parts.push(format!("标准错误: {}", stderr.trim()));
+    }
+    truncate_output(&parts.join("\n"), ERROR_OUTPUT_LIMIT)
+}
+
+/// 去掉 CSI 转义序列，避免把颜色控制符写进主控日志/前端提示。
+fn strip_ansi(input: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    let mut chars = input.chars().peekable();
+    while let Some(c) = chars.next() {
+        if c != '\u{1b}' {
+            out.push(c);
+            continue;
+        }
+        if chars.peek() == Some(&'[') {
+            chars.next();
+            // CSI 以 @..~ 的最后一个字节结束
+            for c in chars.by_ref() {
+                if ('@'..='~').contains(&c) {
+                    break;
+                }
+            }
+        } else {
+            // 其它转义序列：吞掉紧随的一个字符
+            chars.next();
+        }
+    }
+    out
+}
+
+/// 按 UTF-8 字符边界截断，并注明原始长度。
+fn truncate_output(text: &str, limit: usize) -> String {
+    if text.len() <= limit {
+        return text.to_string();
+    }
+    let mut end = limit;
+    while end > 0 && !text.is_char_boundary(end) {
+        end -= 1;
+    }
+    format!("{}…（已截断，原始输出 {} 字节）", &text[..end], text.len())
+}
+
+/// 在完整文件名后追加后缀（`config.json` → `config.json.new`），不替换扩展名。
+fn with_suffix(path: &Path, suffix: &str) -> PathBuf {
+    let mut name = path.as_os_str().to_os_string();
+    name.push(suffix);
+    PathBuf::from(name)
+}
+
+/// 心跳里三个外部引擎能力，单独打包避免 `sample_heartbeat` 参数继续膨胀。
+#[derive(Debug, Clone, Copy)]
+struct EngineCapabilities {
+    realm_available: bool,
+    realm_transport: Option<bool>,
+    nftables_available: bool,
+    /// P16 隧道引擎是否可用；带 tunnel 模块的 Agent 恒为 true。
+    tunnel_available: bool,
+}
+
+/// 心跳里的网卡累计收发字节 + 采集时刻。
+///
+/// 平台不支持（macOS 无 `/proc/net/dev`）或读取失败时三项都是 `None`：
+/// 心跳照常发，主控显示 `—`，绝不编造 0。`net_at` 与计数器必须同一次采集，
+/// 否则主控算出的速率会被采样间隔误差放大。
+fn net_heartbeat_fields() -> (Option<u64>, Option<u64>, Option<i64>) {
+    match network::collect_net_counters() {
+        Some(counters) => (
+            Some(counters.rx_bytes),
+            Some(counters.tx_bytes),
+            Some(unix_now()),
+        ),
+        None => (None, None, None),
+    }
+}
+
+/// 当前 Unix 秒（采集时刻用）。系统时钟早于 1970 时退回 0。
+fn unix_now() -> i64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|elapsed| elapsed.as_secs() as i64)
+        .unwrap_or(0)
+}
+
+fn sample_heartbeat(
+    seq: u64,
+    uptime_secs: u64,
+    latency_ms: Option<u32>,
+    forwards: Vec<ForwardStatus>,
+    system_info: &system_info::SystemInfo,
+    interfaces: Vec<NetworkInterface>,
+    engines: EngineCapabilities,
+) -> Heartbeat {
+    let (load1, mem_used, mem_total) = read_load_and_mem();
+    let disk = read_disk();
+    let (net_rx_bytes, net_tx_bytes, net_at) = net_heartbeat_fields();
+    Heartbeat {
+        seq,
+        protocol_version: PROTOCOL_VERSION,
+        agent_version: env!("CARGO_PKG_VERSION").to_string(),
+        arch: std::env::consts::ARCH.to_string(),
+        os_name: system_info.os_name.clone(),
+        os_version: system_info.os_version.clone(),
+        virt: system_info.virt.clone(),
+        realm_available: Some(engines.realm_available),
+        realm_transport: engines.realm_transport,
+        nftables_available: Some(engines.nftables_available),
+        tunnel_available: Some(engines.tunnel_available),
+        latency_ms,
+        forwards,
+        interfaces,
+        interfaces_reported: true,
+        net_rx_bytes,
+        net_tx_bytes,
+        net_at,
+        uptime_secs,
+        load1,
+        mem_used,
+        mem_total,
+        disk_used: disk.0,
+        disk_total: disk.1,
+        xray_running: unit_active("xray"),
+        nginx_running: unit_active("nginx"),
+    }
+}
+
+/// 通过 `systemctl is-active` 判断某个 unit 是否在运行。
+///
+/// 单位不存在（没装）时 systemctl 返回非 0，也归为「没在跑」——对面板来说两者
+/// 没有区别，都是「该服务不可用」。
+fn unit_active(unit: &str) -> bool {
+    std::process::Command::new("systemctl")
+        .args(["is-active", unit])
+        .output()
+        .map(|out| out.status.success())
+        .unwrap_or(false)
+}
+
+/// 根分区用量，返回 (已用, 总量)，单位字节。
+///
+/// 用 `df -kP` 而不是引 libc/statvfs：只需要一次系统调用级别的信息，
+/// 不值得为它加一个 unsafe 依赖；`-P` 保证输出是固定的单行格式。
+fn read_disk() -> (u64, u64) {
+    let output = std::process::Command::new("df").args(["-kP", "/"]).output();
+    match output {
+        Ok(out) if out.status.success() => {
+            parse_df(&String::from_utf8_lossy(&out.stdout)).unwrap_or((0, 0))
+        }
+        _ => (0, 0),
+    }
+}
+
+/// 解析 `df -kP` 的输出：取最后一行的第 2、3 列（1K 块），换算成字节。
+fn parse_df(raw: &str) -> Option<(u64, u64)> {
+    let line = raw.lines().rfind(|line| !line.trim().is_empty())?;
+    let fields: Vec<&str> = line.split_whitespace().collect();
+    if fields.len() < 3 {
+        return None;
+    }
+    let total_kb: u64 = fields[1].parse().ok()?;
+    let used_kb: u64 = fields[2].parse().ok()?;
+    Some((used_kb * 1024, total_kb * 1024))
+}
+
+#[cfg(target_os = "linux")]
+fn read_load_and_mem() -> (f32, u64, u64) {
+    let load1 = std::fs::read_to_string("/proc/loadavg")
+        .ok()
+        .and_then(|s| s.split_whitespace().next()?.parse::<f32>().ok())
+        .unwrap_or(0.0);
+    let mem = std::fs::read_to_string("/proc/meminfo").unwrap_or_default();
+    let get = |key: &str| -> u64 {
+        mem.lines()
+            .find(|l| l.starts_with(key))
+            .and_then(|l| l.split_whitespace().nth(1)?.parse::<u64>().ok())
+            .unwrap_or(0)
+            * 1024
+    };
+    let total = get("MemTotal:");
+    (load1, total.saturating_sub(get("MemAvailable:")), total)
+}
+
+#[cfg(not(target_os = "linux"))]
+fn read_load_and_mem() -> (f32, u64, u64) {
+    (0.0, 0, 0)
+}
+
+fn hostname() -> String {
+    std::process::Command::new("hostname")
+        .output()
+        .ok()
+        .and_then(|o| String::from_utf8(o.stdout).ok())
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| "unknown".into())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// 每个用例独立临时目录，Drop 时清理；不引入 tempfile 依赖。
+    struct TempDir(PathBuf);
+
+    impl TempDir {
+        fn new() -> Self {
+            let dir =
+                std::env::temp_dir().join(format!("pierwave-agent-test-{}", uuid::Uuid::new_v4()));
+            std::fs::create_dir_all(&dir).unwrap();
+            Self(dir)
+        }
+
+        fn path(&self) -> &Path {
+            &self.0
+        }
+    }
+
+    impl Drop for TempDir {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    /// 测试用配置：把 state_dir 指向临时目录，从而把它纳入受管文件白名单。
+    fn cfg_with_state_dir(state_dir: &Path) -> Config {
+        let toml = format!(
+            "master_url = \"http://127.0.0.1:8787\"\n\
+             token = \"t\"\n\
+             state_dir = \"{}\"\n",
+            state_dir.display()
+        );
+        toml::from_str(&toml).unwrap()
+    }
+
+    fn caps(
+        realm_bin: &Path,
+        realm_transport: Option<bool>,
+        nftables_available: bool,
+    ) -> EngineCapabilities {
+        EngineCapabilities {
+            realm_available: realm::is_available(realm_bin),
+            realm_transport,
+            nftables_available,
+            tunnel_available: true,
+        }
+    }
+
+    fn read(path: &Path) -> String {
+        std::fs::read_to_string(path).unwrap()
+    }
+
+    #[test]
+    fn parses_df_output() {
+        let sample = "Filesystem 1024-blocks Used Available Capacity Mounted on\n/dev/disk1s1 500000000 125000000 375000000 25% /\n";
+        assert_eq!(
+            parse_df(sample),
+            Some((125_000_000 * 1024, 500_000_000 * 1024))
+        );
+        assert_eq!(parse_df(""), None);
+        assert_eq!(parse_df("只 有 两 列"), None);
+    }
+
+    fn system_info_fixture() -> system_info::SystemInfo {
+        system_info::SystemInfo {
+            os_name: Some("Debian GNU/Linux".into()),
+            os_version: Some("12".into()),
+            virt: Some("kvm".into()),
+        }
+    }
+
+    #[test]
+    fn heartbeat_reports_cpu_arch_and_probe_latency() {
+        let forwards = vec![ForwardStatus {
+            id: "fwd".into(),
+            listening: true,
+            error: String::new(),
+            target_ok: Some(true),
+            target_error: None,
+            targets: Vec::new(),
+            traffic_in: None,
+            traffic_out: None,
+            probe_attempts: None,
+            probe_failures: None,
+        }];
+        let system_info = system_info_fixture();
+        let hb = sample_heartbeat(
+            1,
+            2,
+            Some(23),
+            forwards.clone(),
+            &system_info,
+            vec![NetworkInterface {
+                name: "eth0".into(),
+                addresses: vec!["10.0.0.2".into()],
+            }],
+            caps(Path::new(realm::DEFAULT_BIN), None, false),
+        );
+        assert_eq!(hb.arch, std::env::consts::ARCH);
+        assert!(!hb.arch.is_empty(), "主控靠心跳里的 arch 选升级产物");
+        assert_eq!(hb.os_name.as_deref(), Some("Debian GNU/Linux"));
+        assert_eq!(hb.os_version.as_deref(), Some("12"));
+        assert_eq!(hb.virt.as_deref(), Some("kvm"));
+        assert_eq!(hb.latency_ms, Some(23), "心跳应带上缓存的探测结果");
+        assert_eq!(hb.interfaces.len(), 1, "心跳应带上网卡列表");
+        assert_eq!(hb.interfaces[0].name, "eth0");
+        assert_eq!(hb.interfaces[0].addresses, vec!["10.0.0.2"]);
+        assert!(hb.interfaces_reported, "新 Agent 必须标记支持网卡上报");
+        assert_eq!(hb.forwards, forwards, "心跳应带上每条转发的监听状态");
+        assert_eq!(
+            hb.forwards[0].target_ok,
+            Some(true),
+            "目标可达性必须随心跳上报"
+        );
+
+        let missing = sample_heartbeat(
+            1,
+            2,
+            None,
+            Vec::new(),
+            &system_info::SystemInfo::default(),
+            Vec::new(),
+            caps(Path::new(realm::DEFAULT_BIN), None, false),
+        );
+        assert_eq!(missing.latency_ms, None, "探测失败必须上报 null");
+        assert_eq!(missing.os_name, None, "读不到 os-release 时必须上报 null");
+        assert_eq!(missing.virt, None, "裸机/读不到时必须上报 null");
+        assert!(missing.forwards.is_empty());
+    }
+
+    /// `realm_available` 由配置里的 `realm_bin` 判定：存在且可执行才是 true。
+    /// 每轮心跳都重新判定，所以运行中安装/删除 realm 也会在下一轮心跳反映出来。
+    #[test]
+    fn heartbeat_reports_realm_availability_from_bin_path() {
+        let dir = TempDir::new();
+        let bin = dir.path().join("realm");
+        let system_info = system_info::SystemInfo::default();
+
+        let absent = sample_heartbeat(
+            1,
+            0,
+            None,
+            Vec::new(),
+            &system_info,
+            Vec::new(),
+            caps(&bin, None, false),
+        );
+        assert_eq!(
+            absent.realm_available,
+            Some(false),
+            "bin 不存在时必须明确上报 false，而不是 null"
+        );
+
+        std::fs::write(&bin, b"#!/bin/sh\nexit 0\n").unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        let installed = sample_heartbeat(
+            2,
+            0,
+            None,
+            Vec::new(),
+            &system_info,
+            Vec::new(),
+            caps(&bin, Some(true), true),
+        );
+        assert_eq!(installed.realm_available, Some(true));
+        assert_eq!(
+            installed.realm_transport,
+            Some(true),
+            "transport 能力必须原样上报，未知时是 null"
+        );
+
+        std::fs::remove_file(&bin).unwrap();
+        let removed = sample_heartbeat(
+            3,
+            0,
+            None,
+            Vec::new(),
+            &system_info,
+            Vec::new(),
+            caps(&bin, None, false),
+        );
+        assert_eq!(
+            removed.realm_available,
+            Some(false),
+            "运行中删除 realm 后下一轮心跳必须变成 false"
+        );
+    }
+
+    /// 轮询到 `realm_transport()` 给出期望的确定结论（`Unknown` 返回 `None` 时重试）。
+    ///
+    /// 并发负载下新脚本的首次 exec 可能要几百 ms 到数秒；固定 sleep 会变成
+    /// 随机失败。每次探测内部有 5s 超时，这里给 15s 总预算、每 20ms 轮询。
+    #[cfg(unix)]
+    async fn wait_for_transport(
+        engines: &mut ForwardEngines,
+        expected: Option<bool>,
+    ) -> Option<bool> {
+        let deadline = Instant::now() + Duration::from_secs(15);
+        loop {
+            let value = engines.realm_transport().await;
+            if value == expected {
+                return value;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "realm 能力探测一直是 {value:?}（期望 {expected:?}），二进制可能一直不可执行"
+            );
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    }
+
+    /// 心跳里的 `realm_transport` 来自 `realm --version` 能力探测，
+    /// 按二进制缓存；换掉二进制后必须重测（不能沿用 true）。
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn heartbeat_reports_realm_transport_capability_from_binary() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = TempDir::new();
+        let script = dir.path().join("realm");
+        let write = |features: &str| {
+            std::fs::write(
+                &script,
+                format!(
+                    "#!/bin/sh\nif [ \"$1\" = \"--version\" ]; then\n  echo \"2.9.6 {features}\"\n  exit 0\nfi\nsleep 30\n"
+                ),
+            )
+            .unwrap();
+            std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+        };
+        write("[brutal][transport]");
+
+        let toml = format!(
+            "master_url = \"http://127.0.0.1:8787\"\n\
+             token = \"t\"\n\
+             xray_config_path = \"{}\"\n\
+             xray_test_command = \"true\"\n\
+             restart_command = \"true\"\n\
+             realm_bin = \"{}\"\n\
+             state_dir = \"{}\"\n",
+            dir.path().join("config.json").display(),
+            script.display(),
+            dir.path().display(),
+        );
+        let cfg: Config = toml::from_str(&toml).unwrap();
+        let mut engines = ForwardEngines::new(&cfg);
+        assert_eq!(
+            wait_for_transport(&mut engines, Some(true)).await,
+            Some(true),
+            "带 [transport] 必须上报 true"
+        );
+
+        // 运行中换成 slim/旧版：文件大小变化使缓存失效，必须变成 false。
+        write("[brutal][batched-udp]");
+        assert_eq!(
+            wait_for_transport(&mut engines, Some(false)).await,
+            Some(false),
+            "换二进制后不能继续沿用旧缓存"
+        );
+
+        // 心跳结构体携带该值（主控据此做能力门禁）。
+        let hb = sample_heartbeat(
+            1,
+            0,
+            None,
+            Vec::new(),
+            &system_info::SystemInfo::default(),
+            Vec::new(),
+            caps(&script, engines.realm_transport().await, false),
+        );
+        assert_eq!(hb.realm_transport, Some(false));
+        assert_eq!(hb.realm_available, Some(true));
+
+        // 探测失败（非零退出）→ 未知：心跳必须是 null，不能折叠成 false。
+        std::fs::write(&script, "#!/bin/sh\nexit 1\n").unwrap();
+        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+        assert_eq!(
+            engines.realm_transport().await,
+            None,
+            "探测失败必须上报 null（未知），不能谎报 false"
+        );
+    }
+
+    #[test]
+    fn only_newer_versions_are_applied() {
+        assert!(should_apply(2, 1));
+        assert!(!should_apply(1, 1), "同一版本重放不应重启 xray");
+        assert!(!should_apply(0, 1), "旧版本不能被接受");
+    }
+
+    /// P2 回归：主控 Close(AWAY) 常发生在「同 token 的另一个连接顶替」，
+    /// 退避必须显著大于 1s，否则两个实例会互相顶替成热循环。
+    #[test]
+    fn close_frames_impose_a_minimum_reconnect_delay() {
+        assert_eq!(CLEAN_CLOSE_BACKOFF_SECS, 1, "干净关闭也要至少退避 1s");
+
+        let away = master_closed_error(Some(1001), String::new());
+        assert_eq!(reconnect_delay(&away, 1), 5, "AWAY 至少退避 5s");
+
+        let normal = master_closed_error(Some(1000), String::new());
+        assert_eq!(reconnect_delay(&normal, 1), 1, "普通 Close 至少退避 1s");
+
+        let no_code = master_closed_error(None, String::new());
+        assert_eq!(reconnect_delay(&no_code, 1), 1);
+
+        // 非 Close 的连接错误保持原有指数退避，不额外加下限。
+        let other = anyhow::anyhow!("connect failed");
+        assert_eq!(reconnect_delay(&other, 8), 8);
+        assert_eq!(reconnect_delay(&other, 1), 1);
+    }
+
+    #[test]
+    fn validation_failure_leaves_live_file_untouched() {
+        let dir = TempDir::new();
+        let live = dir.path().join("config.json");
+        std::fs::write(&live, "old-config").unwrap();
+
+        let err = apply_xray_atomic(&live, b"new-config", "false", ".bak", "true").unwrap_err();
+
+        assert!(err.to_string().contains("校验失败"), "{err}");
+        assert_eq!(read(&live), "old-config", "校验失败时线上文件必须原样保留");
+        assert!(
+            !with_suffix(&live, ".new").exists(),
+            "校验失败不能残留 .new"
+        );
+        assert!(!with_suffix(&live, ".bak").exists(), "校验失败不应产生备份");
+    }
+
+    #[test]
+    fn restart_failure_restores_previous_config() {
+        let dir = TempDir::new();
+        let live = dir.path().join("config.json");
+        std::fs::write(&live, "old-config").unwrap();
+
+        let err = apply_xray_atomic(&live, b"new-config", "true", ".bak", "false").unwrap_err();
+
+        assert!(err.to_string().contains("回滚"), "{err}");
+        assert_eq!(read(&live), "old-config", "重启失败必须还原旧配置");
+        assert!(!with_suffix(&live, ".new").exists(), "回滚后不能残留 .new");
+    }
+
+    #[test]
+    fn restart_failure_without_previous_file_removes_new_file() {
+        let dir = TempDir::new();
+        let live = dir.path().join("config.json");
+
+        apply_xray_atomic(&live, b"new-config", "true", ".bak", "false").unwrap_err();
+
+        assert!(!live.exists(), "原本没有线上文件时，失败应回到「无文件」");
+    }
+
+    #[test]
+    fn success_installs_new_config_and_keeps_backup() {
+        let dir = TempDir::new();
+        let live = dir.path().join("config.json");
+        std::fs::write(&live, "old-config").unwrap();
+
+        apply_xray_atomic(&live, b"new-config", "true", ".bak", "true").unwrap();
+
+        assert_eq!(read(&live), "new-config");
+        assert_eq!(read(&with_suffix(&live, ".bak")), "old-config");
+        assert!(!with_suffix(&live, ".new").exists());
+    }
+
+    #[test]
+    fn custom_backup_suffix_is_respected() {
+        let dir = TempDir::new();
+        let live = dir.path().join("config.json");
+        std::fs::write(&live, "old-config").unwrap();
+
+        apply_xray_atomic(&live, b"new-config", "true", ".old", "true").unwrap();
+
+        assert_eq!(read(&with_suffix(&live, ".old")), "old-config");
+        assert!(!with_suffix(&live, ".bak").exists());
+    }
+
+    /// xray 配置里含用户凭据/私钥引用：线上文件与备份都必须是 0600，
+    /// 即使上一版配置是 0644 也要在替换时一并收紧。
+    #[cfg(unix)]
+    #[test]
+    fn xray_config_and_backup_are_owner_only() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = TempDir::new();
+        let live = dir.path().join("config.json");
+        std::fs::write(&live, "old-config").unwrap();
+        std::fs::set_permissions(&live, std::fs::Permissions::from_mode(0o644)).unwrap();
+
+        apply_xray_atomic(&live, b"new-config", "true", ".bak", "true").unwrap();
+
+        let mode = |path: &Path| std::fs::metadata(path).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode(&live), 0o600, "xray 配置必须是 0600");
+        assert_eq!(
+            mode(&with_suffix(&live, ".bak")),
+            0o600,
+            "xray 配置备份必须是 0600"
+        );
+    }
+
+    /// 升级前的旧文件大多是 0644：启动自检必须自动收紧，而不是要求用户手动 chmod。
+    #[cfg(unix)]
+    #[test]
+    fn startup_hardening_tightens_legacy_wide_files() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = TempDir::new();
+        let config = dir.path().join("config.toml");
+        let xray = dir.path().join("xray/config.json");
+        let backup = with_suffix(&xray, ".bak");
+        let state_dir = dir.path().join("state");
+        let realm_config = state_dir.join(realm::CONFIG_FILE_NAME);
+        let nft_script = state_dir.join(nftables::SCRIPT_FILE_NAME);
+        std::fs::create_dir_all(xray.parent().unwrap()).unwrap();
+        std::fs::create_dir_all(&state_dir).unwrap();
+
+        let toml = format!(
+            "master_url = \"http://127.0.0.1:8787\"\n\
+             token = \"t\"\n\
+             xray_config_path = \"{}\"\n\
+             state_dir = \"{}\"\n",
+            xray.display(),
+            state_dir.display()
+        );
+        let cfg: Config = toml::from_str(&toml).unwrap();
+
+        for path in [&config, &xray, &backup, &realm_config, &nft_script] {
+            std::fs::write(path, b"secret").unwrap();
+            std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o644)).unwrap();
+        }
+        std::fs::set_permissions(&state_dir, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        harden_existing_secret_files(&cfg, &config);
+
+        let mode = |path: &Path| std::fs::metadata(path).unwrap().permissions().mode() & 0o777;
+        for path in [&config, &xray, &backup, &realm_config, &nft_script] {
+            assert_eq!(mode(path), 0o600, "{} 启动后必须是 0600", path.display());
+        }
+        assert_eq!(mode(&state_dir), 0o700, "state_dir 必须是 0700");
+    }
+
+    #[test]
+    fn empty_test_command_rejects_apply() {
+        let dir = TempDir::new();
+        let live = dir.path().join("config.json");
+        std::fs::write(&live, "old-config").unwrap();
+
+        let err = apply_xray_atomic(&live, b"new-config", "  ", ".bak", "true").unwrap_err();
+
+        assert!(err.to_string().contains("xray_test_command"), "{err}");
+        assert_eq!(read(&live), "old-config");
+        assert!(!with_suffix(&live, ".new").exists());
+    }
+
+    /// 用假 xray 脚本验证：错误回传会去掉 ANSI，并把长输出截断到 2KB。
+    #[cfg(unix)]
+    #[test]
+    fn validation_error_includes_ansi_stripped_and_truncated_output() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = TempDir::new();
+        let script = dir.path().join("bad-xray");
+        let body = format!(
+            "#!/bin/sh\nprintf '\\033[31m{}\\033[0m\\n' >&2\nexit 2\n",
+            "x".repeat(3000)
+        );
+        std::fs::write(&script, body).unwrap();
+        let mut perms = std::fs::metadata(&script).unwrap().permissions();
+        perms.set_mode(0o755);
+        std::fs::set_permissions(&script, perms).unwrap();
+
+        let live = dir.path().join("config.json");
+        std::fs::write(&live, "old-config").unwrap();
+        let err = apply_xray_atomic(
+            &live,
+            b"new-config",
+            script.to_str().unwrap(),
+            ".bak",
+            "true",
+        )
+        .unwrap_err();
+        let msg = err.to_string();
+
+        assert!(msg.contains("校验失败"), "{msg}");
+        assert!(!msg.contains('\u{1b}'), "错误里不应残留 ANSI: {msg}");
+        assert!(msg.contains("已截断"), "超长输出应被截断: {}", msg.len());
+        assert!(msg.len() < ERROR_OUTPUT_LIMIT + 128, "输出应限制在 2KB");
+        assert_eq!(read(&live), "old-config");
+        assert!(!with_suffix(&live, ".new").exists());
+    }
+
+    #[test]
+    fn strips_ansi_escape_sequences() {
+        assert_eq!(strip_ansi("\u{1b}[31m失败\u{1b}[0m\r\n"), "失败\r\n");
+        assert_eq!(strip_ansi("plain text"), "plain text");
+        assert_eq!(strip_ansi("\u{1b}[1;32mok\u{1b}[m"), "ok");
+    }
+
+    #[test]
+    fn truncates_output_to_limit_on_char_boundary() {
+        let long = "错".repeat(2000);
+        let out = truncate_output(&long, ERROR_OUTPUT_LIMIT);
+        assert!(out.contains("已截断"));
+        assert!(out.starts_with(&"错".repeat(ERROR_OUTPUT_LIMIT / 3)));
+        assert!(out.len() <= ERROR_OUTPUT_LIMIT + 64);
+        assert_eq!(truncate_output("短", ERROR_OUTPUT_LIMIT), "短");
+    }
+
+    #[test]
+    fn appends_suffix_to_full_file_name() {
+        assert_eq!(
+            with_suffix(Path::new("/etc/xray/config.json"), ".new"),
+            PathBuf::from("/etc/xray/config.json.new")
+        );
+    }
+
+    /// 测试用的双引擎集合：realm 指向一个不存在的二进制，
+    /// 只关心 native 行为的用例不会被 realm 影响。
+    fn test_engines(state_dir: &Path) -> ForwardEngines {
+        ForwardEngines {
+            native: forward::ForwardSupervisor::new("127.0.0.1"),
+            realm: realm::RealmSupervisor::new(
+                state_dir.join("no-such-realm"),
+                state_dir,
+                "127.0.0.1",
+            ),
+            nftables: nftables::NftablesSupervisor::new(
+                state_dir.join("no-such-nft"),
+                state_dir,
+                "127.0.0.1",
+            ),
+            tunnel: tunnel::TunnelSupervisor::new(),
+        }
+    }
+
+    /// 接线测试：期望态里的 forwards 要经 apply_state 落到 supervisor，
+    /// 空列表要停掉监听，心跳从状态句柄读到同一份结果。
+    #[tokio::test]
+    async fn apply_state_converges_forward_listeners_into_heartbeat() {
+        let dir = TempDir::new();
+        let toml = format!(
+            "master_url = \"http://127.0.0.1:8787\"\n\
+             token = \"t\"\n\
+             xray_config_path = \"{}\"\n\
+             xray_test_command = \"true\"\n\
+             restart_command = \"true\"\n",
+            dir.path().join("config.json").display()
+        );
+        let cfg: Config = toml::from_str(&toml).unwrap();
+        let mut supervisor = test_engines(dir.path());
+
+        let forward = pierwave_proto::DesiredForward {
+            id: "f1".into(),
+            // 0 交给内核选端口，测试不关心具体值，只要真的绑上。
+            listen_port: 0,
+            target_host: "127.0.0.1".into(),
+            target_port: 1,
+            targets: Vec::new(),
+            strategy: Default::default(),
+            engine: Default::default(),
+            protocol: Default::default(),
+            udp: false,
+            listen_transport: None,
+            remote_transport: None,
+            disable_udp: false,
+            proxy_protocol: false,
+            listen_host: None,
+            tunnel: None,
+        };
+        let state = DesiredState {
+            version: 1,
+            xray: serde_json::json!({}),
+            files: Vec::new(),
+            agent_upgrade: None,
+            forwards: vec![forward],
+            nodes: Vec::new(),
+        };
+
+        let outcome = apply_state(&state, &cfg, &mut supervisor).await;
+        assert!(outcome.result.ok, "转发监听不应影响 xray 应用结果");
+
+        let status = supervisor.status_snapshot();
+        assert_eq!(status.len(), 1);
+        assert_eq!(status[0].id, "f1");
+        assert!(status[0].listening);
+        assert!(status[0].error.is_empty());
+
+        let hb = sample_heartbeat(
+            1,
+            0,
+            None,
+            supervisor.status_snapshot(),
+            &system_info::SystemInfo::default(),
+            Vec::new(),
+            caps(Path::new(realm::DEFAULT_BIN), None, false),
+        );
+        assert_eq!(hb.forwards, status, "心跳必须带上 supervisor 的监听状态");
+
+        // 空 forwards = 停止所有监听。
+        let state = DesiredState {
+            version: 2,
+            forwards: Vec::new(),
+            ..state
+        };
+        let outcome = apply_state(&state, &cfg, &mut supervisor).await;
+        assert!(outcome.result.ok);
+        assert!(
+            supervisor.status_snapshot().is_empty(),
+            "空期望列表必须停掉全部转发监听"
+        );
+    }
+
+    /// realm 未安装时：realm 规则报「realm 未安装」，同一次收敛里的 native 规则
+    /// 必须照常监听——两个引擎的状态互不影响。
+    #[tokio::test]
+    async fn apply_state_keeps_native_listening_when_realm_is_missing() {
+        let dir = TempDir::new();
+        let toml = format!(
+            "master_url = \"http://127.0.0.1:8787\"\n\
+             token = \"t\"\n\
+             xray_config_path = \"{}\"\n\
+             xray_test_command = \"true\"\n\
+             restart_command = \"true\"\n\
+             realm_bin = \"{}\"\n\
+             state_dir = \"{}\"\n",
+            dir.path().join("config.json").display(),
+            dir.path().join("no-such-realm").display(),
+            dir.path().display()
+        );
+        let cfg: Config = toml::from_str(&toml).unwrap();
+        let mut engines = ForwardEngines::new(&cfg);
+
+        let native = DesiredForward {
+            id: "native-1".into(),
+            listen_port: 0,
+            target_host: "127.0.0.1".into(),
+            target_port: 1,
+            targets: Vec::new(),
+            strategy: Default::default(),
+            engine: ForwardEngine::Native,
+            protocol: Default::default(),
+            udp: false,
+            listen_transport: None,
+            remote_transport: None,
+            disable_udp: false,
+            proxy_protocol: false,
+            listen_host: None,
+            tunnel: None,
+        };
+        let realm_rule = DesiredForward {
+            id: "realm-1".into(),
+            listen_port: 0,
+            target_host: "10.0.0.8".into(),
+            target_port: 443,
+            targets: Vec::new(),
+            strategy: Default::default(),
+            engine: ForwardEngine::Realm,
+            protocol: Default::default(),
+            udp: false,
+            listen_transport: None,
+            remote_transport: None,
+            disable_udp: false,
+            proxy_protocol: false,
+            listen_host: None,
+            tunnel: None,
+        };
+        let state = DesiredState {
+            version: 1,
+            xray: serde_json::json!({}),
+            files: Vec::new(),
+            agent_upgrade: None,
+            forwards: vec![native, realm_rule],
+            nodes: Vec::new(),
+        };
+
+        let outcome = apply_state(&state, &cfg, &mut engines).await;
+        assert!(outcome.result.ok, "realm 未安装不能把整次 apply 判失败");
+
+        let statuses = engines.status_snapshot();
+        assert_eq!(statuses.len(), 2, "两条规则都要有状态：{statuses:?}");
+        let native_status = statuses
+            .iter()
+            .find(|status| status.id == "native-1")
+            .expect("native 规则必须有状态");
+        assert!(
+            native_status.listening && native_status.error.is_empty(),
+            "native 规则不受 realm 缺失影响：{native_status:?}"
+        );
+        let realm_status = statuses
+            .iter()
+            .find(|status| status.id == "realm-1")
+            .expect("realm 规则必须有状态");
+        assert!(!realm_status.listening, "没装 realm 时必须报未监听");
+        assert_eq!(realm_status.error, realm::NOT_INSTALLED);
+    }
+    /// 同一台服务器上 native 与 realm 规则混用：native 真的转发字节，
+    /// realm 因未安装而保持未监听，两者互不破坏。
+    ///
+    /// 与 `apply_state_keeps_native_listening_when_realm_is_missing` 的区别：
+    /// 那条只比状态字段，这条**真的建立 TCP 连接收发数据**——证明 realm
+    /// 配置生成/写盘/探测的代码路径不会碰掉 native 的数据面。
+    #[tokio::test]
+    async fn native_and_realm_rules_coexist_and_native_still_carries_bytes() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let dir = TempDir::new();
+        let toml = format!(
+            "master_url = \"http://127.0.0.1:8787\"\n\
+             token = \"t\"\n\
+             xray_config_path = \"{}\"\n\
+             xray_test_command = \"true\"\n\
+             restart_command = \"true\"\n\
+             realm_bin = \"{}\"\n\
+             state_dir = \"{}\"\n",
+            dir.path().join("config.json").display(),
+            dir.path().join("no-such-realm").display(),
+            dir.path().display()
+        );
+        let cfg: Config = toml::from_str(&toml).unwrap();
+
+        // 目标回声服务
+        let echo = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let echo_port = echo.local_addr().unwrap().port();
+        tokio::spawn(async move {
+            loop {
+                let (mut socket, _) = match echo.accept().await {
+                    Ok(pair) => pair,
+                    Err(_) => return,
+                };
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 64];
+                    if let Ok(n) = socket.read(&mut buf).await {
+                        let _ = socket.write_all(&buf[..n]).await;
+                    }
+                });
+            }
+        });
+
+        // native 与 realm 各占一个端口；listen_port 0 让内核分配后读回。
+        let native = DesiredForward {
+            id: "native-live".into(),
+            listen_port: 0,
+            target_host: "127.0.0.1".into(),
+            target_port: echo_port as i64,
+            targets: Vec::new(),
+            strategy: Default::default(),
+            engine: ForwardEngine::Native,
+            protocol: Default::default(),
+            udp: false,
+            listen_transport: None,
+            remote_transport: None,
+            disable_udp: false,
+            proxy_protocol: false,
+            listen_host: None,
+            tunnel: None,
+        };
+        let realm_rule = DesiredForward {
+            id: "realm-pending".into(),
+            listen_port: 0,
+            target_host: "10.0.0.8".into(),
+            target_port: 443,
+            targets: Vec::new(),
+            strategy: Default::default(),
+            engine: ForwardEngine::Realm,
+            protocol: Default::default(),
+            udp: false,
+            listen_transport: None,
+            remote_transport: None,
+            disable_udp: false,
+            proxy_protocol: false,
+            listen_host: None,
+            tunnel: None,
+        };
+
+        let state = DesiredState {
+            version: 1,
+            xray: serde_json::json!({}),
+            files: Vec::new(),
+            agent_upgrade: None,
+            forwards: vec![native, realm_rule],
+            nodes: Vec::new(),
+        };
+
+        let mut engines = ForwardEngines::new(&cfg);
+        let outcome = apply_state(&state, &cfg, &mut engines).await;
+        assert!(outcome.result.ok, "realm 缺失不能让整次 apply 失败");
+
+        let statuses = engines.status_snapshot();
+        assert_eq!(statuses.len(), 2, "两条规则都要有状态：{statuses:?}");
+        let realm_status = statuses
+            .iter()
+            .find(|status| status.id == "realm-pending")
+            .expect("realm 规则必须有状态");
+        assert!(!realm_status.listening);
+        assert_eq!(realm_status.error, realm::NOT_INSTALLED);
+
+        // 数据面：native 规则必须真的把字节送到回声服务并原样返回。
+        let native_port = engines
+            .native
+            .bound_port("native-live")
+            .expect("native 监听端口应可读回");
+        let mut client = tokio::net::TcpStream::connect(("127.0.0.1", native_port))
+            .await
+            .expect("应能连上 native 监听的端口");
+        client.write_all(b"coexist").await.unwrap();
+        let mut buf = [0u8; 7];
+        client.read_exact(&mut buf).await.unwrap();
+        assert_eq!(&buf, b"coexist", "native 规则应完成一次完整回环");
+    }
+
+    /// 受管文件的权限必须精确按 `ManagedFile.mode` 落盘：私钥 0600、证书 0644。
+    ///
+    /// 预置一个 0644 的临时文件，模拟上一次残留 / umask 收窄：写入后必须校正。
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn apply_files_honours_managed_file_modes() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = TempDir::new();
+        let cert = dir.path().join("certs/server.crt");
+        let key = dir.path().join("certs/server.key");
+        std::fs::create_dir_all(cert.parent().unwrap()).unwrap();
+        // 旧实现只会 std::fs::write，残留临时文件大概率是 0644；这里先造出这个状态。
+        let stale_tmp = with_suffix(&key, ".new");
+        std::fs::write(&stale_tmp, "stale").unwrap();
+        std::fs::set_permissions(&stale_tmp, std::fs::Permissions::from_mode(0o644)).unwrap();
+
+        let state = DesiredState {
+            version: 1,
+            xray: serde_json::json!({}),
+            files: vec![
+                pierwave_proto::ManagedFile {
+                    path: cert.display().to_string(),
+                    content: "CERT".into(),
+                    mode: 0o644,
+                },
+                pierwave_proto::ManagedFile {
+                    path: key.display().to_string(),
+                    content: "KEY".into(),
+                    mode: 0o600,
+                },
+            ],
+            agent_upgrade: None,
+            forwards: Vec::new(),
+            nodes: Vec::new(),
+        };
+
+        apply_files(&state, &cfg_with_state_dir(dir.path())).unwrap();
+
+        assert_eq!(read(&cert), "CERT");
+        assert_eq!(read(&key), "KEY");
+        let cert_mode = std::fs::metadata(&cert).unwrap().permissions().mode() & 0o777;
+        let key_mode = std::fs::metadata(&key).unwrap().permissions().mode() & 0o777;
+        assert_eq!(cert_mode, 0o644, "证书应是 0644");
+        assert_eq!(key_mode, 0o600, "私钥必须是 0600，不能受 umask/残留影响");
+        assert!(!stale_tmp.exists(), "rename 后不能残留 .new");
+    }
+
+    /// `ManagedFile.mode == 0`（旧主控没给）按最保守的 0600 处理，绝不写成世界可读。
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn missing_mode_defaults_to_owner_only() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = TempDir::new();
+        let path = dir.path().join("certs/unknown.pem");
+        let state = DesiredState {
+            version: 1,
+            xray: serde_json::json!({}),
+            files: vec![pierwave_proto::ManagedFile {
+                path: path.display().to_string(),
+                content: "PEM".into(),
+                mode: 0,
+            }],
+            agent_upgrade: None,
+            forwards: Vec::new(),
+            nodes: Vec::new(),
+        };
+
+        apply_files(&state, &cfg_with_state_dir(dir.path())).unwrap();
+
+        let mode = std::fs::metadata(&path).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o600, "缺省权限必须保守处理");
+    }
+
+    fn desired_with_files(files: Vec<pierwave_proto::ManagedFile>) -> DesiredState {
+        DesiredState {
+            version: 1,
+            xray: serde_json::json!({}),
+            files,
+            agent_upgrade: None,
+            forwards: Vec::new(),
+            nodes: Vec::new(),
+        }
+    }
+
+    fn managed(path: impl Into<String>, content: &str, mode: u32) -> pierwave_proto::ManagedFile {
+        pierwave_proto::ManagedFile {
+            path: path.into(),
+            content: content.into(),
+            mode,
+        }
+    }
+
+    /// 白名单之外的路径必须在动手之前整体拒绝：包括第一个文件合法、第二个非法。
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn rejects_paths_outside_whitelist_without_creating_anything() {
+        let dir = TempDir::new();
+        let cfg = cfg_with_state_dir(dir.path());
+        let legal = dir.path().join("certs/should-not-exist.pem");
+
+        for (raw, reason) in [
+            ("/etc/cron.d/x", "允许"),
+            ("../../root/.ssh/authorized_keys", "绝对路径"),
+            ("/tmp/x", "允许"),
+            ("/usr/local/etc/xray/../../root/.ssh/authorized_keys", ".."),
+        ] {
+            let state = desired_with_files(vec![
+                managed(legal.display().to_string(), "CERT", 0o600),
+                managed(raw, "evil", 0o600),
+            ]);
+            let error = apply_files(&state, &cfg).unwrap_err().to_string();
+            assert!(error.contains(reason), "错误里要说明原因（{raw}）：{error}");
+            assert!(!legal.exists(), "任一文件不合法时不能写入任何文件（{raw}）");
+            assert!(!Path::new(raw).exists(), "非法路径不能被创建：{raw}");
+        }
+    }
+
+    /// 三个允许根目录都要能通过校验；state_dir 下真实写盘。
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn accepts_the_three_allowed_roots() {
+        let dir = TempDir::new();
+        let cfg = cfg_with_state_dir(dir.path());
+        let roots = allowed_file_roots(&cfg);
+
+        for (path, mode) in [
+            ("/usr/local/etc/xray/certs/a.pem".to_string(), 0o644),
+            ("/usr/local/etc/pierwave/tunnel/srv.key".to_string(), 0o600),
+            (dir.path().join("certs/b.pem").display().to_string(), 0o644),
+        ] {
+            validate_managed_file(&managed(path.clone(), "x", mode), &roots)
+                .unwrap_or_else(|error| panic!("合法路径被拒（{path}）：{error}"));
+        }
+
+        // state_dir 根真实写盘（测试沙箱不可写 /usr/local/etc）。
+        let target = dir.path().join("certs/written.pem");
+        let state = desired_with_files(vec![managed(target.display().to_string(), "CERT", 0o644)]);
+        apply_files(&state, &cfg).unwrap();
+        assert_eq!(read(&target), "CERT");
+    }
+
+    /// 写盘逻辑对三个根目录一致：用临时目录重映射后逐个验证。
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn writes_files_under_each_allowed_root() {
+        let dir = TempDir::new();
+        let roots = vec![
+            dir.path().join("xray"),
+            dir.path().join("pierwave"),
+            dir.path().join("state"),
+        ];
+        let files: Vec<_> = roots
+            .iter()
+            .enumerate()
+            .map(|(index, root)| {
+                managed(
+                    root.join(format!("f{index}.pem")).display().to_string(),
+                    "DATA",
+                    0o644,
+                )
+            })
+            .collect();
+        apply_files_with_roots(&desired_with_files(files), &roots).unwrap();
+        for (index, root) in roots.iter().enumerate() {
+            assert_eq!(read(&root.join(format!("f{index}.pem"))), "DATA");
+        }
+    }
+
+    /// 写临时文件阶段失败：第一个文件已写好 `.new`，第二个文件根本写不下去 →
+    /// 第一个文件保持旧内容、临时文件全部清理，绝不进入 rename。
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn write_failure_rolls_back_all_temps_and_keeps_old_files() {
+        let dir = TempDir::new();
+        let cfg = cfg_with_state_dir(dir.path());
+        let cert = dir.path().join("certs/server.crt");
+        std::fs::create_dir_all(cert.parent().unwrap()).unwrap();
+        std::fs::write(&cert, "OLD-CERT").unwrap();
+        // 第二个文件的父路径是普通文件：create_dir_all 必然失败，与临时后缀无关。
+        let blocker = dir.path().join("blocked");
+        std::fs::write(&blocker, "not a directory").unwrap();
+        let key = blocker.join("server.key");
+
+        let state = desired_with_files(vec![
+            managed(cert.display().to_string(), "NEW-CERT", 0o644),
+            managed(key.display().to_string(), "NEW-KEY", 0o600),
+        ]);
+        let error = apply_files(&state, &cfg).unwrap_err();
+        let message = error.to_string();
+
+        assert!(
+            message.contains("写临时文件") && message.contains("write-temp"),
+            "错误里要标明失败阶段：{message}"
+        );
+        assert_eq!(read(&cert), "OLD-CERT", "写临时阶段失败不能动已有文件");
+        assert!(!key.exists(), "失败点之后的文件不能落盘");
+        assert!(
+            !with_suffix(&cert, ".new").exists(),
+            "第一个文件的 .new 必须被清理"
+        );
+        let failure = error
+            .downcast_ref::<ApplyFilesError>()
+            .expect("错误必须带阶段信息");
+        assert_eq!(failure.stage, ApplyFilesStage::Prepare);
+        assert!(!failure.partial(), "写临时阶段失败不是部分成功");
+        assert!(failure.committed.is_empty());
+    }
+
+    /// 全部临时文件写成功后才逐个提交：所有文件都更新，不残留 `.new`。
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn all_files_are_updated_when_every_temp_write_succeeds() {
+        let dir = TempDir::new();
+        let cfg = cfg_with_state_dir(dir.path());
+        let files = [
+            ("certs/server.crt", "NEW-CERT", 0o644),
+            ("certs/server.key", "NEW-KEY", 0o600),
+            ("certs/ca.pem", "NEW-CA", 0o644),
+        ];
+        let mut managed_files = Vec::new();
+        for (name, content, mode) in files {
+            let path = dir.path().join(name);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(&path, "OLD").unwrap();
+            managed_files.push(managed(path.display().to_string(), content, mode));
+        }
+
+        apply_files(&desired_with_files(managed_files), &cfg).unwrap();
+
+        for (name, content, _) in files {
+            let path = dir.path().join(name);
+            assert_eq!(read(&path), content, "所有文件都必须更新：{name}");
+            assert!(
+                !with_suffix(&path, ".new").exists(),
+                "提交后不能残留 .new：{name}"
+            );
+        }
+    }
+
+    /// 提交阶段失败：失败点之前的文件已经生效，必须报告为「部分成功」并列出路径，
+    /// 不能伪装成整体失败；失败点之后的文件不能生效。
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn commit_failure_reports_partial_success_with_effective_paths() {
+        let dir = TempDir::new();
+        let cfg = cfg_with_state_dir(dir.path());
+        let cert = dir.path().join("certs/server.crt");
+        let blocked = dir.path().join("certs/server.key");
+        let later = dir.path().join("certs/ca.pem");
+        std::fs::create_dir_all(cert.parent().unwrap()).unwrap();
+        std::fs::write(&cert, "OLD-CERT").unwrap();
+        // 目标位置是目录 → rename 覆盖必然失败（EISDIR）。
+        std::fs::create_dir_all(&blocked).unwrap();
+
+        let state = desired_with_files(vec![
+            managed(cert.display().to_string(), "NEW-CERT", 0o644),
+            managed(blocked.display().to_string(), "NEW-KEY", 0o600),
+            managed(later.display().to_string(), "NEW-CA", 0o644),
+        ]);
+        let error = apply_files(&state, &cfg).unwrap_err();
+        let message = error.to_string();
+
+        assert!(
+            message.contains("部分生效") && message.contains("partial success"),
+            "提交失败必须说明部分成功：{message}"
+        );
+        assert!(
+            message.contains(&cert.display().to_string()),
+            "错误里要列出已生效的文件：{message}"
+        );
+        assert!(
+            message.contains("提交 rename") && message.contains("commit"),
+            "错误里要标明提交阶段：{message}"
+        );
+        assert_eq!(read(&cert), "NEW-CERT", "已提交的文件确实已生效");
+        assert!(!later.exists(), "失败点之后的文件不能生效");
+        assert!(blocked.is_dir(), "被占用的目标目录不能被删掉");
+        assert!(!with_suffix(&cert, ".new").exists());
+        assert!(!with_suffix(&later, ".new").exists());
+        let failure = error
+            .downcast_ref::<ApplyFilesError>()
+            .expect("错误必须带阶段信息");
+        assert_eq!(failure.stage, ApplyFilesStage::Commit);
+        assert!(failure.partial(), "有已生效文件时必须标记为部分成功");
+        assert_eq!(failure.committed, vec![cert.clone()]);
+        assert_eq!(failure.total, 3);
+    }
+
+    /// 私钥与证书成对更新：成功时两份内容同属一对；失败时双双保持旧的一对，
+    /// 绝不能出现「证书新、私钥旧」的错配。
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn certificate_and_key_are_never_left_mismatched() {
+        fn assert_pair(cert: &Path, key: &Path, tag: &str) {
+            assert_eq!(read(cert), format!("{tag}-cert"), "证书内容配对错误");
+            assert_eq!(read(key), format!("{tag}-key"), "私钥内容配对错误");
+        }
+
+        let dir = TempDir::new();
+        let cfg = cfg_with_state_dir(dir.path());
+
+        // 成功：旧的一对 A 换成新的一对 B。
+        let cert = dir.path().join("pair/ok/server.crt");
+        let key = dir.path().join("pair/ok/server.key");
+        std::fs::create_dir_all(cert.parent().unwrap()).unwrap();
+        std::fs::write(&cert, "A-cert").unwrap();
+        std::fs::write(&key, "A-key").unwrap();
+        let state = desired_with_files(vec![
+            managed(cert.display().to_string(), "B-cert", 0o644),
+            managed(key.display().to_string(), "B-key", 0o600),
+        ]);
+        apply_files(&state, &cfg).unwrap();
+        assert_pair(&cert, &key, "B");
+
+        // 失败：私钥临时文件写不下去（`.new`/`.tmp` 都占成目录，模拟写失败），
+        // 证书必须留在旧的一对 A，不能单独升到 B。
+        let cert = dir.path().join("pair/fail/server.crt");
+        let key = dir.path().join("pair/fail/server.key");
+        std::fs::create_dir_all(cert.parent().unwrap()).unwrap();
+        std::fs::write(&cert, "A-cert").unwrap();
+        std::fs::write(&key, "A-key").unwrap();
+        std::fs::create_dir_all(with_suffix(&key, ".new")).unwrap();
+        std::fs::create_dir_all(with_suffix(&key, ".tmp")).unwrap();
+        let state = desired_with_files(vec![
+            managed(cert.display().to_string(), "B-cert", 0o644),
+            managed(key.display().to_string(), "B-key", 0o600),
+        ]);
+        apply_files(&state, &cfg).unwrap_err();
+        assert_pair(&cert, &key, "A");
+        assert!(
+            !with_suffix(&cert, ".new").exists(),
+            "配对失败时不能留下新证书的临时文件"
+        );
+    }
+
+    /// `ApplyResult` 只能回传字符串：部分成功的标记与已生效路径必须透传到主控。
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn apply_state_reports_partial_success_in_apply_result() {
+        let dir = TempDir::new();
+        let cfg = cfg_with_state_dir(dir.path());
+        let cert = dir.path().join("certs/server.crt");
+        let blocked = dir.path().join("certs/server.key");
+        std::fs::create_dir_all(cert.parent().unwrap()).unwrap();
+        std::fs::write(&cert, "OLD-CERT").unwrap();
+        std::fs::create_dir_all(&blocked).unwrap();
+        let state = desired_with_files(vec![
+            managed(cert.display().to_string(), "NEW-CERT", 0o644),
+            managed(blocked.display().to_string(), "NEW-KEY", 0o600),
+        ]);
+        let mut engines = ForwardEngines::new(&cfg);
+
+        let outcome = apply_state(&state, &cfg, &mut engines).await;
+
+        assert!(!outcome.result.ok);
+        let reported = outcome.result.error.expect("失败时必须带错误信息");
+        assert!(
+            reported.contains("[agent.apply_files.partial]"),
+            "机器可读标记必须透传：{reported}"
+        );
+        assert!(
+            reported.contains(&cert.display().to_string()),
+            "已生效路径必须透传：{reported}"
+        );
+        assert_eq!(read(&cert), "NEW-CERT");
+    }
+
+    /// 私钥类路径必须 ≤ 0600：group/other 可读或带执行位都拒绝。
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn rejects_over_permissive_private_keys() {
+        let dir = TempDir::new();
+        let cfg = cfg_with_state_dir(dir.path());
+
+        for mode in [0o644, 0o640, 0o604, 0o601, 0o700] {
+            let key = dir.path().join(format!("certs/key-{mode:o}.key"));
+            let state =
+                desired_with_files(vec![managed(key.display().to_string(), "PRIVATE", mode)]);
+            let error = apply_files(&state, &cfg).unwrap_err().to_string();
+            assert!(
+                error.contains("0600"),
+                "私钥权限过宽必须拒绝（mode {mode:04o}）：{error}"
+            );
+            assert!(!key.exists(), "被拒绝的私钥不能落盘");
+        }
+
+        let key = dir.path().join("certs/ok.key");
+        let state = desired_with_files(vec![managed(key.display().to_string(), "KEY", 0o600)]);
+        apply_files(&state, &cfg).unwrap();
+        let mode = {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::metadata(&key).unwrap().permissions().mode() & 0o777
+        };
+        assert_eq!(mode, 0o600);
+    }
+
+    /// state_dir 为空 / 相对路径时回退到内置默认目录（并在日志里说明）。
+    #[test]
+    fn empty_or_relative_state_dir_falls_back_to_default() {
+        for state_dir in ["", "relative/state"] {
+            let toml = format!(
+                "master_url = \"http://127.0.0.1:8787\"\n\
+                 token = \"t\"\n\
+                 state_dir = \"{state_dir}\"\n"
+            );
+            let cfg: Config = toml::from_str(&toml).unwrap();
+            let roots = allowed_file_roots(&cfg);
+            assert!(
+                roots.contains(&PathBuf::from(config::DEFAULT_STATE_DIR)),
+                "state_dir={state_dir:?} 时必须回退到默认目录：{roots:?}"
+            );
+        }
+    }
+
+    /// 文件写失败 → 整轮 apply 失败，且**不能碰 realm**：旧进程继续用旧证书跑。
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn managed_file_failure_does_not_restart_forwards_or_realm() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = TempDir::new();
+        let counter = dir.path().join("launches");
+        let script = dir.path().join("realm");
+        std::fs::write(
+            &script,
+            format!("#!/bin/sh\necho x >> \"{}\"\nsleep 30\n", counter.display()),
+        )
+        .unwrap();
+        let mut perms = std::fs::metadata(&script).unwrap().permissions();
+        perms.set_mode(0o755);
+        std::fs::set_permissions(&script, perms).unwrap();
+
+        let toml = format!(
+            "master_url = \"http://127.0.0.1:8787\"\n\
+             token = \"t\"\n\
+             xray_config_path = \"{}\"\n\
+             xray_test_command = \"true\"\n\
+             restart_command = \"true\"\n\
+             realm_bin = \"{}\"\n\
+             state_dir = \"{}\"\n",
+            dir.path().join("config.json").display(),
+            script.display(),
+            dir.path().display()
+        );
+        let cfg: Config = toml::from_str(&toml).unwrap();
+        let mut engines = ForwardEngines::new(&cfg);
+
+        // 父路径是一个普通文件 → create_dir_all 必然失败。
+        let blocker = dir.path().join("blocker");
+        std::fs::write(&blocker, "not a directory").unwrap();
+        let state = DesiredState {
+            version: 1,
+            xray: serde_json::json!({}),
+            files: vec![pierwave_proto::ManagedFile {
+                path: blocker.join("cert.pem").display().to_string(),
+                content: "CERT".into(),
+                mode: 0o600,
+            }],
+            agent_upgrade: None,
+            forwards: vec![DesiredForward {
+                id: "realm-1".into(),
+                listen_port: 0,
+                target_host: "10.0.0.8".into(),
+                target_port: 443,
+                targets: Vec::new(),
+                strategy: Default::default(),
+                engine: ForwardEngine::Realm,
+                protocol: Default::default(),
+                udp: false,
+                listen_transport: None,
+                remote_transport: None,
+                disable_udp: false,
+                proxy_protocol: false,
+                listen_host: None,
+                tunnel: None,
+            }],
+            nodes: Vec::new(),
+        };
+
+        let outcome = apply_state(&state, &cfg, &mut engines).await;
+
+        assert!(!outcome.result.ok, "文件写不下去时整轮 apply 必须失败");
+        assert!(
+            !counter.exists(),
+            "apply_files 失败时不能启动/重启 realm（旧进程继续跑）"
+        );
+        assert!(
+            engines.status_snapshot().is_empty(),
+            "连转发状态都不该被改动"
+        );
+    }
+
+    /// 顺序断言：文件先落盘，realm 才启动——realm 启动时新证书路径必须已存在。
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn managed_files_are_on_disk_before_realm_starts() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = TempDir::new();
+        let cert = dir.path().join("certs/server.crt");
+        let marker = dir.path().join("seen");
+        let script = dir.path().join("realm");
+        // 假 realm：启动瞬间记录证书文件是否已经存在，然后睡到被 kill。
+        std::fs::write(
+            &script,
+            format!(
+                "#!/bin/sh\nif [ -f \"{}\" ]; then echo present > \"{}\"; else echo missing > \"{}\"; fi\nsleep 30\n",
+                cert.display(),
+                marker.display(),
+                marker.display()
+            ),
+        )
+        .unwrap();
+        let mut perms = std::fs::metadata(&script).unwrap().permissions();
+        perms.set_mode(0o755);
+        std::fs::set_permissions(&script, perms).unwrap();
+
+        let toml = format!(
+            "master_url = \"http://127.0.0.1:8787\"\n\
+             token = \"t\"\n\
+             xray_config_path = \"{}\"\n\
+             xray_test_command = \"true\"\n\
+             restart_command = \"true\"\n\
+             realm_bin = \"{}\"\n\
+             state_dir = \"{}\"\n",
+            dir.path().join("config.json").display(),
+            script.display(),
+            dir.path().display()
+        );
+        let cfg: Config = toml::from_str(&toml).unwrap();
+        let mut engines = ForwardEngines::new(&cfg);
+        let state = DesiredState {
+            version: 1,
+            xray: serde_json::json!({}),
+            files: vec![pierwave_proto::ManagedFile {
+                path: cert.display().to_string(),
+                content: "CERT".into(),
+                mode: 0o644,
+            }],
+            agent_upgrade: None,
+            forwards: vec![DesiredForward {
+                id: "realm-1".into(),
+                listen_port: 0,
+                target_host: "10.0.0.8".into(),
+                target_port: 443,
+                targets: Vec::new(),
+                strategy: Default::default(),
+                engine: ForwardEngine::Realm,
+                protocol: Default::default(),
+                udp: false,
+                listen_transport: None,
+                remote_transport: None,
+                disable_udp: false,
+                proxy_protocol: false,
+                listen_host: None,
+                tunnel: None,
+            }],
+            nodes: Vec::new(),
+        };
+
+        let outcome = apply_state(&state, &cfg, &mut engines).await;
+        assert!(outcome.result.ok, "realm 未监听不影响 apply 结果");
+
+        // 假 realm 用 `echo present > marker` 写观测文件：shell 重定向会**先创建**
+        // 文件、再写入内容，只等 `exists()` 可能读到空文件；这里等**内容非空**。
+        //
+        // 5s 不够：并行跑测试时新脚本的首次 exec 会被进程调度/沙箱扫描拖慢，
+        // 实测可达数秒（本仓库其它用例已为此留 15s）。超时时把观测文件的
+        // 存在性、内容和脚本路径一起带出来，避免只剩一句“超时”没法定位。
+        let deadline = Instant::now() + Duration::from_secs(15);
+        let seen = loop {
+            match std::fs::read_to_string(&marker) {
+                Ok(text) if !text.trim().is_empty() => break text,
+                Ok(_) => {}
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+                Err(error) => panic!("读取假 realm 观测文件失败（{}）：{error}", marker.display()),
+            }
+            assert!(
+                Instant::now() < deadline,
+                "等待假 realm 启动超时（15s）：观测文件 {} 存在={}，脚本 {}",
+                marker.display(),
+                marker.exists(),
+                script.display()
+            );
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        };
+        assert_eq!(
+            seen.trim(),
+            "present",
+            "realm 启动时证书文件必须已经落盘（假 realm 判定：{}）",
+            seen.trim()
+        );
+    }
+}

@@ -1,0 +1,84 @@
+name: Release
+
+on:
+  push:
+    tags: ["v*"]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+env:
+  CARGO_HOME: ${{ github.workspace }}/.cargo-home
+
+jobs:
+  linux:
+    name: linux ${{ matrix.target }}
+    runs-on: ubuntu-latest
+    env:
+      PIERWAVE_RELEASE_SIGNING_KEY: ${{ secrets.PIERWAVE_RELEASE_SIGNING_KEY }}
+    strategy:
+      fail-fast: false
+      matrix:
+        target: [x86_64-unknown-linux-musl, aarch64-unknown-linux-musl]
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - uses: taiki-e/install-action@v2
+        with:
+          tool: cross
+
+      - name: Cache cargo
+        uses: actions/cache@v4
+        with:
+          path: |
+            .cargo-home
+            target
+          key: release-${{ matrix.target }}-${{ hashFiles('**/Cargo.lock') }}
+
+      - name: Build
+        run: cross build --release --locked --target ${{ matrix.target }} -p pierwave-agent
+
+      - name: Package
+        run: |
+          mkdir -p dist
+          cp "target/${{ matrix.target }}/release/pierwave-agent" \
+             "dist/pierwave-agent-${{ matrix.target }}"
+          (cd dist && sha256sum ./* > "SHA256SUMS-${{ matrix.target }}")
+          ls -l dist
+
+      - name: Verify artifacts
+        run: |
+          for f in dist/pierwave-agent-*; do
+            size=$(stat -c%s "$f")
+            file "$f" || true
+            if [ "$size" -lt 500000 ]; then
+              echo "::error::$f 只有 $size 字节，构建产物明显不完整"
+              exit 1
+            fi
+          done
+
+      - name: Sign checksums
+        if: env.PIERWAVE_RELEASE_SIGNING_KEY != ''
+        run: |
+          cargo build --release --locked -p pierwave-agent --bin pierwave-sign
+          sums="dist/SHA256SUMS-${{ matrix.target }}"
+          ./target/release/pierwave-sign "$PIERWAVE_RELEASE_SIGNING_KEY" "$sums" "$sums.sig"
+          ls -l dist
+
+      - name: Release notes from tag
+        run: |
+          git fetch --tags --force origin "+refs/tags/${GITHUB_REF_NAME}:refs/tags/${GITHUB_REF_NAME}"
+          git tag -l --format='%(contents)' "$GITHUB_REF_NAME" > release-notes.md
+          cat release-notes.md
+          if ! grep -qE '^(feat|fix|docs|chore|refactor|perf|test)(\([a-z-]+\))?: ' release-notes.md; then
+            echo "::error::发布说明必须是 annotated tag 的消息，并以 feat / fix / docs / chore / refactor / perf / test 之一加冒号开头"
+            exit 1
+          fi
+
+      - uses: softprops/action-gh-release@v2
+        with:
+          files: dist/*
+          body_path: release-notes.md
