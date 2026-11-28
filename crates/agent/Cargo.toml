@@ -17,7 +17,7 @@ path = "src/bin/sign_release.rs"
 
 [dependencies]
 # 协议与通用工具都按 tag 固定，主控仓库的改动不会悄悄进入本仓构建。
-pierwave-common = { git = "https://github.com/jacob-bytes/pierwave.git", tag = "common-v0.1.0" }
+pierwave-common = { git = "https://github.com/jacob-bytes/pierwave.git", tag = "common-v0.2.0" }
 pierwave-proto = { git = "https://github.com/jacob-bytes/pierwave.git", tag = "proto-v0.1.0" }
 anyhow = "1"
 tokio = { version = "1", features = ["full"] }
