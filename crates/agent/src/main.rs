@@ -1,4 +1,5 @@
 mod config;
+mod cpu;
 mod forward;
 mod network;
 mod nftables;
@@ -49,6 +50,9 @@ static APPLIED_VERSION: AtomicI64 = AtomicI64::new(0);
 struct AgentContext {
     boot_id: String,
     system_info: system_info::SystemInfo,
+    /// CPU 使用率采样器跨重连常驻：重连后第一次心跳也能给出相对上一次的值，
+    /// 不必每次都从「没有基线」重新开始。
+    cpu_sampler: Mutex<cpu::CpuSampler>,
 }
 
 /// 一次收敛的结果；`upgraded` 表示新二进制已替换、需要当前进程退场。
@@ -241,6 +245,7 @@ async fn main() -> Result<()> {
     let context = AgentContext {
         boot_id: uuid::Uuid::new_v4().to_string(),
         system_info,
+        cpu_sampler: Mutex::new(cpu::CpuSampler::new()),
     };
     let mut sampler = TrafficSampler::new();
     let mut traffic_seq = 0u64;
@@ -612,10 +617,18 @@ async fn run_once(
                 let realm_transport = forwards.realm_transport().await;
                 let nftables_available = forwards.nftables_available().await;
                 let interfaces = network::collect_or_warn();
+                let cpu_percent = context
+                    .cpu_sampler
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner())
+                    .sample();
                 let hb = AgentMessage::Heartbeat(sample_heartbeat(
-                    seq,
-                    uptime_start.elapsed().as_secs(),
-                    probe_cache.load(),
+                    HeartbeatSample {
+                        seq,
+                        uptime_secs: uptime_start.elapsed().as_secs(),
+                        latency_ms: probe_cache.load(),
+                        cpu_percent,
+                    },
                     forwards.status_snapshot(),
                     system_info,
                     interfaces,
@@ -1363,10 +1376,20 @@ fn unix_now() -> i64 {
         .unwrap_or(0)
 }
 
-fn sample_heartbeat(
+/// 每一轮心跳都要重新采集的标量。
+///
+/// 单独打包是为了让 [`sample_heartbeat`] 的参数不继续膨胀；`cpu_percent`
+/// 为 `None` 表示未知（平台不支持 / 首次采样 / 读取失败），不是 0。
+#[derive(Debug, Clone, Copy)]
+struct HeartbeatSample {
     seq: u64,
     uptime_secs: u64,
     latency_ms: Option<u32>,
+    cpu_percent: Option<f32>,
+}
+
+fn sample_heartbeat(
+    sample: HeartbeatSample,
     forwards: Vec<ForwardStatus>,
     system_info: &system_info::SystemInfo,
     interfaces: Vec<NetworkInterface>,
@@ -1376,7 +1399,7 @@ fn sample_heartbeat(
     let disk = read_disk();
     let (net_rx_bytes, net_tx_bytes, net_at) = net_heartbeat_fields();
     Heartbeat {
-        seq,
+        seq: sample.seq,
         protocol_version: PROTOCOL_VERSION,
         agent_version: env!("CARGO_PKG_VERSION").to_string(),
         arch: std::env::consts::ARCH.to_string(),
@@ -1387,14 +1410,15 @@ fn sample_heartbeat(
         realm_transport: engines.realm_transport,
         nftables_available: Some(engines.nftables_available),
         tunnel_available: Some(engines.tunnel_available),
-        latency_ms,
+        latency_ms: sample.latency_ms,
         forwards,
         interfaces,
         interfaces_reported: true,
         net_rx_bytes,
         net_tx_bytes,
         net_at,
-        uptime_secs,
+        cpu_percent: sample.cpu_percent,
+        uptime_secs: sample.uptime_secs,
         load1,
         mem_used,
         mem_total,
@@ -1526,6 +1550,16 @@ mod tests {
         }
     }
 
+    /// 测试用心跳标量：默认不带 CPU 使用率（与首次采样 / macOS 一致）。
+    fn sample(seq: u64, uptime_secs: u64, latency_ms: Option<u32>) -> HeartbeatSample {
+        HeartbeatSample {
+            seq,
+            uptime_secs,
+            latency_ms,
+            cpu_percent: None,
+        }
+    }
+
     fn read(path: &Path) -> String {
         std::fs::read_to_string(path).unwrap()
     }
@@ -1565,9 +1599,7 @@ mod tests {
         }];
         let system_info = system_info_fixture();
         let hb = sample_heartbeat(
-            1,
-            2,
-            Some(23),
+            sample(1, 2, Some(23)),
             forwards.clone(),
             &system_info,
             vec![NetworkInterface {
@@ -1592,11 +1624,27 @@ mod tests {
             Some(true),
             "目标可达性必须随心跳上报"
         );
+        assert_eq!(
+            hb.cpu_percent, None,
+            "测试默认没有 CPU 采样：未知不能写成 0"
+        );
+
+        // CPU 使用率原样透传到心跳（0–100），None / 有值必须能区分。
+        let with_cpu = HeartbeatSample {
+            cpu_percent: Some(37.5),
+            ..sample(2, 3, Some(23))
+        };
+        let hb = sample_heartbeat(
+            with_cpu,
+            Vec::new(),
+            &system_info,
+            Vec::new(),
+            caps(Path::new(realm::DEFAULT_BIN), None, false),
+        );
+        assert_eq!(hb.cpu_percent, Some(37.5));
 
         let missing = sample_heartbeat(
-            1,
-            2,
-            None,
+            sample(1, 2, None),
             Vec::new(),
             &system_info::SystemInfo::default(),
             Vec::new(),
@@ -1617,9 +1665,7 @@ mod tests {
         let system_info = system_info::SystemInfo::default();
 
         let absent = sample_heartbeat(
-            1,
-            0,
-            None,
+            sample(1, 0, None),
             Vec::new(),
             &system_info,
             Vec::new(),
@@ -1638,9 +1684,7 @@ mod tests {
             std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o755)).unwrap();
         }
         let installed = sample_heartbeat(
-            2,
-            0,
-            None,
+            sample(2, 0, None),
             Vec::new(),
             &system_info,
             Vec::new(),
@@ -1655,9 +1699,7 @@ mod tests {
 
         std::fs::remove_file(&bin).unwrap();
         let removed = sample_heartbeat(
-            3,
-            0,
-            None,
+            sample(3, 0, None),
             Vec::new(),
             &system_info,
             Vec::new(),
@@ -1744,9 +1786,7 @@ mod tests {
 
         // 心跳结构体携带该值（主控据此做能力门禁）。
         let hb = sample_heartbeat(
-            1,
-            0,
-            None,
+            sample(1, 0, None),
             Vec::new(),
             &system_info::SystemInfo::default(),
             Vec::new(),
@@ -2069,9 +2109,7 @@ mod tests {
         assert!(status[0].error.is_empty());
 
         let hb = sample_heartbeat(
-            1,
-            0,
-            None,
+            sample(1, 0, None),
             supervisor.status_snapshot(),
             &system_info::SystemInfo::default(),
             Vec::new(),
