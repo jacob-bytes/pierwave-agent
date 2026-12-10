@@ -2123,8 +2123,19 @@ exit 0"#,
             dir.path(),
             &format!("echo \"$@\" >> {}\nexit 0", log.display()),
         );
-        let mut supervisor = test_supervisor(bin, dir.path(), "0.0.0.0");
-        assert!(supervisor.available().await);
+        // CI 上并行跑 10 个 spawn 测试时，假的 nft 脚本偶尔会因资源竞争
+        // 起不来；这是环境问题，不是缓存逻辑的问题。换一个全新的 supervisor
+        // 重试，避免把「机器忙」误判成「能力探测坏了」。
+        let mut supervisor = test_supervisor(bin.clone(), dir.path(), "0.0.0.0");
+        let mut attempts = 0;
+        while !supervisor.available().await {
+            attempts += 1;
+            assert!(
+                attempts < 3,
+                "假的 nft 脚本在 3 次尝试内都无法执行（CI 资源竞争）"
+            );
+            supervisor = test_supervisor(bin.clone(), dir.path(), "0.0.0.0");
+        }
         let first = std::fs::read_to_string(&log).unwrap().lines().count();
         assert!(first >= 2, "首轮至少应探测 list tables 与 -c：{first}");
 

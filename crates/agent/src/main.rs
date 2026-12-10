@@ -1,6 +1,8 @@
 mod config;
 mod cpu;
 mod forward;
+mod metrics;
+mod net_sample;
 mod network;
 mod nftables;
 mod probe;
@@ -26,8 +28,8 @@ use futures_util::{SinkExt, StreamExt};
 use pierwave_common::fs_security;
 use pierwave_proto::{
     AgentHello, AgentMessage, AgentUpgradePlan, ApplyResult, DesiredForward, DesiredState,
-    ForwardEngine, ForwardStatus, Heartbeat, MasterMessage, NetworkInterface, TrafficReport,
-    PROTOCOL_VERSION,
+    ForwardEngine, ForwardStatus, Heartbeat, MasterMessage, NetSample, NetworkInterface,
+    TrafficReport, PROTOCOL_VERSION,
 };
 use tokio_tungstenite::tungstenite::Message;
 
@@ -468,6 +470,11 @@ async fn run_once(
     let mut heartbeat = tokio::time::interval(Duration::from_secs(15));
     let traffic_interval = cfg.stats_interval_secs.max(1);
     let mut traffic = tokio::time::interval(Duration::from_secs(traffic_interval));
+    // 每秒网卡帧独立于 15 秒心跳；首次立即发一帧建立主控的差分基线。
+    // 断线时整个 `select` 退出，计时器随之停止；重连后从新一次读取重新开始。
+    let mut net_schedule = net_sample::NetSampleSchedule::new(Instant::now());
+    // 心跳可复用最近 2 秒内的每秒帧，避免同一时刻重复读 `/proc/net/dev`。
+    let mut last_net_sample: Option<NetSample> = None;
     let uptime_start = std::time::Instant::now();
     let mut seq = 0u64;
 
@@ -578,7 +585,14 @@ async fn run_once(
                     Ok(MasterMessage::Ping) => {
                         let realm_transport = forwards.realm_transport().await;
                         let forwards = forwards.status_snapshot();
-                        let (net_rx_bytes, net_tx_bytes, net_at) = net_heartbeat_fields();
+                        // 2 秒内已经发过每秒帧就直接复用，避免重复读文件。
+                        let (net_rx_bytes, net_tx_bytes, net_at) =
+                            match net_sample::heartbeat_sample(last_net_sample, unix_now()) {
+                                Some(sample) => {
+                                    (Some(sample.rx_bytes), Some(sample.tx_bytes), Some(sample.at))
+                                }
+                                None => net_heartbeat_fields(),
+                            };
                         let fallback = serde_json::json!({
                             "type": "heartbeat",
                             "seq": 0,
@@ -610,6 +624,18 @@ async fn run_once(
                     Err(e) => tracing::warn!(error = %e, "unknown master message"),
                 }
             }
+            _ = tokio::time::sleep_until(net_schedule.deadline().into()) => {
+                // 与心跳同一个采集来源；读取失败时直接跳过，绝不发 0。
+                let at = unix_now();
+                if let Some(frame) = net_sample::frame(network::collect_net_counters(), at) {
+                    if let AgentMessage::NetSample(sample) = &frame {
+                        last_net_sample = Some(*sample);
+                    }
+                    ws.send(Message::Text(serde_json::to_string(&frame)?)).await?;
+                }
+                // 从**本次实际结束时刻**重新计时，慢一轮不会追帧连发。
+                net_schedule.advance(Instant::now());
+            }
             _ = heartbeat.tick() => {
                 // 先做一次轻量对账：realm 崩溃时最多一个心跳周期就恢复。
                 forwards.reconcile().await;
@@ -622,12 +648,19 @@ async fn run_once(
                     .lock()
                     .unwrap_or_else(|poisoned| poisoned.into_inner())
                     .sample();
+                // 连接数 / 进程数每轮心跳重新读：读不到就是 None（未知），不是 0。
+                let conn_count = metrics::conn_count();
+                let process_count = metrics::process_count();
                 let hb = AgentMessage::Heartbeat(sample_heartbeat(
                     HeartbeatSample {
                         seq,
                         uptime_secs: uptime_start.elapsed().as_secs(),
                         latency_ms: probe_cache.load(),
                         cpu_percent,
+                        conn_count,
+                        process_count,
+                        // 复用最近一次每秒帧，避免与 1 秒采样同时读 `/proc/net/dev`。
+                        net_sample: net_sample::heartbeat_sample(last_net_sample, unix_now()),
                     },
                     forwards.status_snapshot(),
                     system_info,
@@ -1386,6 +1419,13 @@ struct HeartbeatSample {
     uptime_secs: u64,
     latency_ms: Option<u32>,
     cpu_percent: Option<f32>,
+    /// `/proc/net/tcp*` 里 ESTABLISHED 的条目数；`None` = 未知。
+    conn_count: Option<u32>,
+    /// `/proc/loadavg` 的 `running/total` 里的 total；`None` = 未知。
+    process_count: Option<u32>,
+    /// 可复用的最新每秒网卡帧（协议 33）。`None` = 没有 2 秒内的新帧，
+    /// 由 [`net_heartbeat_fields`] 自己读一次兜底。
+    net_sample: Option<NetSample>,
 }
 
 fn sample_heartbeat(
@@ -1397,7 +1437,11 @@ fn sample_heartbeat(
 ) -> Heartbeat {
     let (load1, mem_used, mem_total) = read_load_and_mem();
     let disk = read_disk();
-    let (net_rx_bytes, net_tx_bytes, net_at) = net_heartbeat_fields();
+    // 优先用 1 秒帧的采样（少读一次 `/proc/net/dev`）；没有新帧时才自己读。
+    let (net_rx_bytes, net_tx_bytes, net_at) = match sample.net_sample {
+        Some(net) => (Some(net.rx_bytes), Some(net.tx_bytes), Some(net.at)),
+        None => net_heartbeat_fields(),
+    };
     Heartbeat {
         seq: sample.seq,
         protocol_version: PROTOCOL_VERSION,
@@ -1418,6 +1462,8 @@ fn sample_heartbeat(
         net_tx_bytes,
         net_at,
         cpu_percent: sample.cpu_percent,
+        conn_count: sample.conn_count,
+        process_count: sample.process_count,
         uptime_secs: sample.uptime_secs,
         load1,
         mem_used,
@@ -1557,11 +1603,36 @@ mod tests {
             uptime_secs,
             latency_ms,
             cpu_percent: None,
+            conn_count: None,
+            process_count: None,
+            net_sample: None,
         }
     }
 
     fn read(path: &Path) -> String {
         std::fs::read_to_string(path).unwrap()
+    }
+
+    /// 心跳优先复用 1 秒帧：三个网卡字段必须与帧完全一致，不能再读一次文件。
+    #[test]
+    fn heartbeat_reuses_the_per_second_net_sample() {
+        let hb = sample_heartbeat(
+            HeartbeatSample {
+                net_sample: Some(NetSample {
+                    at: 1_763_000_042,
+                    rx_bytes: 7_654_321,
+                    tx_bytes: 1_234_567,
+                }),
+                ..sample(1, 2, None)
+            },
+            Vec::new(),
+            &system_info::SystemInfo::default(),
+            Vec::new(),
+            caps(Path::new(realm::DEFAULT_BIN), None, false),
+        );
+        assert_eq!(hb.net_rx_bytes, Some(7_654_321));
+        assert_eq!(hb.net_tx_bytes, Some(1_234_567));
+        assert_eq!(hb.net_at, Some(1_763_000_042));
     }
 
     #[test]
@@ -1628,20 +1699,32 @@ mod tests {
             hb.cpu_percent, None,
             "测试默认没有 CPU 采样：未知不能写成 0"
         );
+        assert_eq!(
+            hb.conn_count, None,
+            "测试默认没有连接数采样：未知不能写成 0"
+        );
+        assert_eq!(
+            hb.process_count, None,
+            "测试默认没有进程数采样：未知不能写成 0"
+        );
 
-        // CPU 使用率原样透传到心跳（0–100），None / 有值必须能区分。
-        let with_cpu = HeartbeatSample {
+        // CPU / 连接数 / 进程数原样透传到心跳，None / 有值必须能区分。
+        let with_metrics = HeartbeatSample {
             cpu_percent: Some(37.5),
+            conn_count: Some(0),
+            process_count: Some(512),
             ..sample(2, 3, Some(23))
         };
         let hb = sample_heartbeat(
-            with_cpu,
+            with_metrics,
             Vec::new(),
             &system_info,
             Vec::new(),
             caps(Path::new(realm::DEFAULT_BIN), None, false),
         );
         assert_eq!(hb.cpu_percent, Some(37.5));
+        assert_eq!(hb.conn_count, Some(0), "0 条连接是真实读数，不是未知");
+        assert_eq!(hb.process_count, Some(512));
 
         let missing = sample_heartbeat(
             sample(1, 2, None),
