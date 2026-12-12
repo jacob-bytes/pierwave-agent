@@ -57,7 +57,7 @@ pub struct Config {
     /// nftables 引擎的 `nft` 可执行文件；默认从 PATH 取。
     #[serde(default = "default_nft_bin")]
     pub nft_bin: String,
-    /// Agent 的持久状态目录（realm.toml 落在这里）；不存在会自动创建。
+    /// Agent 的持久状态目录（realm.toml、本地规则与已应用指纹缓存）；不存在会自动创建。
     #[serde(default = "default_state_dir")]
     pub state_dir: String,
     /// 网络质量探测目标（TCP）。默认公共 DNS 的 443，握手即可测 RTT。

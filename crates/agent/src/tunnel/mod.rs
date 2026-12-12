@@ -62,7 +62,7 @@ use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use anyhow::{anyhow, bail, Context, Result};
 use base64::Engine as _;
@@ -103,6 +103,13 @@ const TARGET_CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 const ACCEPT_BACKOFF: Duration = Duration::from_millis(100);
 /// 连接数超限的 warn 节流周期。
 const REJECT_WARN_INTERVAL: Duration = Duration::from_secs(30);
+
+/// proof 被判「重放」后的额外重试次数（不含首次尝试）。
+///
+/// TLS 的 proof 是 `HMAC(hop_secret, hop_id || 秒级时间戳)`：同一秒内的第二次
+/// 拨号必然得到相同 proof，被服务端 replay cache 拒绝。这里不升级协议，
+/// 只把「同一秒失败」当成可重试错误，等过秒界后换一个新 proof 再拨。
+const REPLAY_RETRY_LIMIT: usize = 3;
 
 /// 搬运缓冲区：32 KiB，而不是 `copy_bidirectional` 默认的 8 KiB。
 ///
@@ -1029,6 +1036,12 @@ pub struct TunnelClient {
     rekey_interval: Duration,
     /// 仅测试用：覆盖 ClientHello 的时间戳，用来验证服务端的窗口/重放。
     proof_timestamp: Option<u64>,
+    /// 仅测试用：按顺序消费 ClientHello 时间戳，模拟「同一秒失败、跨秒成功」。
+    #[cfg(test)]
+    proof_clock: Option<Arc<Mutex<Vec<u64>>>>,
+    /// 仅测试用：覆盖 replay 重试等待，避免单测真的睡到下一秒。
+    #[cfg(test)]
+    replay_retry_delay: Option<Duration>,
 }
 
 impl TunnelClient {
@@ -1054,6 +1067,10 @@ impl TunnelClient {
             noise_quic_pin: OnceLock::new(),
             rekey_interval: DEFAULT_REKEY_INTERVAL,
             proof_timestamp: None,
+            #[cfg(test)]
+            proof_clock: None,
+            #[cfg(test)]
+            replay_retry_delay: None,
         }
     }
 
@@ -1096,6 +1113,10 @@ impl TunnelClient {
             noise_quic_pin: OnceLock::new(),
             rekey_interval: DEFAULT_REKEY_INTERVAL,
             proof_timestamp: None,
+            #[cfg(test)]
+            proof_clock: None,
+            #[cfg(test)]
+            replay_retry_delay: None,
         }
     }
 
@@ -1159,7 +1180,34 @@ impl TunnelClient {
     }
 
     /// 建连、握手、发首帧地址，返回可读写帧的连接。
+    ///
+    /// TLS 的 proof 只由秒级时间戳决定：同一秒的第二次拨号会被服务端
+    /// replay cache 拒绝。这里把「重放」当成可重试错误，等过秒界后重拨
+    /// （最多 [`REPLAY_RETRY_LIMIT`] 次）；协议本身不变。
     pub async fn connect(&self, target: &TargetAddr) -> Result<TunnelConnection> {
+        let mut retries = 0;
+        loop {
+            match self.connect_once(target).await {
+                Ok(connection) => return Ok(connection),
+                Err(error) if retries < REPLAY_RETRY_LIMIT && is_replay_rejection(&error) => {
+                    retries += 1;
+                    let delay = self.replay_retry_delay();
+                    tracing::warn!(
+                        attempt = retries,
+                        limit = REPLAY_RETRY_LIMIT,
+                        delay_ms = delay.as_millis() as u64,
+                        error = %error,
+                        "proof 被判重放，跨秒后重试 / proof rejected as replay; retrying across the second boundary"
+                    );
+                    tokio::time::sleep(delay).await;
+                }
+                Err(error) => return Err(error),
+            }
+        }
+    }
+
+    /// 单次拨号（不含 replay 重试）。
+    async fn connect_once(&self, target: &TargetAddr) -> Result<TunnelConnection> {
         let tcp = match timeout(TARGET_CONNECT_TIMEOUT, TcpStream::connect(self.server_addr)).await
         {
             Ok(Ok(tcp)) => tcp,
@@ -1260,12 +1308,38 @@ impl TunnelClient {
         Ok(connection)
     }
 
+    /// 下一次拨号使用的 ClientHello 时间戳。
+    ///
+    /// 测试可以通过 `proof_clock` 显式给出一串时间戳（例如“同一秒失败、
+    /// 下一秒成功”），其余情况仍用真实系统时钟。
+    fn next_proof_timestamp(&self) -> u64 {
+        #[cfg(test)]
+        if let Some(clock) = &self.proof_clock {
+            let mut timestamps = clock
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            if !timestamps.is_empty() {
+                return timestamps.remove(0);
+            }
+        }
+        self.proof_timestamp.unwrap_or_else(handshake::unix_now)
+    }
+
+    /// replay 重试前的等待：测试可覆盖，生产等过秒界再加随机抖动。
+    fn replay_retry_delay(&self) -> Duration {
+        #[cfg(test)]
+        if let Some(delay) = self.replay_retry_delay {
+            return delay;
+        }
+        replay_retry_delay(SystemTime::now())
+    }
+
     /// TLS 层的 hop 认证：版本、hop、时间窗、HMAC proof、重放。
     async fn exchange_tls_hello(
         &self,
         tls: &mut tokio_rustls::client::TlsStream<TcpStream>,
     ) -> Result<()> {
-        let timestamp = self.proof_timestamp.unwrap_or_else(handshake::unix_now);
+        let timestamp = self.next_proof_timestamp();
         let hello = ClientHello::new(&self.hop_secret, self.hop_id.clone(), timestamp);
         timeout(HANDSHAKE_TIMEOUT, hello.write(tls))
             .await
@@ -1292,6 +1366,43 @@ impl TunnelClient {
         }
         Ok(())
     }
+}
+
+/// 这个错误是不是「同一秒的 proof 已被用过」。
+///
+/// 服务端的 `HandshakeError::Replayed` 会把中英双语原因写进 ServerHello，
+/// 客户端只能从文本识别；这里只匹配这一种稳定文案，不把其它握手失败
+/// （证书、PSK、时间窗）误判成可重试。
+fn is_replay_rejection(error: &anyhow::Error) -> bool {
+    let text = format!("{error:#}");
+    text.contains("重放") || text.contains("replay")
+}
+
+/// 重拨前的等待：先睡到**下一个整秒**，再加 0–1 秒随机抖动。
+///
+/// 跨秒是正确性要求（新 proof 的时间戳必须变化），随机抖动只是避免多条
+/// 隧道在同一秒边界同时重拨。最坏等待 < 2s，仍在拨号超时预算内。
+fn replay_retry_delay(now: SystemTime) -> Duration {
+    let nanos = now
+        .duration_since(UNIX_EPOCH)
+        .map(|elapsed| elapsed.subsec_nanos())
+        .unwrap_or(0);
+    let until_next_second = u64::from(1_000_000_000u32.saturating_sub(nanos));
+    Duration::from_nanos(until_next_second + replay_jitter(now))
+}
+
+/// 0–999,999,999 纳秒的抖动。用 splitmix64 混入进程 id，避免所有连接同相。
+fn replay_jitter(now: SystemTime) -> u64 {
+    let nanos = now
+        .duration_since(UNIX_EPOCH)
+        .map(|elapsed| elapsed.as_nanos() as u64)
+        .unwrap_or(0);
+    let mut x = nanos ^ (u64::from(std::process::id()) << 17);
+    x = x.wrapping_add(0x9e37_79b9_7f4a_7c15);
+    x = (x ^ (x >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+    x = (x ^ (x >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+    x ^= x >> 31;
+    x % 1_000_000_000
 }
 
 /// 一条已建立的隧道。底层可能是 TLS 或 Noise，上层只按帧语义读写。
@@ -1603,7 +1714,7 @@ mod tests {
     use std::path::{Path, PathBuf};
     use std::sync::atomic::{AtomicUsize, Ordering};
     use std::sync::{Arc, Mutex};
-    use std::time::{Duration, Instant};
+    use std::time::{Duration, Instant, UNIX_EPOCH};
 
     use pierwave_proto::{DesiredForward, ForwardEngine, TunnelRole, TunnelSpec, TunnelTargetRule};
     use rustls::pki_types::ServerName;
@@ -1618,7 +1729,7 @@ mod tests {
     use super::{
         client_tls_config, roots_from_pem, TargetRule, TunnelClient, TunnelConnection,
         TunnelSecurity, TunnelServer, TunnelServerConfig, TunnelStatsHandle, TunnelSupervisor,
-        DEFAULT_MAX_CONNECTIONS,
+        DEFAULT_MAX_CONNECTIONS, REPLAY_RETRY_LIMIT,
     };
 
     const CA_PEM: &str = include_str!("../../tests/fixtures/tunnel-ca.pem");
@@ -1968,6 +2079,8 @@ mod tests {
 
         let mut replay_client = client_with_fixture_ca(harness.addr);
         replay_client.proof_timestamp = Some(timestamp);
+        // 固定时间戳 + 零等待：重试只会拿到同一个 proof，最后仍必须失败。
+        replay_client.replay_retry_delay = Some(Duration::ZERO);
         let error = replay_client
             .connect(&TargetAddr::Ip(echo_addr))
             .await
@@ -1982,6 +2095,96 @@ mod tests {
         tunnel.send_close().await.expect("发送 CLOSE");
         wait_for_active(&harness.stats, 0).await;
         echo_task.abort();
+    }
+
+    /// A2：同一秒的 proof 被 replay cache 拒绝后，拨号必须跨秒重试并成功。
+    #[tokio::test]
+    async fn replayed_proof_is_retried_across_the_second_boundary() {
+        let harness = Harness::start(DEFAULT_MAX_CONNECTIONS).await;
+        let (echo_addr, echo_task) = spawn_echo().await;
+        let timestamp = handshake::unix_now();
+
+        // 先用 T 建一条连接，让服务端重放缓存确实记住这个 proof。
+        let mut first_client = client_with_fixture_ca(harness.addr);
+        first_client.proof_timestamp = Some(timestamp);
+        let mut first = connect(&first_client, echo_addr).await;
+
+        // 第二次拨号：同一秒（T）两次被拒，第三次跨到 T+1 后成功。
+        let mut retry_client = client_with_fixture_ca(harness.addr);
+        let clock = Arc::new(Mutex::new(vec![timestamp, timestamp, timestamp + 1]));
+        retry_client.proof_clock = Some(Arc::clone(&clock));
+        retry_client.replay_retry_delay = Some(Duration::ZERO);
+        let mut retried = retry_client
+            .connect(&TargetAddr::Ip(echo_addr))
+            .await
+            .expect("replay 拒绝后必须跨秒重试成功");
+        assert_eq!(clock.lock().unwrap().len(), 0, "三次拨号应各消费一个时间戳");
+
+        retried
+            .send_data(b"after-retry")
+            .await
+            .expect("重试后连接可用");
+        assert_eq!(recv_exact(&mut retried, 11).await, b"after-retry");
+        first.send_data(b"first-ok").await.expect("原有连接仍可用");
+        assert_eq!(recv_exact(&mut first, 8).await, b"first-ok");
+
+        retried.send_close().await.expect("发送 CLOSE");
+        first.send_close().await.expect("发送 CLOSE");
+        wait_for_active(&harness.stats, 0).await;
+        echo_task.abort();
+    }
+
+    /// A2：重试有上限；连续重放必须放弃，不能无限重拨。
+    #[tokio::test]
+    async fn replay_retries_are_bounded() {
+        let harness = Harness::start(DEFAULT_MAX_CONNECTIONS).await;
+        let (echo_addr, echo_task) = spawn_echo().await;
+        let timestamp = handshake::unix_now();
+
+        // 先占住这一秒的 proof。
+        let mut first_client = client_with_fixture_ca(harness.addr);
+        first_client.proof_timestamp = Some(timestamp);
+        let mut first = connect(&first_client, echo_addr).await;
+
+        let mut client = client_with_fixture_ca(harness.addr);
+        let attempts = REPLAY_RETRY_LIMIT + 2;
+        let clock = Arc::new(Mutex::new(vec![timestamp; attempts]));
+        client.proof_clock = Some(Arc::clone(&clock));
+        client.replay_retry_delay = Some(Duration::ZERO);
+        let error = client
+            .connect(&TargetAddr::Ip(echo_addr))
+            .await
+            .err()
+            .expect("每次都是重放，最终必须失败");
+        assert!(format!("{error:#}").contains("重放"), "{error:#}");
+        assert_eq!(
+            clock.lock().unwrap().len(),
+            attempts - (1 + REPLAY_RETRY_LIMIT),
+            "首次 + {REPLAY_RETRY_LIMIT} 次重试后必须停止"
+        );
+
+        first.send_close().await.expect("发送 CLOSE");
+        wait_for_active(&harness.stats, 0).await;
+        echo_task.abort();
+    }
+
+    #[test]
+    fn replay_retry_delay_always_crosses_the_second_boundary() {
+        // 0.4s → 至少要睡到 1.0s；再叠加 0–1s 抖动，总等待 < 2s。
+        let delay = super::replay_retry_delay(UNIX_EPOCH + Duration::from_millis(400));
+        assert!(delay >= Duration::from_millis(600), "{delay:?}");
+        assert!(delay < Duration::from_millis(2600), "{delay:?}");
+
+        // 已经贴着秒界：仍要等到下一秒，不能在同一秒内重试。
+        let edge = super::replay_retry_delay(UNIX_EPOCH + Duration::from_millis(999));
+        assert!(edge >= Duration::from_millis(1), "{edge:?}");
+
+        assert!(super::is_replay_rejection(&anyhow::anyhow!(
+            "隧道握手被服务端拒绝 / tunnel handshake rejected by server: proof 已使用过（重放）/ proof has already been used (replay)"
+        )));
+        assert!(!super::is_replay_rejection(&anyhow::anyhow!(
+            "TLS 握手失败 / TLS handshake failed: 证书链不受信任"
+        )));
     }
 
     fn noise_client(addr: SocketAddr) -> TunnelClient {

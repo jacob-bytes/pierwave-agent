@@ -27,7 +27,7 @@ use std::process::Stdio;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime};
 
-use pierwave_proto::{DesiredForward, ForwardEngine, ForwardStatus, TargetProbe};
+use pierwave_proto::{DesiredForward, ForwardEngine, ForwardStatus, ForwardStrategy, TargetProbe};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::oneshot;
 use tokio::task::JoinHandle;
@@ -1047,8 +1047,21 @@ fn rule_bind_host<'a>(rule: &'a DesiredForward, fallback: &'a str) -> &'a str {
 /// 端点加 `network = { use_udp = false }`；`udp` 模式在 realm 里不支持（主控已拒绝）。
 /// `no_tcp` / `use_udp` 是 **`[network]` 的全局开关**，不写在每个 endpoint 里
 /// （endpoint 只有 `network` 子表可覆盖，顶层不收这两个键）。多目标时第一个写 `remote`，
-/// 其余写 `extra_remotes`，并加 `balance = "roundrobin: ..."`——
-/// 本轮不带权重，每个目标权重都是 1。排序由调用方/本函数按监听端口固定，
+/// 其余写 `extra_remotes`，并加 `balance = "<algorithm>: <weights>"`。
+///
+/// 策略映射（realm 2.9 的 realm_lb 只有 `roundrobin` / `iphash` 两种算法，
+/// `Balance` 里不存在 failover / least-conn）：
+///
+/// * `round_robin` / `weighted` → `roundrobin`（realm 的轮询本身按权重分块，
+///   因此两种策略都写真实权重）；
+/// * `ip_hashed` → `iphash`；
+/// * `failover` / `lowest_latency` / `least_conn` → realm 没有对应算法，
+///   **显式回退**成 `roundrobin`（仍带权重），并在配置里写一行注释说明。
+///   宁可明确降级，也不生成 realm 会 panic 的未知算法名。
+///
+/// 权重缺省用协议默认值 [`pierwave_proto::default_target_weight`]（1）；
+/// 0 会抬到 1、超过 255 会夹到 255——realm 用 `u8` 解析权重，超范围会被
+/// 静默丢掉，导致权重个数与目标个数不一致。排序由调用方/本函数按监听端口固定，
 /// 同一组规则重复渲染必须逐字节一致（否则内容哈希会抖，子进程会被反复重启）。
 pub fn render_config(
     rules: &[DesiredForward],
@@ -1146,8 +1159,19 @@ pub fn render_config(
                 .map(|(host, port)| format!("\"{}\"", toml_escape(&format_addr(host, *port))))
                 .collect();
             let _ = writeln!(out, "extra_remotes = [{}]", extras.join(", "));
-            let weights = vec!["1"; targets.len()].join(", ");
-            let _ = writeln!(out, "balance = \"roundrobin: {weights}\"");
+            let (algorithm, fallback_from) = realm_balance_algorithm(rule.strategy);
+            if let Some(requested) = fallback_from {
+                // 明确写出降级，避免运维在 realm.toml 里误以为策略生效。
+                let _ = writeln!(
+                    out,
+                    "# realm 不支持 {requested} 选路，已回退为 {algorithm}（权重仍然生效）"
+                );
+            }
+            let weights: Vec<String> = rule_target_weights(rule, targets.len())
+                .into_iter()
+                .map(|weight| weight.to_string())
+                .collect();
+            let _ = writeln!(out, "balance = \"{algorithm}: {}\"", weights.join(", "));
         }
         // 键顺序固定：listen → remote → extra_remotes → balance →
         // listen_transport → remote_transport → network。
@@ -1348,6 +1372,55 @@ fn rule_targets(rule: &DesiredForward) -> Vec<(&str, i64)> {
     }
 }
 
+/// 规则策略 → realm 的 `balance` 算法。
+///
+/// 返回 `(算法, 回退来源)`：第二项非空表示该策略 realm 没有对应实现，已回退成
+/// 第一项，调用方要在生成的配置里把降级写清楚。realm_lb 只提供
+/// `roundrobin` / `iphash` 两种算法（`Strategy::Off` 会永远选中 `remote`，
+/// 等于把 `extra_remotes` 全部丢掉，不能拿来当 failover 用）。
+fn realm_balance_algorithm(strategy: ForwardStrategy) -> (&'static str, Option<&'static str>) {
+    match strategy {
+        // realm 的 roundrobin 本身按权重分块，weighted 直接复用同一算法。
+        ForwardStrategy::RoundRobin | ForwardStrategy::Weighted => ("roundrobin", None),
+        ForwardStrategy::IpHashed => ("iphash", None),
+        ForwardStrategy::Failover | ForwardStrategy::LowestLatency | ForwardStrategy::LeastConn => {
+            ("roundrobin", Some(strategy_token(strategy)))
+        }
+    }
+}
+
+/// 策略在协议 / 前端里使用的稳定名字（写进配置注释，不参与转发语义）。
+fn strategy_token(strategy: ForwardStrategy) -> &'static str {
+    match strategy {
+        ForwardStrategy::RoundRobin => "round_robin",
+        ForwardStrategy::Failover => "failover",
+        ForwardStrategy::LowestLatency => "lowest_latency",
+        ForwardStrategy::IpHashed => "ip_hashed",
+        ForwardStrategy::Weighted => "weighted",
+        ForwardStrategy::LeastConn => "least_conn",
+    }
+}
+
+/// 与 [`rule_targets`] 同序的权重列表。
+///
+/// 旧主控/旧数据可能没有 `targets`（单目标，不会渲染 balance）；多目标时
+/// 缺字段走 serde 默认 1，这里再兜一次 0：realm 用 `u8` 解析权重，0 权重
+/// 会让某个目标永远选不到，超 255 会被静默丢弃、权重个数与目标个数对不上。
+fn rule_target_weights(rule: &DesiredForward, count: usize) -> Vec<u32> {
+    (0..count)
+        .map(|index| {
+            rule.targets
+                .get(index)
+                .map(|target| normalize_target_weight(target.weight))
+                .unwrap_or_else(pierwave_proto::default_target_weight)
+        })
+        .collect()
+}
+
+fn normalize_target_weight(weight: u32) -> u32 {
+    weight.clamp(1, u32::from(u8::MAX))
+}
+
 /// `host:port`；IPv6 字面量补方括号（realm 按 `host:port` 解析地址）。
 fn format_addr(host: &str, port: i64) -> String {
     if host.contains(':') && !host.starts_with('[') {
@@ -1457,6 +1530,30 @@ mod tests {
         spec
     }
 
+    /// 带策略与逐目标权重的规则；目标顺序即 `extra_remotes` 顺序。
+    fn weighted_rule(
+        id: &str,
+        listen_port: i64,
+        strategy: ForwardStrategy,
+        targets: &[(&str, i64, u32)],
+    ) -> DesiredForward {
+        let mut spec = realm_rule(id, listen_port, &[]);
+        spec.strategy = strategy;
+        for (host, port, weight) in targets {
+            spec.targets.push(ForwardTarget {
+                host: (*host).into(),
+                port: *port,
+                server_id: String::new(),
+                weight: *weight,
+            });
+        }
+        if let Some((host, port, _)) = targets.first() {
+            spec.target_host = (*host).into();
+            spec.target_port = *port;
+        }
+        spec
+    }
+
     /// 集中测试用渲染：默认 warn 级别，失败即 panic。
     fn render(rules: &[DesiredForward]) -> String {
         render_config(rules, "0.0.0.0", "warn").expect("测试规则必须能渲染")
@@ -1513,6 +1610,120 @@ mod tests {
         );
         assert!(toml.contains("balance = \"roundrobin: 1, 1\""), "{toml}");
         assert_eq!(toml.matches("[[endpoints]]").count(), 1);
+    }
+
+    /// 加权策略：每个目标的 `weight` 原样进 `balance`，顺序与 `remote` 对齐。
+    #[test]
+    fn weighted_strategy_writes_per_target_weights() {
+        let toml = render(&[weighted_rule(
+            "r1",
+            30001,
+            ForwardStrategy::Weighted,
+            &[
+                ("10.0.0.2", 443, 3),
+                ("10.0.0.3", 8443, 1),
+                ("10.0.0.4", 443, 2),
+            ],
+        )]);
+
+        assert!(toml.contains("remote = \"10.0.0.2:443\""), "{toml}");
+        assert!(
+            toml.contains("extra_remotes = [\"10.0.0.3:8443\", \"10.0.0.4:443\"]"),
+            "{toml}"
+        );
+        assert!(toml.contains("balance = \"roundrobin: 3, 1, 2\""), "{toml}");
+        assert!(
+            !toml.contains("不支持"),
+            "weighted 有对应算法，不能写回退注释：{toml}"
+        );
+    }
+
+    /// 轮询策略也写真实权重：realm 的 roundrobin 是带权轮询，没有「等权」变体。
+    #[test]
+    fn roundrobin_strategy_keeps_weights() {
+        let toml = render(&[weighted_rule(
+            "r1",
+            30001,
+            ForwardStrategy::RoundRobin,
+            &[("10.0.0.2", 443, 5), ("10.0.0.3", 443, 2)],
+        )]);
+        assert!(toml.contains("balance = \"roundrobin: 5, 2\""), "{toml}");
+    }
+
+    /// `ip_hashed` 映射到 realm 的 `iphash`，权重同样带过去。
+    #[test]
+    fn ip_hashed_strategy_maps_to_iphash() {
+        let toml = render(&[weighted_rule(
+            "r1",
+            30001,
+            ForwardStrategy::IpHashed,
+            &[("10.0.0.2", 443, 4), ("10.0.0.3", 443, 1)],
+        )]);
+        assert!(toml.contains("balance = \"iphash: 4, 1\""), "{toml}");
+        assert!(!toml.contains("roundrobin"), "{toml}");
+    }
+
+    /// realm 没有 failover / lowest_latency / least_conn：显式回退成带权轮询，
+    /// 并在配置注释里写明原策略，绝不生成 realm 会 panic 的未知算法名。
+    #[test]
+    fn unsupported_strategies_fall_back_to_roundrobin_explicitly() {
+        for (strategy, token) in [
+            (ForwardStrategy::Failover, "failover"),
+            (ForwardStrategy::LowestLatency, "lowest_latency"),
+            (ForwardStrategy::LeastConn, "least_conn"),
+        ] {
+            let toml = render(&[weighted_rule(
+                "r1",
+                30001,
+                strategy,
+                &[("10.0.0.2", 443, 2), ("10.0.0.3", 443, 1)],
+            )]);
+            assert!(
+                toml.contains(&format!("# realm 不支持 {token} 选路，已回退为 roundrobin")),
+                "{strategy:?} 必须写明确的回退注释：{toml}"
+            );
+            assert!(toml.contains("balance = \"roundrobin: 2, 1\""), "{toml}");
+        }
+    }
+
+    /// 单目标不写 `balance`（realm 只接受 `remote`）；对任何策略都一样。
+    #[test]
+    fn single_target_never_renders_balance() {
+        for strategy in [
+            ForwardStrategy::RoundRobin,
+            ForwardStrategy::Failover,
+            ForwardStrategy::LowestLatency,
+            ForwardStrategy::IpHashed,
+            ForwardStrategy::Weighted,
+            ForwardStrategy::LeastConn,
+        ] {
+            let toml = render(&[weighted_rule(
+                "r1",
+                30001,
+                strategy,
+                &[("10.0.0.2", 443, 7)],
+            )]);
+            assert!(!toml.contains("balance"), "{strategy:?}: {toml}");
+            assert!(!toml.contains("extra_remotes"), "{strategy:?}: {toml}");
+        }
+    }
+
+    /// 权重缺省 / 越界兜底：0 抬到协议默认 1，超过 realm `u8` 上限夹到 255，
+    /// 避免 realm 静默丢权重后「目标数与权重数不一致」。
+    #[test]
+    fn target_weights_fall_back_to_proto_default_and_stay_in_u8_range() {
+        let default = pierwave_proto::default_target_weight();
+        assert_eq!(normalize_target_weight(0), default);
+        assert_eq!(normalize_target_weight(default), default);
+        assert_eq!(normalize_target_weight(300), 255);
+
+        let toml = render(&[weighted_rule(
+            "r1",
+            30001,
+            ForwardStrategy::Weighted,
+            &[("10.0.0.2", 443, 0), ("10.0.0.3", 443, 300)],
+        )]);
+        assert!(toml.contains("balance = \"roundrobin: 1, 255\""), "{toml}");
     }
 
     /// 两跳、第二个 endpoint 有 2 个目标：端口排序稳定，balance 只出现在多目标那条。

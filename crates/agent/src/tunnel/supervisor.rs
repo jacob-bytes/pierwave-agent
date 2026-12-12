@@ -1489,8 +1489,8 @@ mod tests {
             "其它端点不能被一起重建"
         );
         // 服务端重放缓存按 HMAC(hop_id || timestamp) 去重：同一秒内的第二次
-        // 连接会被当成重放拒绝，等过一秒再验证重建后的端口。
-        tokio::time::sleep(Duration::from_millis(1100)).await;
+        // 连接会被拒绝。客户端现在会跨秒自动重试，这里不再需要手动 sleep
+        // 1.1s——这段等待本身就是「拨号重试生效」的回归验证。
         // 端口仍可连，且数据仍能穿过重建后的隧道。
         assert_eq!(roundtrip(dialer_port, b"after").await, b"after");
 

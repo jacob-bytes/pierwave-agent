@@ -1,0 +1,448 @@
+//! Agent 本地状态缓存：已应用的 xray 配置指纹 + 最近一次期望态里的本地规则。
+//!
+//! 进程内状态（`APPLIED_VERSION` 之类的原子量）在重启后归零，会带来两个问题：
+//!
+//! 1. 每次启动都无条件重启 xray，把正在服务的连接全部打断（审计 A4）；
+//! 2. 主控不可达时，转发 / 隧道 / DNAT 规则只存在于内存里，重启后端口全断（审计 A6）。
+//!
+//! 这里把两份**可重建的缓存**写到 `state_dir`（目录 0700、文件 0600）：
+//!
+//! * [`APPLIED_FILE`]：上次成功应用后的 xray 配置哈希与版本，用来判断
+//!   「配置没变就别重启」；
+//! * [`DESIRED_FILE`]：上次收敛成功的本地规则（转发 / 节点限速），
+//!   供启动时在主控连接之前先恢复监听。
+//!
+//! 只缓存**重建服务所必需的最小集合**：token、xray 的用户凭据和私钥内容都
+//! 不落盘（xray 配置本身已经由主控单独下发并写在受管路径里），文件里只有
+//! 哈希与规则参数；隧道规则里的 `hop_secret` 本来就在主控下发的期望态里，
+//! 这里沿用 0600 + 0700 的权限契约，不额外扩大可见范围。
+//!
+//! 缓存损坏、版本不兼容、权限收紧失败都只 `warn` 并回退到「没有缓存」：
+//! 缓存是加速与离线可用性优化，不能反过来让 Agent 起不来。
+
+use std::path::{Path, PathBuf};
+
+use anyhow::{Context, Result};
+use pierwave_common::fs_security;
+use pierwave_proto::{DesiredForward, DesiredNode, DesiredState, ManagedFile};
+use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
+
+/// 已应用 xray 配置的缓存文件名。
+pub(crate) const APPLIED_FILE: &str = "xray-applied.json";
+/// 最近一次期望态里本地规则的缓存文件名。
+pub(crate) const DESIRED_FILE: &str = "desired-state.json";
+
+/// 已应用配置的指纹与版本。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AppliedConfig {
+    /// 产生这份配置的期望态版本。
+    pub version: i64,
+    /// 写进 `xray_config_path` 的字节的 SHA-256（十六进制）。
+    pub config_sha256: String,
+    /// xray 配置 + 受管文件的联合指纹；两边都没变就不需要重启。
+    pub fingerprint: String,
+    /// 受管文件的路径与内容哈希，启动时用来发现「文件被删/被改」。
+    #[serde(default)]
+    pub files: Vec<AppliedFile>,
+}
+
+/// 一个受管文件的内容哈希。只存哈希与路径，不存内容（证书/私钥不重复落盘）。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AppliedFile {
+    pub path: String,
+    pub sha256: String,
+}
+
+/// 最近一次期望态里 Agent 自己就能恢复的那部分规则。
+///
+/// 不含 `xray` / `files` / `agent_upgrade`：xray 配置在同一时刻已经写到
+/// 受管路径，文件也还在原处；升级计划是一次性动作，重启后应由主控重新下发。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DesiredLocalState {
+    pub version: i64,
+    #[serde(default)]
+    pub forwards: Vec<DesiredForward>,
+    #[serde(default)]
+    pub nodes: Vec<DesiredNode>,
+}
+
+impl DesiredLocalState {
+    /// 从主控下发的期望态里截取本地规则。
+    pub fn from_desired(state: &DesiredState) -> Self {
+        Self {
+            version: state.version,
+            forwards: state.forwards.clone(),
+            nodes: state.nodes.clone(),
+        }
+    }
+}
+
+impl AppliedConfig {
+    /// 根据即将写入的 xray 配置与受管文件生成指纹。
+    pub fn from_desired(state: &DesiredState, xray_content: &[u8]) -> Self {
+        Self {
+            version: state.version,
+            config_sha256: sha256_hex(xray_content),
+            fingerprint: fingerprint(xray_content, &state.files),
+            files: state
+                .files
+                .iter()
+                .map(|file| AppliedFile {
+                    path: file.path.clone(),
+                    sha256: sha256_hex(file.content.as_bytes()),
+                })
+                .collect(),
+        }
+    }
+
+    /// 缓存是否仍然描述磁盘上的真实状态。
+    ///
+    /// 只校验内容哈希，不校验权限：权限由 `harden_existing_secret_files` 在
+    /// 启动时统一收紧；被手工改过的配置文件必须让「不重启」的判断失效，
+    /// 否则下一次期望态会被误判成「已经应用」而永远修不回来。
+    pub fn is_intact(&self, xray_config: &Path) -> bool {
+        if file_sha256(xray_config).as_deref() != Some(self.config_sha256.as_str()) {
+            return false;
+        }
+        self.files
+            .iter()
+            .all(|file| file_sha256(Path::new(&file.path)).as_deref() == Some(file.sha256.as_str()))
+    }
+}
+
+/// 已应用缓存文件的完整路径。
+pub fn applied_path(state_dir: &Path) -> PathBuf {
+    state_dir.join(APPLIED_FILE)
+}
+
+/// 本地规则缓存文件的完整路径。
+pub fn desired_path(state_dir: &Path) -> PathBuf {
+    state_dir.join(DESIRED_FILE)
+}
+
+/// 读取已应用配置缓存；不存在或损坏时返回 `None`（调用方回退到「没有缓存」）。
+pub fn load_applied(state_dir: &Path) -> Option<AppliedConfig> {
+    load_json(
+        &applied_path(state_dir),
+        "已应用配置缓存 / applied-config cache",
+    )
+}
+
+/// 原子写入已应用配置缓存（0600）。
+pub fn save_applied(state_dir: &Path, applied: &AppliedConfig) -> Result<()> {
+    let bytes = serde_json::to_vec_pretty(applied).context("序列化已应用配置缓存失败")?;
+    write_atomic(&applied_path(state_dir), &bytes)
+}
+
+/// 读取最近一次期望态的本地规则；不存在或损坏时返回 `None`。
+pub fn load_desired(state_dir: &Path) -> Option<DesiredLocalState> {
+    load_json(&desired_path(state_dir), "本地规则缓存 / local-rules cache")
+}
+
+/// 原子写入最近一次期望态的本地规则（0600）。
+pub fn save_desired(state_dir: &Path, desired: &DesiredLocalState) -> Result<()> {
+    let bytes = serde_json::to_vec_pretty(desired).context("序列化本地规则缓存失败")?;
+    write_atomic(&desired_path(state_dir), &bytes)
+}
+
+/// xray 配置字节的 SHA-256（十六进制小写）。
+pub fn sha256_hex(content: &[u8]) -> String {
+    let digest = Sha256::digest(content);
+    hex_lower(&digest)
+}
+
+/// 文件内容的 SHA-256；文件不存在或读不了时返回 `None`。
+pub fn file_sha256(path: &Path) -> Option<String> {
+    std::fs::read(path).ok().map(|content| sha256_hex(&content))
+}
+
+/// 「配置 + 受管文件」的联合指纹。
+///
+/// 受管文件按路径排序后再喂进哈希，避免主控重启导致的下发顺序变化被误判成
+/// 配置变化；文件模式也参与计算，因为权限变化（例如私钥从 0600 被放宽）
+/// 必须触发一次重启让运维看到。
+pub fn fingerprint(xray_content: &[u8], files: &[ManagedFile]) -> String {
+    let mut hasher = Sha256::new();
+    hasher.update(b"pierwave-agent/applied/v1");
+    hasher.update((xray_content.len() as u64).to_be_bytes());
+    hasher.update(xray_content);
+
+    let mut ordered: Vec<&ManagedFile> = files.iter().collect();
+    ordered.sort_by(|left, right| left.path.cmp(&right.path));
+    for file in ordered {
+        hasher.update((file.path.len() as u64).to_be_bytes());
+        hasher.update(file.path.as_bytes());
+        hasher.update(file.mode.to_be_bytes());
+        hasher.update((file.content.len() as u64).to_be_bytes());
+        hasher.update(file.content.as_bytes());
+    }
+    hex_lower(&hasher.finalize())
+}
+
+fn load_json<T>(path: &Path, kind: &str) -> Option<T>
+where
+    T: for<'de> Deserialize<'de>,
+{
+    let raw = match std::fs::read_to_string(path) {
+        Ok(raw) => raw,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return None,
+        Err(error) => {
+            tracing::warn!(
+                path = %path.display(),
+                %error,
+                "读取{kind}失败，按「没有缓存」处理 / failed to read {kind}; treating it as absent"
+            );
+            return None;
+        }
+    };
+    match serde_json::from_str(&raw) {
+        Ok(value) => Some(value),
+        Err(error) => {
+            tracing::warn!(
+                path = %path.display(),
+                %error,
+                "{kind}损坏，按「没有缓存」处理 / {kind} is corrupt; treating it as absent"
+            );
+            None
+        }
+    }
+}
+
+/// 先写同目录临时文件、`fsync` 后再 rename：崩溃时最多丢掉这份缓存，
+/// 不会留下半截 JSON 被下一次启动当成有效状态。
+fn write_atomic(path: &Path, content: &[u8]) -> Result<()> {
+    let parent = path
+        .parent()
+        .filter(|parent| !parent.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    fs_security::create_private_dir(parent)
+        .with_context(|| format!("创建状态目录失败: {}", parent.display()))?;
+
+    let tmp = with_suffix(path, ".tmp");
+    fs_security::write_private_file(&tmp, content)
+        .with_context(|| format!("写入状态缓存失败: {}", tmp.display()))?;
+    if let Err(error) = std::fs::rename(&tmp, path) {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(anyhow::anyhow!(
+            "替换状态缓存失败 / failed to replace the state cache ({}): {error}",
+            path.display()
+        ));
+    }
+    if let Err(error) = fs_security::ensure_private_file(path) {
+        tracing::warn!(
+            path = %path.display(),
+            %error,
+            "收紧状态缓存权限失败（继续运行）/ failed to tighten the state cache permissions"
+        );
+    }
+    if let Err(error) = fs_security::sync_dir(parent) {
+        tracing::warn!(
+            path = %parent.display(),
+            %error,
+            "同步状态目录失败（继续运行）/ failed to fsync the state directory"
+        );
+    }
+    Ok(())
+}
+
+/// 在完整文件名后追加后缀（`x.json` → `x.json.tmp`），不替换扩展名。
+fn with_suffix(path: &Path, suffix: &str) -> PathBuf {
+    let mut name = path.as_os_str().to_os_string();
+    name.push(suffix);
+    PathBuf::from(name)
+}
+
+/// 小写十六进制；避免为几个状态文件引入独立依赖。
+fn hex_lower(bytes: &[u8]) -> String {
+    use std::fmt::Write as _;
+
+    let mut out = String::with_capacity(bytes.len() * 2);
+    for byte in bytes {
+        // `write!` 到 String 不会失败。
+        let _ = write!(out, "{byte:02x}");
+    }
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn temp_dir() -> PathBuf {
+        let dir =
+            std::env::temp_dir().join(format!("pierwave-state-test-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    fn managed(path: &str, content: &str, mode: u32) -> ManagedFile {
+        ManagedFile {
+            path: path.into(),
+            content: content.into(),
+            mode,
+        }
+    }
+
+    #[test]
+    fn fingerprint_is_stable_and_sensitive_to_both_inputs() {
+        let files = vec![
+            managed("/etc/pierwave/b.pem", "B", 0o600),
+            managed("/etc/pierwave/a.pem", "A", 0o600),
+        ];
+        let base = fingerprint(b"{\"x\":1}", &files);
+        assert_eq!(base.len(), 64, "SHA-256 十六进制必须是 64 字符");
+        // 受管文件顺序不应影响指纹（主控重启可能改变下发顺序）。
+        let reordered = vec![files[1].clone(), files[0].clone()];
+        assert_eq!(base, fingerprint(b"{\"x\":1}", &reordered));
+
+        assert_ne!(
+            base,
+            fingerprint(b"{\"x\":2}", &files),
+            "xray 配置变化必须改指纹"
+        );
+        let mut changed = files.clone();
+        changed[0].content = "B2".into();
+        assert_ne!(
+            base,
+            fingerprint(b"{\"x\":1}", &changed),
+            "证书内容变化必须改指纹"
+        );
+        let mut loosened = files.clone();
+        loosened[0].mode = 0o644;
+        assert_ne!(
+            base,
+            fingerprint(b"{\"x\":1}", &loosened),
+            "文件模式变化必须改指纹"
+        );
+    }
+
+    #[test]
+    fn sha256_matches_known_vector() {
+        // FIPS 180-4 的 "abc" 向量，防止误用非 SHA-256 实现。
+        assert_eq!(
+            sha256_hex(b"abc"),
+            "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+        );
+    }
+
+    #[test]
+    fn applied_cache_round_trips_and_detects_drift() {
+        let dir = temp_dir();
+        let xray = dir.join("config.json");
+        let cert = dir.join("cert.pem");
+        std::fs::write(&xray, "{\"x\":1}").unwrap();
+        std::fs::write(&cert, "CERT").unwrap();
+
+        let state = DesiredState {
+            version: 7,
+            xray: serde_json::json!({"x": 1}),
+            files: vec![ManagedFile {
+                path: cert.display().to_string(),
+                content: "CERT".into(),
+                mode: 0o600,
+            }],
+            agent_upgrade: None,
+            forwards: Vec::new(),
+            nodes: Vec::new(),
+        };
+        let content = b"{\"x\":1}";
+        let applied = AppliedConfig::from_desired(&state, content);
+        assert!(applied.is_intact(&xray));
+        save_applied(&dir, &applied).unwrap();
+
+        let loaded = load_applied(&dir).expect("必须能读回");
+        assert_eq!(loaded, applied);
+        assert!(loaded.is_intact(&xray));
+
+        // xray 配置被手工改过：缓存必须失效，主控重发同一版本时也会重新应用。
+        std::fs::write(&xray, "{\"x\":2}").unwrap();
+        assert!(!loaded.is_intact(&xray), "线上配置变化必须让缓存失效");
+
+        // 受管文件被删掉同样失效。
+        std::fs::write(&xray, "{\"x\":1}").unwrap();
+        std::fs::remove_file(&cert).unwrap();
+        assert!(!loaded.is_intact(&xray), "受管文件缺失必须让缓存失效");
+    }
+
+    #[test]
+    fn desired_cache_round_trips_forwards_and_nodes() {
+        let dir = temp_dir();
+        let forward = pierwave_proto::DesiredForward {
+            id: "f1".into(),
+            listen_port: 8443,
+            target_host: "10.0.0.2".into(),
+            target_port: 443,
+            targets: Vec::new(),
+            strategy: Default::default(),
+            engine: Default::default(),
+            protocol: Default::default(),
+            udp: false,
+            listen_transport: None,
+            remote_transport: None,
+            disable_udp: false,
+            proxy_protocol: false,
+            listen_host: None,
+            tunnel: None,
+        };
+        let state = DesiredLocalState {
+            version: 3,
+            forwards: vec![forward],
+            nodes: vec![DesiredNode {
+                id: "n1".into(),
+                tag: "node-a".into(),
+                port: 443,
+                bandwidth_kbps: 1024,
+            }],
+        };
+        save_desired(&dir, &state).unwrap();
+        assert_eq!(load_desired(&dir), Some(state));
+    }
+
+    #[test]
+    fn corrupt_cache_is_ignored() {
+        let dir = temp_dir();
+        std::fs::write(applied_path(&dir), "not-json").unwrap();
+        std::fs::write(desired_path(&dir), "[]").unwrap();
+        assert!(load_applied(&dir).is_none());
+        assert!(load_desired(&dir).is_none());
+    }
+
+    /// 状态文件里有隧道密钥与转发参数：必须是 0600，目录必须是 0700。
+    #[cfg(unix)]
+    #[test]
+    fn state_files_are_owner_only() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = temp_dir();
+        let mode = |path: &Path| std::fs::metadata(path).unwrap().permissions().mode() & 0o777;
+
+        save_applied(
+            &dir,
+            &AppliedConfig {
+                version: 1,
+                config_sha256: "a".into(),
+                fingerprint: "b".into(),
+                files: Vec::new(),
+            },
+        )
+        .unwrap();
+        save_desired(
+            &dir,
+            &DesiredLocalState {
+                version: 1,
+                forwards: Vec::new(),
+                nodes: Vec::new(),
+            },
+        )
+        .unwrap();
+
+        assert_eq!(mode(&applied_path(&dir)), 0o600);
+        assert_eq!(mode(&desired_path(&dir)), 0o600);
+        assert_eq!(mode(&dir), 0o700);
+        assert!(
+            !with_suffix(&applied_path(&dir), ".tmp").exists(),
+            "原子写入不能残留临时文件"
+        );
+    }
+}
