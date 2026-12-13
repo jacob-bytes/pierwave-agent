@@ -745,7 +745,10 @@ impl QuicUdpCtx {
 
         match self.check_hello(&hello, peer) {
             Ok(()) => {
-                ServerHello::accept().write(&mut send).await?;
+                // 与 TCP 路径一致：回显协商版本（v1 兼容请求也回 v1）。
+                ServerHello::accept_for(hello.version)
+                    .write(&mut send)
+                    .await?;
                 // 认证流到此结束：数据面只走 datagram。finish 之后对端能立刻
                 // 读到「认证完成、不会再有多余字节」。
                 let _ = send.finish();
@@ -753,7 +756,7 @@ impl QuicUdpCtx {
             }
             Err(error) => {
                 // 失败也回 ServerHello{ok:false}，客户端能拿到可读原因；随后关连接。
-                let reply = ServerHello::reject(error.to_string());
+                let reply = ServerHello::reject_for(hello.version, error.to_string());
                 let _ = timeout(HANDSHAKE_TIMEOUT, reply.write(&mut send)).await;
                 let _ = send.finish();
                 Err(anyhow!(
@@ -764,7 +767,7 @@ impl QuicUdpCtx {
     }
 
     fn check_hello(&self, hello: &ClientHello, peer: SocketAddr) -> Result<(), HandshakeError> {
-        if hello.version != handshake::PROTOCOL_VERSION {
+        if !handshake::is_supported_version(hello.version) {
             return Err(HandshakeError::UnsupportedVersion(hello.version));
         }
         let secret = self
@@ -775,13 +778,14 @@ impl QuicUdpCtx {
         if !hello.verify(secret) {
             return Err(HandshakeError::BadProof);
         }
-        // 刻意**不**查重放缓存：proof 只由 `(hop_secret, hop_id, 秒级时间戳)`
-        // 决定，而入口侧「一个本地 UDP 客户端一条 QUIC 连接」，同一秒内会有
-        // 多条连接，proof 必然相同。QUIC 的 ClientHello 在 TLS 1.3 加密流里，
-        // 被动攻击者拿不到 proof、也无法重放整段 QUIC 握手（服务端每次生成
-        // 新密钥，Finished 必然校验失败），所以这一层不需要时间戳去重。
-        // TCP 路径继续使用共享重放缓存，语义不变。
-        tracing::debug!(%peer, hop_id = %hello.hop_id, "UDP 中继 proof 校验通过 / UDP relay proof accepted");
+        // 刻意**不**查重放缓存：v1 的 proof 只由 `(hop_secret, hop_id, 秒级
+        // 时间戳)` 决定，入口侧「一个本地 UDP 客户端一条 QUIC 连接」，同一秒
+        // 内会有多条连接，proof 必然相同。QUIC 的 ClientHello 在 TLS 1.3 加密
+        // 流里，被动攻击者拿不到 proof、也无法重放整段 QUIC 握手（服务端每次
+        // 生成新密钥，Finished 必然校验失败），所以这一层不需要时间戳去重。
+        // 新客户端的 v2 nonce 使 proof 本身唯一，但也无需缓存。TCP 路径继续
+        // 使用共享重放缓存，语义不变。
+        tracing::debug!(%peer, hop_id = %hello.hop_id, version = hello.version, "UDP 中继 proof 校验通过 / UDP relay proof accepted");
         Ok(())
     }
 
@@ -1188,27 +1192,44 @@ impl QuicUdpClient {
         endpoint.set_default_client_config(client_config);
 
         let name = server_name.to_str().into_owned();
-        let connecting = endpoint.connect(server_addr, &name).map_err(|error| {
-            anyhow!("发起 QUIC 连接失败 / failed to start the QUIC connection: {error}")
-        })?;
-        let connection = match timeout(HANDSHAKE_TIMEOUT, connecting).await {
-            Ok(Ok(connection)) => connection,
-            Ok(Err(error)) => {
-                let hint = if pinned {
-                    "证书指纹与 hop_secret 派生值不一致（PSK 不匹配或对端不是本链）/ certificate fingerprint does not match the value derived from hop_secret (PSK mismatch or wrong peer)"
-                } else {
-                    "证书不受信任、SNI 不匹配或对端不是 QUIC / untrusted certificate, SNI mismatch, or the peer is not QUIC"
-                };
-                bail!("QUIC 握手失败 / QUIC handshake failed: {error}（{hint}）")
-            }
-            Err(_) => bail!(
-                "QUIC 握手超时（{}s）/ QUIC handshake timed out after {}s",
-                HANDSHAKE_TIMEOUT.as_secs(),
-                HANDSHAKE_TIMEOUT.as_secs()
-            ),
-        };
+        // v2 默认；升级期对端只回 v1 版本拒绝时回退一次（与 TCP 路径一致）。
+        let mut use_v1 = false;
+        let mut fell_back = false;
+        let connection = loop {
+            let connecting = endpoint.connect(server_addr, &name).map_err(|error| {
+                anyhow!("发起 QUIC 连接失败 / failed to start the QUIC connection: {error}")
+            })?;
+            let connection = match timeout(HANDSHAKE_TIMEOUT, connecting).await {
+                Ok(Ok(connection)) => connection,
+                Ok(Err(error)) => {
+                    let hint = if pinned {
+                        "证书指纹与 hop_secret 派生值不一致（PSK 不匹配或对端不是本链）/ certificate fingerprint does not match the value derived from hop_secret (PSK mismatch or wrong peer)"
+                    } else {
+                        "证书不受信任、SNI 不匹配或对端不是 QUIC / untrusted certificate, SNI mismatch, or the peer is not QUIC"
+                    };
+                    bail!("QUIC 握手失败 / QUIC handshake failed: {error}（{hint}）")
+                }
+                Err(_) => bail!(
+                    "QUIC 握手超时（{}s）/ QUIC handshake timed out after {}s",
+                    HANDSHAKE_TIMEOUT.as_secs(),
+                    HANDSHAKE_TIMEOUT.as_secs()
+                ),
+            };
 
-        client_handshake(&connection, &hop_id, &hop_secret).await?;
+            match client_handshake(&connection, &hop_id, &hop_secret, use_v1).await {
+                Ok(()) => break connection,
+                Err(error) if !use_v1 && !fell_back && handshake::is_version_fallback(&error) => {
+                    fell_back = true;
+                    use_v1 = true;
+                    tracing::info!(
+                        error = %error,
+                        "UDP 中继对端只支持 v1 握手，回退一次 / UDP relay peer only supports handshake v1; falling back once"
+                    );
+                    connection.close(VarInt::from_u32(CLOSE_AUTH_FAILED), b"retry handshake v1");
+                }
+                Err(error) => return Err(error),
+            }
+        };
 
         if connection.max_datagram_size().is_none() {
             bail!("对端未启用 QUIC datagram / the peer did not enable QUIC datagrams");
@@ -1306,7 +1327,15 @@ impl fmt::Debug for QuicUdpClient {
 }
 
 /// 客户端认证：唯一一条双向流里交换 ClientHello / ServerHello。
-async fn client_handshake(connection: &Connection, hop_id: &str, hop_secret: &[u8]) -> Result<()> {
+///
+/// `use_v1` 只在收到 v1 版本拒绝后的一次回退（以及测试模拟旧客户端）时为
+/// true；默认 v2。
+async fn client_handshake(
+    connection: &Connection,
+    hop_id: &str,
+    hop_secret: &[u8],
+    use_v1: bool,
+) -> Result<()> {
     let (mut send, mut recv) = match timeout(HANDSHAKE_TIMEOUT, connection.open_bi()).await {
         Ok(Ok(streams)) => streams,
         Ok(Err(error)) => {
@@ -1319,7 +1348,11 @@ async fn client_handshake(connection: &Connection, hop_id: &str, hop_secret: &[u
         ),
     };
 
-    let hello = ClientHello::new(hop_secret, hop_id, handshake::unix_now());
+    let hello = if use_v1 {
+        ClientHello::new_v1(hop_secret, hop_id, handshake::unix_now())
+    } else {
+        ClientHello::new(hop_secret, hop_id, handshake::unix_now())
+    };
     timeout(HANDSHAKE_TIMEOUT, hello.write(&mut send))
         .await
         .context("发送 QUIC ClientHello 超时 / timed out sending the QUIC ClientHello")??;
@@ -1338,20 +1371,27 @@ async fn client_handshake(connection: &Connection, hop_id: &str, hop_secret: &[u
         ),
     };
 
-    if reply.version != handshake::PROTOCOL_VERSION {
-        bail!(
-            "服务端握手版本 {} 与本地 {} 不一致 / server handshake version {} does not match local {}",
-            reply.version,
-            handshake::PROTOCOL_VERSION,
-            reply.version,
-            handshake::PROTOCOL_VERSION
-        );
-    }
     if !reply.ok {
         let reason = reply
             .reason
+            .clone()
             .unwrap_or_else(|| "服务端未给出原因 / server gave no reason".to_string());
+        if reply.version < hello.version {
+            return Err(anyhow::Error::new(HandshakeError::VersionFallback {
+                offered: hello.version,
+                reply: reply.version,
+            }));
+        }
         bail!("UDP 中继握手被服务端拒绝 / UDP relay handshake rejected by server: {reason}");
+    }
+    if reply.version != hello.version {
+        bail!(
+            "服务端握手版本 {} 与本地 {} 不一致 / server handshake version {} does not match local {}",
+            reply.version,
+            hello.version,
+            reply.version,
+            hello.version
+        );
     }
     Ok(())
 }

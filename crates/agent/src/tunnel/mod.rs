@@ -10,9 +10,10 @@
 //!
 //! 连接建立后：
 //!
-//! 1. 客户端发 [`handshake::ClientHello`]（`hop_id` + `proof`）；
+//! 1. 客户端发 [`handshake::ClientHello`]（v2：`hop_id` + 时间戳 + 随机
+//!    nonce + `proof`；v1 兼容布局没有 nonce）；
 //! 2. 服务端校验版本、hop、±300s 时间戳窗口、HMAC proof 与重放缓存，
-//!    回 [`handshake::ServerHello`]；
+//!    回 [`handshake::ServerHello`] 并回显协商版本；
 //! 3. 客户端发首帧 DATA，payload 是 SOCKS5 风格目标地址；
 //! 4. 服务端连目标，用 [`tokio::io::copy_bidirectional_with_sizes`] 双向搬运；
 //! 5. 帧层负责把字节流切成 DATA / CLOSE / PING（见 [`framing`]）。
@@ -34,7 +35,9 @@
 //! - Noise + UDP（QUIC）必须走 TLS 1.3：两端由 `hop_secret` 派生同一张
 //!   ed25519 自签证书，客户端固定其 SHA-256 指纹（见 [`pinned`]）；没有 CA，
 //!   也没有跳过校验的分支；
-//! - TLS 握手版本精确匹配，失败回 `ServerHello{ok:false, reason}` 后立即断开；
+//! - TLS 握手支持 v2（默认，nonce 让同秒多连接各有 proof）与 v1（升级期
+//!   旧 Agent 兼容）；v1 仍是一秒一个 proof。新客户端遇到 v1 服务端只回退
+//!   一次，失败回 `ServerHello{ok:false, reason}` 后立即断开；
 //! - 未知首字节 fail-closed；帧长度硬上限 64 KiB，超限断开并记 error。
 //!
 //! # 关闭语义
@@ -106,9 +109,10 @@ const REJECT_WARN_INTERVAL: Duration = Duration::from_secs(30);
 
 /// proof 被判「重放」后的额外重试次数（不含首次尝试）。
 ///
-/// TLS 的 proof 是 `HMAC(hop_secret, hop_id || 秒级时间戳)`：同一秒内的第二次
-/// 拨号必然得到相同 proof，被服务端 replay cache 拒绝。这里不升级协议，
-/// 只把「同一秒失败」当成可重试错误，等过秒界后换一个新 proof 再拨。
+/// v1 的 proof 是 `HMAC(hop_secret, hop_id || 秒级时间戳)`：同一秒内的第二次
+/// 拨号必然得到相同 proof，被服务端 replay cache 拒绝。v2 用随机 nonce 解决
+/// 了同秒冲突，但升级期对端可能仍是 v1（客户端会先回退一次），所以保留这条
+/// 跨秒重试作为 v1 兜底：等过秒界后换一个新 proof 再拨。
 const REPLAY_RETRY_LIMIT: usize = 3;
 
 /// 搬运缓冲区：32 KiB，而不是 `copy_bidirectional` 默认的 8 KiB。
@@ -637,15 +641,26 @@ impl TunnelServer {
     /// TLS 分支：TLS 握手 + HMAC hop 认证，然后交给统一帧层。
     async fn serve_tls(&self, stream: TcpStream, peer: std::net::SocketAddr) -> Result<()> {
         let mut tls = self.accept_tls(stream).await?;
-        if let Err(error) = self.authenticate(&mut tls, peer).await {
-            // 失败也回 ServerHello{ok:false}，客户端能拿到可读原因；随后断开。
-            let reply = ServerHello::reject(error.to_string());
-            let _ = timeout(HANDSHAKE_TIMEOUT, reply.write(&mut tls)).await;
-            return Err(anyhow!(
-                "隧道握手被拒绝 / tunnel handshake rejected: {error}"
-            ));
+        // 先单独读 hello，失败时才知道该回显哪个版本（v1 服务端会回 v1）。
+        let hello = match timeout(HANDSHAKE_TIMEOUT, ClientHello::read(&mut tls)).await {
+            Ok(Ok(hello)) => hello,
+            Ok(Err(error)) => {
+                return reject_handshake(&mut tls, handshake::PROTOCOL_VERSION, &error).await;
+            }
+            Err(_) => {
+                let error = HandshakeError::Io(io::Error::new(
+                    io::ErrorKind::TimedOut,
+                    "等待 ClientHello 超时 / timed out waiting for ClientHello",
+                ));
+                return reject_handshake(&mut tls, handshake::PROTOCOL_VERSION, &error).await;
+            }
+        };
+
+        match self.authenticate(&hello, peer) {
+            // 回显协商版本：服务端接受 v1 也回 v1，客户端据此确认没有静默降级。
+            Ok(negotiated) => ServerHello::accept_for(negotiated).write(&mut tls).await?,
+            Err(error) => return reject_handshake(&mut tls, hello.version, &error).await,
         }
-        ServerHello::accept().write(&mut tls).await?;
         self.serve_frames(Box::new(tls), peer).await
     }
 
@@ -751,21 +766,15 @@ impl TunnelServer {
 
     /// 版本 → hop → 时间窗 → proof → 重放。顺序很重要：先做便宜且无状态的
     /// 检查，再做 HMAC；只有 HMAC 通过才碰重放缓存（否则未认证字节可塞满缓存）。
-    async fn authenticate(
+    ///
+    /// v1 与 v2 都接受，返回协商版本供 `ServerHello` 回显。重放缓存键是 proof：
+    /// v2 的 proof 因 nonce 而唯一，v1 仍按旧语义一秒一次。
+    fn authenticate(
         &self,
-        tls: &mut tokio_rustls::server::TlsStream<TcpStream>,
+        hello: &ClientHello,
         peer: std::net::SocketAddr,
-    ) -> Result<(), HandshakeError> {
-        let hello = timeout(HANDSHAKE_TIMEOUT, ClientHello::read(tls))
-            .await
-            .map_err(|_| {
-                HandshakeError::Io(io::Error::new(
-                    io::ErrorKind::TimedOut,
-                    "等待 ClientHello 超时 / timed out waiting for ClientHello",
-                ))
-            })??;
-
-        if hello.version != handshake::PROTOCOL_VERSION {
+    ) -> Result<u8, HandshakeError> {
+        if !handshake::is_supported_version(hello.version) {
             return Err(HandshakeError::UnsupportedVersion(hello.version));
         }
         let secret = self
@@ -784,9 +793,30 @@ impl TunnelServer {
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
         replay.check_and_insert(hello.proof, Instant::now())?;
-        tracing::debug!(peer = %peer, hop_id = %hello.hop_id, "隧道握手通过 / tunnel handshake accepted");
-        Ok(())
+        tracing::debug!(
+            peer = %peer,
+            hop_id = %hello.hop_id,
+            version = hello.version,
+            "隧道握手通过 / tunnel handshake accepted"
+        );
+        Ok(hello.version)
     }
+}
+
+/// 回 `ServerHello{ok:false}` 后把错误转成带上下文的返回值。
+///
+/// 失败也要让客户端拿到可读原因；能回显版本时优先回显（v1 服务端拒绝 v2
+/// 时客户端据此回退）。写回复本身失败不覆盖原始错误。
+async fn reject_handshake(
+    tls: &mut tokio_rustls::server::TlsStream<TcpStream>,
+    version: u8,
+    error: &HandshakeError,
+) -> Result<()> {
+    let reply = ServerHello::reject_for(version, error.to_string());
+    let _ = timeout(HANDSHAKE_TIMEOUT, reply.write(tls)).await;
+    Err(anyhow!(
+        "隧道握手被拒绝 / tunnel handshake rejected: {error}"
+    ))
 }
 
 /// 帧层与目标 TCP 之间的双向搬运。
@@ -1039,6 +1069,12 @@ pub struct TunnelClient {
     /// 仅测试用：按顺序消费 ClientHello 时间戳，模拟「同一秒失败、跨秒成功」。
     #[cfg(test)]
     proof_clock: Option<Arc<Mutex<Vec<u64>>>>,
+    /// 仅测试用：固定 v2 nonce；`None` 时每次随机。用于构造同秒不同/相同 nonce。
+    #[cfg(test)]
+    proof_nonce: Option<[u8; handshake::NONCE_LEN]>,
+    /// 仅测试用：强制 v1（模拟升级期旧客户端）。
+    #[cfg(test)]
+    force_v1: bool,
     /// 仅测试用：覆盖 replay 重试等待，避免单测真的睡到下一秒。
     #[cfg(test)]
     replay_retry_delay: Option<Duration>,
@@ -1069,6 +1105,10 @@ impl TunnelClient {
             proof_timestamp: None,
             #[cfg(test)]
             proof_clock: None,
+            #[cfg(test)]
+            proof_nonce: None,
+            #[cfg(test)]
+            force_v1: false,
             #[cfg(test)]
             replay_retry_delay: None,
         }
@@ -1115,6 +1155,10 @@ impl TunnelClient {
             proof_timestamp: None,
             #[cfg(test)]
             proof_clock: None,
+            #[cfg(test)]
+            proof_nonce: None,
+            #[cfg(test)]
+            force_v1: false,
             #[cfg(test)]
             replay_retry_delay: None,
         }
@@ -1181,19 +1225,33 @@ impl TunnelClient {
 
     /// 建连、握手、发首帧地址，返回可读写帧的连接。
     ///
-    /// TLS 的 proof 只由秒级时间戳决定：同一秒的第二次拨号会被服务端
-    /// replay cache 拒绝。这里把「重放」当成可重试错误，等过秒界后重拨
-    /// （最多 [`REPLAY_RETRY_LIMIT`] 次）；协议本身不变。
+    /// 新客户端默认用 v2（随机 nonce），同一秒的多次拨号各有 proof，不再被
+    /// 重放缓存误拒。升级期如果对端是只认 v1 的旧 Agent，会在收到 v1 版本
+    /// 拒绝后**回退一次**，用 v1 重拨；v1 的 proof 仍一秒一个，所以保留跨秒
+    /// 重试作为兜底（最多 [`REPLAY_RETRY_LIMIT`] 次）。其它握手错误不重试。
     pub async fn connect(&self, target: &TargetAddr) -> Result<TunnelConnection> {
-        let mut retries = 0;
+        let mut use_v1 = false;
+        let mut fell_back = false;
+        let mut replay_retries = 0;
         loop {
-            match self.connect_once(target).await {
+            match self.connect_once(target, use_v1).await {
                 Ok(connection) => return Ok(connection),
-                Err(error) if retries < REPLAY_RETRY_LIMIT && is_replay_rejection(&error) => {
-                    retries += 1;
+                Err(error) if !use_v1 && !fell_back && handshake::is_version_fallback(&error) => {
+                    fell_back = true;
+                    use_v1 = true;
+                    tracing::info!(
+                        error = %error,
+                        "对端只支持 v1 握手，回退一次 / peer only supports handshake v1; falling back once"
+                    );
+                    // 立即重拨：回退本身不等待；若 v1 proof 撞秒，下一轮走 replay 重试。
+                }
+                Err(error)
+                    if replay_retries < REPLAY_RETRY_LIMIT && is_replay_rejection(&error) =>
+                {
+                    replay_retries += 1;
                     let delay = self.replay_retry_delay();
                     tracing::warn!(
-                        attempt = retries,
+                        attempt = replay_retries,
                         limit = REPLAY_RETRY_LIMIT,
                         delay_ms = delay.as_millis() as u64,
                         error = %error,
@@ -1206,8 +1264,8 @@ impl TunnelClient {
         }
     }
 
-    /// 单次拨号（不含 replay 重试）。
-    async fn connect_once(&self, target: &TargetAddr) -> Result<TunnelConnection> {
+    /// 单次拨号（不含 replay / 版本回退重试）。
+    async fn connect_once(&self, target: &TargetAddr, use_v1: bool) -> Result<TunnelConnection> {
         let tcp = match timeout(TARGET_CONNECT_TIMEOUT, TcpStream::connect(self.server_addr)).await
         {
             Ok(Ok(tcp)) => tcp,
@@ -1227,7 +1285,8 @@ impl TunnelClient {
         let _ = tcp.set_nodelay(true);
 
         match self.security {
-            TunnelSecurity::Tls => self.connect_tls(tcp, target).await,
+            TunnelSecurity::Tls => self.connect_tls(tcp, target, use_v1).await,
+            // Noise 与 ClientHello 版本无关。
             TunnelSecurity::Noise => self.connect_noise(tcp, target).await,
         }
     }
@@ -1236,6 +1295,7 @@ impl TunnelClient {
         &self,
         mut tcp: TcpStream,
         target: &TargetAddr,
+        use_v1: bool,
     ) -> Result<TunnelConnection> {
         let server_name = self
             .server_name
@@ -1260,7 +1320,7 @@ impl TunnelClient {
             }
         };
 
-        self.exchange_tls_hello(&mut tls).await?;
+        self.exchange_tls_hello(&mut tls, use_v1).await?;
         let mut connection = TunnelConnection {
             stream: Box::new(tls),
             rekey_count: None,
@@ -1334,13 +1394,34 @@ impl TunnelClient {
         replay_retry_delay(SystemTime::now())
     }
 
+    /// 按当前拨号模式构造 ClientHello：默认 v2（随机 nonce），回退/测试时 v1。
+    fn build_client_hello(&self, timestamp: u64, use_v1: bool) -> ClientHello {
+        if use_v1 {
+            return ClientHello::new_v1(&self.hop_secret, self.hop_id.clone(), timestamp);
+        }
+        #[cfg(test)]
+        if let Some(nonce) = self.proof_nonce {
+            return ClientHello::new_with_nonce(
+                &self.hop_secret,
+                self.hop_id.clone(),
+                timestamp,
+                nonce,
+            );
+        }
+        ClientHello::new(&self.hop_secret, self.hop_id.clone(), timestamp)
+    }
+
     /// TLS 层的 hop 认证：版本、hop、时间窗、HMAC proof、重放。
+    ///
+    /// `use_v1` 只在两处为 true：对端明确回了 v1 版本拒绝后的唯一一次回退，
+    /// 以及测试模拟旧客户端。其余情况一律 v2。
     async fn exchange_tls_hello(
         &self,
         tls: &mut tokio_rustls::client::TlsStream<TcpStream>,
+        use_v1: bool,
     ) -> Result<()> {
         let timestamp = self.next_proof_timestamp();
-        let hello = ClientHello::new(&self.hop_secret, self.hop_id.clone(), timestamp);
+        let hello = self.build_client_hello(timestamp, use_v1 || self.force_v1());
         timeout(HANDSHAKE_TIMEOUT, hello.write(tls))
             .await
             .context("发送 ClientHello 超时 / timed out sending ClientHello")??;
@@ -1349,22 +1430,43 @@ impl TunnelClient {
             .await
             .context("等待 ServerHello 超时 / timed out waiting for ServerHello")??;
 
-        if reply.version != handshake::PROTOCOL_VERSION {
-            bail!(
-                "服务端握手版本 {} 与本地 {} 不一致 / server handshake version {} does not match local {}",
-                reply.version,
-                handshake::PROTOCOL_VERSION,
-                reply.version,
-                handshake::PROTOCOL_VERSION
-            );
-        }
         if !reply.ok {
             let reason = reply
                 .reason
+                .clone()
                 .unwrap_or_else(|| "服务端未给出原因 / server gave no reason".to_string());
+            // 旧服务端先比对版本、再校验其它项，所以「回 v1 + 拒绝」就是
+            // 它不认识 v2；只回退一次，不在 v1 上无限重试。
+            if reply.version < hello.version {
+                return Err(anyhow::Error::new(HandshakeError::VersionFallback {
+                    offered: hello.version,
+                    reply: reply.version,
+                }));
+            }
             bail!("隧道握手被服务端拒绝 / tunnel handshake rejected by server: {reason}");
         }
+        if reply.version != hello.version {
+            bail!(
+                "服务端握手版本 {} 与本地 {} 不一致 / server handshake version {} does not match local {}",
+                reply.version,
+                hello.version,
+                reply.version,
+                hello.version
+            );
+        }
         Ok(())
+    }
+
+    /// 测试强制 v1；生产恒为 false（回退由 `connect` 显式传入）。
+    fn force_v1(&self) -> bool {
+        #[cfg(test)]
+        {
+            self.force_v1
+        }
+        #[cfg(not(test))]
+        {
+            false
+        }
     }
 }
 
@@ -1929,15 +2031,20 @@ mod tests {
         })
     }
 
-    /// 绕过 `TunnelClient` 的裸 TLS 连接，用于构造「客户端实现错误」的帧。
-    async fn raw_tls_connect(addr: SocketAddr) -> TlsStream<TcpStream> {
+    /// 绕过 `TunnelClient` 的裸 TLS 流（只做 TLS 握手，不发 ClientHello）。
+    async fn raw_tls_stream(addr: SocketAddr) -> TlsStream<TcpStream> {
         let roots = Arc::new(roots_from_pem(CA_PEM).expect("CA 夹具必须合法"));
         let config = client_tls_config(Some(roots));
         let tcp = TcpStream::connect(addr).await.expect("raw 客户端连接失败");
-        let mut tls = TlsConnector::from(config)
+        TlsConnector::from(config)
             .connect(server_name(), tcp)
             .await
-            .expect("raw 客户端 TLS 握手失败");
+            .expect("raw 客户端 TLS 握手失败")
+    }
+
+    /// 绕过 `TunnelClient` 的裸 TLS 连接，用于构造「客户端实现错误」的帧。
+    async fn raw_tls_connect(addr: SocketAddr) -> TlsStream<TcpStream> {
+        let mut tls = raw_tls_stream(addr).await;
 
         let hello = ClientHello::new(HOP_SECRET, HOP_ID, handshake::unix_now());
         hello
@@ -1948,6 +2055,11 @@ mod tests {
             .await
             .expect("raw 客户端 ServerHello 失败");
         assert!(reply.ok, "raw 客户端握手必须通过: {reply:?}");
+        assert_eq!(
+            reply.version,
+            handshake::PROTOCOL_VERSION,
+            "服务端必须回显协商出的版本"
+        );
         tls
     }
 
@@ -2067,25 +2179,224 @@ mod tests {
         wait_for_active(&harness.stats, 0).await;
     }
 
+    /// 只认 v1 的模拟旧服务端，用来验证升级期的新客户端回退。
+    ///
+    /// 行为刻意贴近旧实现：先读 v1 布局（v2 的 nonce 会被当成 proof 的前半段），
+    /// 再比对版本；版本不是 1 就回 `ServerHello{version: 1, ok: false}`。
+    struct V1ServerHarness {
+        addr: SocketAddr,
+        accepted_v1: Arc<AtomicUsize>,
+        rejected_v2: Arc<AtomicUsize>,
+        task: JoinHandle<()>,
+    }
+
+    impl V1ServerHarness {
+        async fn start() -> Self {
+            let dir = TempDir::new();
+            let cert_path = dir.write("server.pem", SERVER_CERT_PEM);
+            let key_path = dir.write("server-key.pem", SERVER_KEY_PEM);
+            let mut hops = HashMap::new();
+            hops.insert(HOP_ID.to_string(), HOP_SECRET.to_vec());
+            let config = TunnelServerConfig::new(
+                "127.0.0.1:0".parse().expect("固定回环地址"),
+                cert_path,
+                key_path,
+                hops,
+            );
+            let acceptor = super::load_optional_server_tls(&config)
+                .expect("v1 mock 必须能加载 TLS 夹具")
+                .expect("v1 mock 必须是 TLS 服务端");
+
+            let listener = TcpListener::bind("127.0.0.1:0")
+                .await
+                .expect("v1 mock 监听必须能绑定");
+            let addr = listener.local_addr().expect("读取 v1 mock 地址");
+            let accepted_v1 = Arc::new(AtomicUsize::new(0));
+            let rejected_v2 = Arc::new(AtomicUsize::new(0));
+            let accepted = Arc::clone(&accepted_v1);
+            let rejected = Arc::clone(&rejected_v2);
+            let task = tokio::spawn(async move {
+                loop {
+                    let Ok((mut stream, _)) = listener.accept().await else {
+                        return;
+                    };
+                    let acceptor = acceptor.clone();
+                    let accepted = Arc::clone(&accepted);
+                    let rejected = Arc::clone(&rejected);
+                    tokio::spawn(async move {
+                        let mut mode = [0u8; 1];
+                        if stream.read_exact(&mut mode).await.is_err()
+                            || mode[0] != super::modes::MODE_TLS
+                        {
+                            return;
+                        }
+                        let Ok(mut tls) = acceptor.accept(stream).await else {
+                            return;
+                        };
+                        if serve_one_v1_hello(&mut tls, &accepted, &rejected)
+                            .await
+                            .is_none()
+                        {
+                            return;
+                        }
+                        // 认证通过后客户端会发首帧地址；mock 只需保持连接可读。
+                        let mut buf = [0u8; 4096];
+                        while matches!(tls.read(&mut buf).await, Ok(read) if read > 0) {}
+                    });
+                }
+            });
+            Self {
+                addr,
+                accepted_v1,
+                rejected_v2,
+                task,
+            }
+        }
+    }
+
+    impl Drop for V1ServerHarness {
+        fn drop(&mut self) {
+            self.task.abort();
+        }
+    }
+
+    /// 旧服务端的 v1 解析 + 认证；返回 `Some(hop_id)` 表示接受。
+    async fn serve_one_v1_hello(
+        tls: &mut tokio_rustls::server::TlsStream<TcpStream>,
+        accepted: &AtomicUsize,
+        rejected: &AtomicUsize,
+    ) -> Option<String> {
+        let mut head = [0u8; 4];
+        tls.read_exact(&mut head).await.ok()?;
+        let version = head[1];
+        let hop_len = u16::from_be_bytes([head[2], head[3]]) as usize;
+        let mut rest = vec![0u8; hop_len + 8 + 32];
+        tls.read_exact(&mut rest).await.ok()?;
+        let hop_id = std::str::from_utf8(&rest[..hop_len]).ok()?.to_string();
+        let timestamp =
+            u64::from_be_bytes(rest[hop_len..hop_len + 8].try_into().expect("8 字节时间戳"));
+        let proof: [u8; 32] = rest[hop_len + 8..]
+            .try_into()
+            .expect("v1 proof 固定 32 字节");
+
+        if version != handshake::MIN_PROTOCOL_VERSION {
+            rejected.fetch_add(1, Ordering::SeqCst);
+            let reply = ServerHello::reject_for(
+                handshake::MIN_PROTOCOL_VERSION,
+                "不支持的隧道版本 / unsupported tunnel version",
+            );
+            let _ = reply.write(tls).await;
+            return None;
+        }
+        if !handshake::verify_proof(HOP_SECRET, &hop_id, timestamp, &proof) {
+            let reply = ServerHello::reject_for(
+                handshake::MIN_PROTOCOL_VERSION,
+                "proof 校验失败（hop_secret 不匹配）/ proof verification failed",
+            );
+            let _ = reply.write(tls).await;
+            return None;
+        }
+        accepted.fetch_add(1, Ordering::SeqCst);
+        ServerHello::accept_for(handshake::MIN_PROTOCOL_VERSION)
+            .write(tls)
+            .await
+            .ok()?;
+        Some(hop_id)
+    }
+
     #[tokio::test]
-    async fn replayed_proof_is_rejected_but_first_connection_keeps_working() {
+    async fn v2_client_falls_back_once_to_a_v1_server() {
+        let server = V1ServerHarness::start().await;
+        let mut tunnel = connect(
+            &client_with_fixture_ca(server.addr),
+            "127.0.0.1:9".parse().unwrap(),
+        )
+        .await;
+        assert_eq!(
+            server.rejected_v2.load(Ordering::SeqCst),
+            1,
+            "第一次必须用 v2 试探并被旧服务端拒绝"
+        );
+        assert_eq!(
+            server.accepted_v1.load(Ordering::SeqCst),
+            1,
+            "收到 v1 版本拒绝后必须回退一次 v1"
+        );
+
+        tunnel.send_close().await.expect("发送 CLOSE");
+    }
+
+    #[tokio::test]
+    async fn v1_legacy_client_still_handshakes_against_new_server() {
+        let harness = Harness::start(DEFAULT_MAX_CONNECTIONS).await;
+        let (echo_addr, echo_task) = spawn_echo().await;
+        let mut client = client_with_fixture_ca(harness.addr);
+        client.proof_timestamp = Some(handshake::unix_now());
+        client.force_v1 = true;
+
+        let mut tunnel = connect(&client, echo_addr).await;
+        tunnel
+            .send_data(b"legacy-v1")
+            .await
+            .expect("v1 客户端发送数据");
+        assert_eq!(recv_exact(&mut tunnel, 9).await, b"legacy-v1");
+
+        tunnel.send_close().await.expect("发送 CLOSE");
+        wait_for_active(&harness.stats, 0).await;
+        echo_task.abort();
+    }
+
+    #[tokio::test]
+    async fn v2_same_second_connections_with_distinct_nonces_both_succeed() {
         let harness = Harness::start(DEFAULT_MAX_CONNECTIONS).await;
         let (echo_addr, echo_task) = spawn_echo().await;
         let timestamp = handshake::unix_now();
 
+        // 同一秒、不同 nonce：旧实现会因 proof 相同把第二条判成重放。
         let mut first_client = client_with_fixture_ca(harness.addr);
         first_client.proof_timestamp = Some(timestamp);
+        first_client.proof_nonce = Some([0x11; handshake::NONCE_LEN]);
+        let mut first = connect(&first_client, echo_addr).await;
+
+        let mut second_client = client_with_fixture_ca(harness.addr);
+        second_client.proof_timestamp = Some(timestamp);
+        second_client.proof_nonce = Some([0x22; handshake::NONCE_LEN]);
+        let mut second = connect(&second_client, echo_addr).await;
+
+        first.send_data(b"first").await.expect("第一条可写");
+        assert_eq!(recv_exact(&mut first, 5).await, b"first");
+        second.send_data(b"second").await.expect("第二条可写");
+        assert_eq!(recv_exact(&mut second, 6).await, b"second");
+        assert_eq!(harness.stats.snapshot().total, 2);
+
+        first.send_close().await.expect("发送 CLOSE");
+        second.send_close().await.expect("发送 CLOSE");
+        wait_for_active(&harness.stats, 0).await;
+        echo_task.abort();
+    }
+
+    #[tokio::test]
+    async fn v2_same_nonce_replay_is_rejected() {
+        let harness = Harness::start(DEFAULT_MAX_CONNECTIONS).await;
+        let (echo_addr, echo_task) = spawn_echo().await;
+        let timestamp = handshake::unix_now();
+        let nonce = [0x33; handshake::NONCE_LEN];
+
+        let mut first_client = client_with_fixture_ca(harness.addr);
+        first_client.proof_timestamp = Some(timestamp);
+        first_client.proof_nonce = Some(nonce);
         let mut tunnel = connect(&first_client, echo_addr).await;
 
         let mut replay_client = client_with_fixture_ca(harness.addr);
         replay_client.proof_timestamp = Some(timestamp);
-        // 固定时间戳 + 零等待：重试只会拿到同一个 proof，最后仍必须失败。
+        replay_client.proof_nonce = Some(nonce);
+        // 固定时间戳 + 固定 nonce：重试只会拿到同一个 proof。
         replay_client.replay_retry_delay = Some(Duration::ZERO);
         let error = replay_client
             .connect(&TargetAddr::Ip(echo_addr))
             .await
             .err()
-            .expect("同一 proof 第二次必须被拒绝");
+            .expect("同一 (timestamp, nonce) 第二次必须被拒绝");
         assert!(format!("{error:#}").contains("重放"), "{error:#}");
 
         // 重放被拒不能影响已经建立的连接。
@@ -2097,22 +2408,26 @@ mod tests {
         echo_task.abort();
     }
 
-    /// A2：同一秒的 proof 被 replay cache 拒绝后，拨号必须跨秒重试并成功。
+    /// v1 兜底：同一秒的 proof 被 replay cache 拒绝后，拨号必须跨秒重试并成功。
+    ///
+    /// v2 的新客户端已由 nonce 解决同秒冲突；这条保留在 v1 回退路径上。
     #[tokio::test]
-    async fn replayed_proof_is_retried_across_the_second_boundary() {
+    async fn replayed_v1_proof_is_retried_across_the_second_boundary() {
         let harness = Harness::start(DEFAULT_MAX_CONNECTIONS).await;
         let (echo_addr, echo_task) = spawn_echo().await;
         let timestamp = handshake::unix_now();
 
-        // 先用 T 建一条连接，让服务端重放缓存确实记住这个 proof。
+        // 先用 T 建一条 v1 连接，让服务端重放缓存确实记住这个 proof。
         let mut first_client = client_with_fixture_ca(harness.addr);
         first_client.proof_timestamp = Some(timestamp);
+        first_client.force_v1 = true;
         let mut first = connect(&first_client, echo_addr).await;
 
         // 第二次拨号：同一秒（T）两次被拒，第三次跨到 T+1 后成功。
         let mut retry_client = client_with_fixture_ca(harness.addr);
         let clock = Arc::new(Mutex::new(vec![timestamp, timestamp, timestamp + 1]));
         retry_client.proof_clock = Some(Arc::clone(&clock));
+        retry_client.force_v1 = true;
         retry_client.replay_retry_delay = Some(Duration::ZERO);
         let mut retried = retry_client
             .connect(&TargetAddr::Ip(echo_addr))
@@ -2134,22 +2449,24 @@ mod tests {
         echo_task.abort();
     }
 
-    /// A2：重试有上限；连续重放必须放弃，不能无限重拨。
+    /// v1 兜底：重试有上限；连续重放必须放弃，不能无限重拨。
     #[tokio::test]
     async fn replay_retries_are_bounded() {
         let harness = Harness::start(DEFAULT_MAX_CONNECTIONS).await;
         let (echo_addr, echo_task) = spawn_echo().await;
         let timestamp = handshake::unix_now();
 
-        // 先占住这一秒的 proof。
+        // 先占住这一秒的 v1 proof。
         let mut first_client = client_with_fixture_ca(harness.addr);
         first_client.proof_timestamp = Some(timestamp);
+        first_client.force_v1 = true;
         let mut first = connect(&first_client, echo_addr).await;
 
         let mut client = client_with_fixture_ca(harness.addr);
         let attempts = REPLAY_RETRY_LIMIT + 2;
         let clock = Arc::new(Mutex::new(vec![timestamp; attempts]));
         client.proof_clock = Some(Arc::clone(&clock));
+        client.force_v1 = true;
         client.replay_retry_delay = Some(Duration::ZERO);
         let error = client
             .connect(&TargetAddr::Ip(echo_addr))
@@ -2185,6 +2502,13 @@ mod tests {
         assert!(!super::is_replay_rejection(&anyhow::anyhow!(
             "TLS 握手失败 / TLS handshake failed: 证书链不受信任"
         )));
+        assert!(handshake::is_version_fallback(
+            &anyhow::Error::new(handshake::HandshakeError::VersionFallback {
+                offered: 2,
+                reply: 1,
+            })
+            .context("等待 ServerHello 超时 / timed out waiting for ServerHello")
+        ));
     }
 
     fn noise_client(addr: SocketAddr) -> TunnelClient {
