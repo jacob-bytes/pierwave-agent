@@ -33,6 +33,22 @@ pub struct Config {
     /// 采样 Xray 计数器的命令；测试/本地可指向假脚本
     #[serde(default = "default_stats_query_command")]
     pub stats_query_command: String,
+    /// `restart_command` / 配置校验命令的超时（秒）；0 按默认 60s 处理。
+    ///
+    /// systemd 卡住时不能让收敛线程无限等待：超时视为重启失败并走回滚。
+    #[serde(default = "default_restart_timeout_secs")]
+    pub restart_timeout_secs: u64,
+    /// 重启后健康检查的最大尝试次数；至少 1 次。
+    #[serde(default = "default_health_check_attempts")]
+    pub health_check_attempts: u32,
+    /// 两次健康检查之间的间隔（毫秒）。
+    #[serde(default = "default_health_check_interval_ms")]
+    pub health_check_interval_ms: u64,
+    /// 单次健康检查命令的超时（毫秒）。慢启动时每次命令都可能耗尽这个预算，
+    /// 所以总窗口是「次数 × 单次超时 + 间隔」，不是只有间隔之和。
+    /// 0 按默认 2000ms 处理。
+    #[serde(default = "default_health_check_timeout_ms")]
+    pub health_check_timeout_ms: u64,
     /// 节点限速 tc 的出口网卡；空 = 自动探测默认路由所在网卡。
     #[serde(default)]
     pub tc_interface: Option<String>,
@@ -114,6 +130,18 @@ fn default_stats_query_command() -> String {
 }
 fn default_stats_interval_secs() -> u64 {
     60
+}
+fn default_restart_timeout_secs() -> u64 {
+    60
+}
+fn default_health_check_attempts() -> u32 {
+    5
+}
+fn default_health_check_interval_ms() -> u64 {
+    300
+}
+fn default_health_check_timeout_ms() -> u64 {
+    2000
 }
 fn default_tc_state_path() -> String {
     "/var/lib/pierwave-agent/tc-originals.json".into()
@@ -258,6 +286,10 @@ mod tests {
             xray_test_command: default_xray_test_command(),
             backup_suffix: default_backup_suffix(),
             stats_query_command: default_stats_query_command(),
+            restart_timeout_secs: default_restart_timeout_secs(),
+            health_check_attempts: default_health_check_attempts(),
+            health_check_interval_ms: default_health_check_interval_ms(),
+            health_check_timeout_ms: default_health_check_timeout_ms(),
             tc_interface: None,
             tc_state_path: default_tc_state_path(),
             stats_interval_secs: default_stats_interval_secs(),
@@ -324,6 +356,34 @@ mod tests {
             "不要依赖 statsquery 的 pattern 语义，过滤交给 Rust 侧"
         );
         assert_eq!(parsed.stats_interval_secs, 60);
+    }
+
+    /// 重启/健康检查必须有有限预算：默认单次 2s × 5 次，而不是旧的总共 1.2s；
+    /// 所有值都可配，慢启动的机器可以继续放大。
+    #[test]
+    fn restart_and_health_timeouts_have_sane_defaults() {
+        let parsed: Config =
+            toml::from_str("master_url = \"http://127.0.0.1:8787\"\ntoken = \"t\"\n").unwrap();
+        assert_eq!(parsed.restart_timeout_secs, 60);
+        assert_eq!(parsed.health_check_attempts, 5);
+        assert_eq!(parsed.health_check_interval_ms, 300);
+        assert_eq!(parsed.health_check_timeout_ms, 2000);
+    }
+
+    #[test]
+    fn restart_and_health_timeouts_can_be_overridden() {
+        let parsed: Config = toml::from_str(
+            "master_url = \"http://127.0.0.1:8787\"\ntoken = \"t\"\n\
+             restart_timeout_secs = 20\n\
+             health_check_attempts = 8\n\
+             health_check_interval_ms = 500\n\
+             health_check_timeout_ms = 3000\n",
+        )
+        .unwrap();
+        assert_eq!(parsed.restart_timeout_secs, 20);
+        assert_eq!(parsed.health_check_attempts, 8);
+        assert_eq!(parsed.health_check_interval_ms, 500);
+        assert_eq!(parsed.health_check_timeout_ms, 3000);
     }
 
     #[test]

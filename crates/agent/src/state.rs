@@ -45,6 +45,20 @@ pub struct AppliedConfig {
     /// 受管文件的路径与内容哈希，启动时用来发现「文件被删/被改」。
     #[serde(default)]
     pub files: Vec<AppliedFile>,
+    /// 这份配置属于哪台服务器（来自注册 Ack）。
+    ///
+    /// 空 = 旧版本写的缓存，没有身份信息，按「不可信」丢弃。
+    #[serde(default)]
+    pub server_id: String,
+    /// 生成这份缓存时 Agent 使用的 token 指纹（不存明文 token）。
+    #[serde(default)]
+    pub token_fingerprint: String,
+    /// 配置已写盘、但 `restart_command` 为空导致 xray 没有被重启。
+    ///
+    /// 下一次收敛必须重新尝试重启，不能因为指纹一致就永久跳过；否则新配置
+    /// 永远不会被运行中的进程加载。
+    #[serde(default)]
+    pub restart_pending: bool,
 }
 
 /// 一个受管文件的内容哈希。只存哈希与路径，不存内容（证书/私钥不重复落盘）。
@@ -65,15 +79,28 @@ pub struct DesiredLocalState {
     pub forwards: Vec<DesiredForward>,
     #[serde(default)]
     pub nodes: Vec<DesiredNode>,
+    /// 这份规则属于哪台服务器（来自注册 Ack）。
+    ///
+    /// 换 token/服务器后绝不能恢复旧转发；空 = 旧缓存，按「不可信」丢弃。
+    #[serde(default)]
+    pub server_id: String,
+    /// 写入缓存时使用的 token 指纹（不存明文 token）。
+    #[serde(default)]
+    pub token_fingerprint: String,
 }
 
 impl DesiredLocalState {
     /// 从主控下发的期望态里截取本地规则。
+    ///
+    /// 身份字段留空，由 [`crate::LocalState`] 在写盘前补齐；这样调用方不需要
+    /// 为了缓存身份而改动期望态结构。
     pub fn from_desired(state: &DesiredState) -> Self {
         Self {
             version: state.version,
             forwards: state.forwards.clone(),
             nodes: state.nodes.clone(),
+            server_id: String::new(),
+            token_fingerprint: String::new(),
         }
     }
 }
@@ -93,6 +120,10 @@ impl AppliedConfig {
                     sha256: sha256_hex(file.content.as_bytes()),
                 })
                 .collect(),
+            // 身份由 LocalState 写盘前补齐；这里保持纯函数语义。
+            server_id: String::new(),
+            token_fingerprint: String::new(),
+            restart_pending: false,
         }
     }
 
@@ -150,6 +181,16 @@ pub fn save_desired(state_dir: &Path, desired: &DesiredLocalState) -> Result<()>
 pub fn sha256_hex(content: &[u8]) -> String {
     let digest = Sha256::digest(content);
     hex_lower(&digest)
+}
+
+/// Agent token 的指纹：缓存文件只存这个值，不存明文 token。
+///
+/// 加域分隔前缀，避免同一个 SHA-256 原语在别处被当成别的用途复用。
+pub fn token_fingerprint(token: &str) -> String {
+    let mut hasher = Sha256::new();
+    hasher.update(b"pierwave-agent/token/v1");
+    hasher.update(token.as_bytes());
+    hex_lower(&hasher.finalize())
 }
 
 /// 文件内容的 SHA-256；文件不存在或读不了时返回 `None`。
@@ -326,6 +367,16 @@ mod tests {
         );
     }
 
+    /// token 指纹必须稳定、不可逆，并且换 token 后必须变化。
+    #[test]
+    fn token_fingerprint_is_stable_and_token_specific() {
+        let a = token_fingerprint("token-a");
+        assert_eq!(a, token_fingerprint("token-a"));
+        assert_eq!(a.len(), 64);
+        assert_ne!(a, token_fingerprint("token-b"));
+        assert!(!a.contains("token-a"), "缓存里不能出现明文 token");
+    }
+
     #[test]
     fn applied_cache_round_trips_and_detects_drift() {
         let dir = temp_dir();
@@ -394,6 +445,8 @@ mod tests {
                 port: 443,
                 bandwidth_kbps: 1024,
             }],
+            server_id: "srv-a".into(),
+            token_fingerprint: token_fingerprint("token-a"),
         };
         save_desired(&dir, &state).unwrap();
         assert_eq!(load_desired(&dir), Some(state));
@@ -424,6 +477,9 @@ mod tests {
                 config_sha256: "a".into(),
                 fingerprint: "b".into(),
                 files: Vec::new(),
+                server_id: "srv-a".into(),
+                token_fingerprint: token_fingerprint("token-a"),
+                restart_pending: false,
             },
         )
         .unwrap();
@@ -433,6 +489,8 @@ mod tests {
                 version: 1,
                 forwards: Vec::new(),
                 nodes: Vec::new(),
+                server_id: "srv-a".into(),
+                token_fingerprint: token_fingerprint("token-a"),
             },
         )
         .unwrap();

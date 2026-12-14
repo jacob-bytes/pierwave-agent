@@ -29,7 +29,7 @@ use pierwave_common::fs_security;
 use pierwave_proto::{
     AgentHello, AgentMessage, AgentUpgradePlan, ApplyResult, DesiredForward, DesiredState,
     ForwardEngine, ForwardStatus, Heartbeat, MasterMessage, NetSample, NetworkInterface,
-    TrafficReport, PROTOCOL_VERSION,
+    TrafficReport, PROTOCOL_VERSION, TRAFFIC_ACK_PROTOCOL_VERSION,
 };
 use tokio_tungstenite::tungstenite::Message;
 
@@ -64,6 +64,13 @@ struct LocalState {
     state_dir: PathBuf,
     applied: Mutex<Option<state::AppliedConfig>>,
     desired: Mutex<Option<state::DesiredLocalState>>,
+    /// 本进程配置里的 token 指纹；缓存身份不匹配时整份丢弃。
+    token_fingerprint: String,
+    /// 主控注册 Ack 里拿到的服务器 id；写缓存时一并落盘。
+    ///
+    /// Ack 之前是 `None`（离线启动恢复阶段还不知道服务器是谁），此时只用
+    /// token 指纹判断缓存是否可能属于当前部署。
+    server_id: Mutex<Option<String>>,
 }
 
 impl LocalState {
@@ -72,7 +79,17 @@ impl LocalState {
     fn load(cfg: &Config) -> Self {
         let state_dir = PathBuf::from(&cfg.state_dir);
         let xray_config = Path::new(&cfg.xray_config_path);
+        let token_fingerprint = state::token_fingerprint(&cfg.token);
         let applied = state::load_applied(&state_dir).filter(|applied| {
+            if applied.token_fingerprint.is_empty()
+                || applied.token_fingerprint != token_fingerprint
+            {
+                tracing::warn!(
+                    version = applied.version,
+                    "已应用配置缓存不属于当前 token，丢弃缓存 / applied-config cache belongs to another token; discarding it"
+                );
+                return false;
+            }
             if applied.is_intact(xray_config) {
                 true
             } else {
@@ -90,7 +107,18 @@ impl LocalState {
                 "已恢复上次成功应用的 xray 配置指纹 / restored the last applied xray fingerprint"
             );
         }
-        let desired = state::load_desired(&state_dir);
+        let desired = state::load_desired(&state_dir).filter(|desired| {
+            if desired.token_fingerprint.is_empty()
+                || desired.token_fingerprint != token_fingerprint
+            {
+                tracing::warn!(
+                    version = desired.version,
+                    "本地规则缓存不属于当前 token，丢弃缓存 / local-rules cache belongs to another token; discarding it"
+                );
+                return false;
+            }
+            true
+        });
         if let Some(desired) = &desired {
             tracing::info!(
                 version = desired.version,
@@ -103,6 +131,8 @@ impl LocalState {
             state_dir,
             applied: Mutex::new(applied),
             desired: Mutex::new(desired),
+            token_fingerprint,
+            server_id: Mutex::new(None),
         }
     }
 
@@ -135,8 +165,104 @@ impl LocalState {
             .is_some_and(|applied| applied.is_intact(xray_config))
     }
 
+    /// 上次配置写盘时没有重启 xray（`restart_command` 为空）。
+    ///
+    /// 有这条标记时不能把「指纹一致」当成已收敛：必须再走一轮，等重启命令
+    /// 可用后真正拉起进程。
+    fn applied_needs_restart(&self) -> bool {
+        self.applied
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .as_ref()
+            .is_some_and(|applied| applied.restart_pending)
+    }
+
+    /// 注册 Ack 已拿到服务器 id：把缓存身份补齐，并丢弃属于其它服务器的缓存。
+    ///
+    /// 返回 `true` 表示发现了不属于当前服务器的旧缓存；调用方必须停掉已经
+    /// 离线恢复起来的旧规则，等新期望态重新收敛。
+    fn confirm_server(&self, server_id: &str) -> bool {
+        *self
+            .server_id
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(server_id.to_string());
+
+        let desired_mismatch = self
+            .desired
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .as_ref()
+            .is_some_and(|desired| !desired.server_id.is_empty() && desired.server_id != server_id);
+        let applied_mismatch = self
+            .applied
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .as_ref()
+            .is_some_and(|applied| !applied.server_id.is_empty() && applied.server_id != server_id);
+        let mismatch = desired_mismatch || applied_mismatch;
+        if !mismatch {
+            // 旧缓存可能只记录了 token 指纹：现在 Ack 已知身份，内存里补齐。
+            if let Some(desired) = self
+                .desired
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .as_mut()
+            {
+                if desired.server_id.is_empty() {
+                    desired.server_id = server_id.to_string();
+                }
+            }
+            if let Some(applied) = self
+                .applied
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .as_mut()
+            {
+                if applied.server_id.is_empty() {
+                    applied.server_id = server_id.to_string();
+                }
+            }
+            return false;
+        }
+
+        tracing::warn!(
+            server_id,
+            "本地缓存属于其它服务器，丢弃并清空旧转发 / cached state belongs to another server; discarding it and clearing stale forwards"
+        );
+        *self
+            .desired
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = None;
+        *self
+            .applied
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = None;
+        for path in [
+            state::desired_path(&self.state_dir),
+            state::applied_path(&self.state_dir),
+        ] {
+            if let Err(error) = std::fs::remove_file(&path) {
+                if error.kind() != std::io::ErrorKind::NotFound {
+                    tracing::warn!(
+                        path = %path.display(),
+                        %error,
+                        "删除其它服务器的缓存失败 / failed to remove another server's cache"
+                    );
+                }
+            }
+        }
+        true
+    }
+
     /// 成功应用后更新内存副本并写盘；写盘失败只 warn。
-    fn remember_applied(&self, applied: state::AppliedConfig) {
+    fn remember_applied(&self, mut applied: state::AppliedConfig) {
+        applied.token_fingerprint = self.token_fingerprint.clone();
+        applied.server_id = self
+            .server_id
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clone()
+            .unwrap_or_default();
         *self
             .applied
             .lock()
@@ -151,7 +277,14 @@ impl LocalState {
     }
 
     /// 本地规则收敛后更新缓存；内容没变就不重复写盘。
-    fn remember_desired(&self, desired: state::DesiredLocalState) {
+    fn remember_desired(&self, mut desired: state::DesiredLocalState) {
+        desired.token_fingerprint = self.token_fingerprint.clone();
+        desired.server_id = self
+            .server_id
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clone()
+            .unwrap_or_default();
         {
             let current = self
                 .desired
@@ -326,6 +459,8 @@ fn desired_needs_apply(state: &DesiredState, local: &LocalState, xray_config: &P
     should_apply(state.version, applied)
         || fingerprint_changed
         || !local.applied_is_intact(xray_config)
+        // 上次因 restart_command 为空只写了配置：必须再走一轮真正重启。
+        || local.applied_needs_restart()
 }
 
 /// A6：连主控之前，先用上次收敛成功的本地规则恢复监听 / 隧道 / DNAT。
@@ -631,7 +766,19 @@ fn reconnect_delay(error: &anyhow::Error, backoff: u64) -> u64 {
 type AgentSocket =
     tokio_tungstenite::WebSocketStream<tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>>;
 
-/// 发送一份待确认的流量报告；**发送成功后才 ack 推进基线**。
+/// 主控协议 35 起才回 `TrafficAck`；更旧的版本继续「发送成功即 ack」。
+///
+/// 旧主控完全不认识确认消息，若 Agent 也等确认就会永远停在 pending、再也不
+/// 采样。升级期必须按注册 Ack 里的版本选择行为。
+fn requires_traffic_ack(master_protocol_version: u32) -> bool {
+    master_protocol_version >= TRAFFIC_ACK_PROTOCOL_VERSION
+}
+
+/// 发送一份待确认的流量报告。
+///
+/// * 协议 35+ 的主控：发送成功后保留 pending，把 `seq` 记到 `awaiting_ack`，
+///   收到匹配的 `TrafficAck` 才 ack 并继续采样；等待期间不重复发送，也不推进；
+/// * 旧主控：没有确认消息，发送成功即 ack（见 [`TrafficSampler::sent`]）。
 ///
 /// 发送失败时直接返回 `Err`（连接层已经坏了，外层会重连），未确认报告留在
 /// sampler 里，重连后重试同一个 `seq`。采集失败只 warn：不能把「读不到
@@ -641,7 +788,15 @@ async fn send_pending_traffic(
     ws: &mut AgentSocket,
     boot_id: &str,
     command: &str,
+    requires_ack: bool,
+    awaiting_ack: &mut Option<u64>,
 ) -> Result<()> {
+    // 已经发出去、正在等主控确认：不重复发送，也不采样（新快照不能混进同一个
+    // seq）。等确认或断线重连后再说；超时不额外推进，pending 不会丢。
+    if let Some(seq) = *awaiting_ack {
+        tracing::debug!(seq, "traffic report awaiting master ack");
+        return Ok(());
+    }
     let report = match sampler.next_report(command) {
         Ok(Some(report)) => report,
         Ok(None) => return Ok(()),
@@ -662,15 +817,17 @@ async fn send_pending_traffic(
         downlink,
         "上报流量增量"
     );
+    let seq = report.seq;
     let message = AgentMessage::Traffic(TrafficReport {
-        seq: report.seq,
+        seq,
         boot_id: boot_id.to_string(),
         deltas: report.deltas,
     });
     ws.send(Message::Text(serde_json::to_string(&message)?))
         .await?;
-    // 只有真正写进连接（且没有立刻返回错误）才提交基线。
-    sampler.ack();
+    // 写进连接只代表「发出去了」。协议 35+ 要等主控确认落库；旧主控没有确认
+    // 消息，只能沿用发送成功即 ack 的旧语义。
+    *awaiting_ack = sampler.sent(requires_ack);
     Ok(())
 }
 
@@ -699,11 +856,14 @@ async fn run_once(
     ws.send(Message::Text(serde_json::to_string(&hello)?))
         .await?;
 
-    // 断线前可能有一份没来得及确认的流量报告：连上就补发，不必再等一个
-    // 采样周期。重试沿用原来的 `seq`，主控按 `(boot_id, seq)` 幂等去重。
-    if sampler.has_pending() {
-        send_pending_traffic(sampler, &mut ws, boot_id, &cfg.stats_query_command).await?;
-    }
+    // 断线前可能有一份没来得及确认的流量报告。要等注册 Ack 拿到主控协议版本
+    // 之后才知道该不该等确认，所以补发放在 Ack 分支里，不能在这里凭旧行为
+    // 发送成功后立刻 ack（协议 35+ 那样会在落库失败时丢字节）。
+    let mut traffic_registered = false;
+    let mut traffic_ack_required = false;
+    // 已发送、正在等主控确认的流量 seq。连接级状态：重连后从 None 开始，
+    // 有 pending 就在 Ack 分支重发同一个 seq。
+    let mut awaiting_ack: Option<u64> = None;
 
     let mut heartbeat = tokio::time::interval(Duration::from_secs(15));
     let traffic_interval = cfg.stats_interval_secs.max(1);
@@ -742,6 +902,21 @@ async fn run_once(
                     Ok(MasterMessage::Ack(ack)) => {
                         tracing::info!(server_id = %ack.server_id, config_version = ack.config_version,
                             protocol = ack.protocol_version, "registered");
+                        // 离线恢复阶段可能已经按旧缓存起了监听；Ack 里的服务器身份
+                        // 与缓存不一致时必须立刻停掉，等新期望态重新收敛。
+                        if context.local.confirm_server(&ack.server_id) {
+                            forwards.apply(&[]).await;
+                            if let Err(error) = tc_manager
+                                .lock()
+                                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                                .apply(&[], Instant::now())
+                            {
+                                tracing::warn!(
+                                    %error,
+                                    "清空旧服务器限速失败 / failed to clear the previous server's limits"
+                                );
+                            }
+                        }
                         // 升级后的新进程只有「连上主控 + 收到 Ack」才算成功；
                         // 看门狗看到 upgrade-ok 就不会回滚。
                         let watchdog_unit = if cfg.upgrade_watchdog_secs > 0
@@ -762,6 +937,54 @@ async fn run_once(
                                 "写入 upgrade-ok 失败，看门狗可能回滚本次升级"
                             ),
                         }
+                        // 注册 Ack 带来主控协议版本：>=35 才启用流量确认模式。
+                        traffic_ack_required = requires_traffic_ack(ack.protocol_version);
+                        traffic_registered = true;
+                        awaiting_ack = None;
+                        if !traffic_ack_required {
+                            tracing::warn!(
+                                protocol = ack.protocol_version,
+                                required = TRAFFIC_ACK_PROTOCOL_VERSION,
+                                "主控协议低于 35，流量上报按发送成功即 ack 的旧语义（不会等待确认）"
+                            );
+                        }
+                        // 断线前未确认的报告：现在知道主控版本了，立刻用同一个
+                        // seq 补发；协议 35+ 继续等确认，旧主控发送成功即 ack。
+                        if sampler.has_pending() {
+                            send_pending_traffic(
+                                sampler,
+                                &mut ws,
+                                boot_id,
+                                &cfg.stats_query_command,
+                                traffic_ack_required,
+                                &mut awaiting_ack,
+                            )
+                            .await?;
+                        }
+                    }
+                    Ok(MasterMessage::TrafficAck { boot_id: ack_boot_id, seq }) => {
+                        if ack_boot_id != *boot_id {
+                            tracing::warn!(
+                                ack_boot_id = %ack_boot_id,
+                                local_boot_id = %boot_id,
+                                seq,
+                                "忽略其它 boot 的流量确认"
+                            );
+                        } else if !traffic_ack_required {
+                            // 旧主控不会发这个；真收到也说明本地已按发送成功推进过。
+                            tracing::debug!(seq, "忽略非确认模式下的流量确认");
+                        } else if sampler.confirm(seq) {
+                            awaiting_ack = None;
+                            // 确认后才会在下一个采样周期继续采样、分配下一个 seq。
+                            tracing::debug!(seq, "流量上报已确认，推进采样基线");
+                        } else {
+                            // 错误/过期的 seq：不动 pending，等真正的确认或重连重发。
+                            tracing::warn!(
+                                seq,
+                                pending = ?sampler.pending_seq(),
+                                "忽略不匹配的流量确认"
+                            );
+                        }
                     }
                     Ok(MasterMessage::Desired(state)) => {
                         // 版本相同但配置哈希变了（手工改过、或主控用同一版本重发了
@@ -772,23 +995,45 @@ async fn run_once(
                             &context.local,
                             Path::new(&cfg.xray_config_path),
                         ) {
-                            apply_state(&state, cfg, forwards, &context.local).await
+                            apply_state(&state, cfg, forwards, &context.local, false).await
                         } else {
-                            tracing::info!(
-                                version = state.version,
-                                applied,
-                                "desired state already applied, skipping restart"
-                            );
-                            // 转发与 xray 版本无关：版本重放时也重新对齐一次。
-                            // supervisor 内部做 diff，同一份列表不会重建监听，
-                            // 但绑定失败的规则会借机重试（端口可能刚被释放）。
-                            forwards.apply(&state.forwards).await;
-                            context
-                                .local
-                                .remember_desired(state::DesiredLocalState::from_desired(&state));
-                            ApplyOutcome {
-                                result: ApplyResult { version: state.version, ok: true, error: None },
-                                upgraded: false,
+                            // 配置指纹一致只说明「不需要换配置」，不说明「进程还活着」。
+                            // 跳过 restart 前先做一次轻量健康检查；不健康就按现有
+                            // 重启 + 回滚逻辑重新应用，但**不改指纹/版本判断**。
+                            match check_xray_health(
+                                &health_command(&cfg.stats_query_command),
+                                HealthPolicy::from_config(cfg),
+                            ) {
+                                Ok(()) => {
+                                    tracing::info!(
+                                        version = state.version,
+                                        applied,
+                                        "desired state already applied and xray is healthy, skipping restart"
+                                    );
+                                    // 转发与 xray 版本无关：版本重放时也重新对齐一次。
+                                    // supervisor 内部做 diff，同一份列表不会重建监听，
+                                    // 但绑定失败的规则会借机重试（端口可能刚被释放）。
+                                    forwards.apply(&state.forwards).await;
+                                    context.local.remember_desired(
+                                        state::DesiredLocalState::from_desired(&state),
+                                    );
+                                    ApplyOutcome {
+                                        result: ApplyResult {
+                                            version: state.version,
+                                            ok: true,
+                                            error: None,
+                                        },
+                                        upgraded: false,
+                                    }
+                                }
+                                Err(error) => {
+                                    tracing::warn!(
+                                        version = state.version,
+                                        error = %error,
+                                        "xray 配置未变但健康检查失败，重新应用并重启（不视为配置变更）/ xray config unchanged but unhealthy; reapplying and restarting (not a config change)"
+                                    );
+                                    apply_state(&state, cfg, forwards, &context.local, true).await
+                                }
                             }
                         };
                         // tc 是独立于 xray 的收敛项：即使版本没变（重连补发同一版），
@@ -922,7 +1167,17 @@ async fn run_once(
                     .mark_contact(Instant::now());
             }
             _ = traffic.tick() => {
-                send_pending_traffic(sampler, &mut ws, boot_id, &cfg.stats_query_command).await?;
+                if traffic_registered {
+                    send_pending_traffic(
+                        sampler,
+                        &mut ws,
+                        boot_id,
+                        &cfg.stats_query_command,
+                        traffic_ack_required,
+                        &mut awaiting_ack,
+                    )
+                    .await?;
+                }
             }
         }
     }
@@ -940,6 +1195,7 @@ async fn apply_state(
     cfg: &Config,
     forwards: &mut ForwardEngines,
     local: &LocalState,
+    force_restart: bool,
 ) -> ApplyOutcome {
     if let Err(e) = apply_files(state, cfg) {
         match e.downcast_ref::<ApplyFilesError>() {
@@ -986,31 +1242,54 @@ async fn apply_state(
     let desired_applied = state::AppliedConfig::from_desired(state, &content);
     // A4：版本号相同也不代表配置相同（主控可能用同一版本重发，运维也可能
     // 手工改过线上文件/证书）；只有「缓存指纹一致 + 磁盘内容一致」才跳过重启。
+    // `restart_pending` 表示上次只写了配置没重启，必须再走一轮。
     let xray_config = Path::new(&cfg.xray_config_path);
-    let unchanged = local.applied_fingerprint().as_deref()
-        == Some(desired_applied.fingerprint.as_str())
+    let mut unchanged = !force_restart
+        && !local.applied_needs_restart()
+        && local.applied_fingerprint().as_deref() == Some(desired_applied.fingerprint.as_str())
         && local.applied_is_intact(xray_config)
         && state::file_sha256(xray_config).as_deref()
             == Some(desired_applied.config_sha256.as_str());
+
+    // 配置没变时也不能直接相信「进程还在跑」：跳过 restart 前先做一次健康
+    // 检查。失败只把本轮降级为「需要重新应用」，不改缓存指纹，也不据此判定
+    // 配置发生了变化。
+    if unchanged {
+        match check_xray_health(
+            &health_command(&cfg.stats_query_command),
+            HealthPolicy::from_config(cfg),
+        ) {
+            Ok(()) => tracing::info!(
+                version = state.version,
+                "xray 配置未变化且健康检查通过，保留正在运行的进程 / xray config unchanged and healthy; keeping the running process"
+            ),
+            Err(error) => {
+                tracing::warn!(
+                    version = state.version,
+                    error = %error,
+                    "xray 配置未变化但健康检查失败，重新应用并重启 / xray config unchanged but unhealthy; reapplying and restarting"
+                );
+                unchanged = false;
+            }
+        }
+    }
+
+    let mut restarted = false;
     let result = if unchanged {
-        tracing::info!(
-            version = state.version,
-            "xray 配置未变化，保留正在运行的进程 / xray config unchanged; keeping the running process"
-        );
         Ok(())
     } else {
         let backup_suffix = match cfg.backup_suffix.as_deref() {
             Some(s) if !s.is_empty() => s,
             _ => DEFAULT_BACKUP_SUFFIX,
         };
-        apply_xray_atomic(
-            Path::new(&cfg.xray_config_path),
-            &content,
-            &cfg.xray_test_command,
-            backup_suffix,
-            &cfg.restart_command,
-            &cfg.stats_query_command,
-        )
+        let policy = XrayApplyPolicy::from_config(cfg, backup_suffix);
+        match apply_xray_atomic_with_policy(xray_config, &content, &policy) {
+            Ok(outcome) => {
+                restarted = outcome.restarted;
+                Ok(())
+            }
+            Err(error) => Err(error),
+        }
     };
     if let Err(e) = result {
         tracing::error!(version = state.version, error = %e, "apply failed");
@@ -1025,7 +1304,17 @@ async fn apply_state(
     }
     // 只有真正通过校验 + 重启 + 健康检查的配置才记为「已应用」；
     // 否则下一次收到同一版本时会被误判成已收敛，坏配置永远修不好。
-    local.remember_applied(desired_applied);
+    let mut applied = desired_applied;
+    if !unchanged && !restarted {
+        // restart_command 为空：配置已落盘，但运行中的旧进程没有加载它。
+        // 记录「待重启」，下一次收敛必须重试，不能因指纹一致永久跳过。
+        applied.restart_pending = true;
+        tracing::warn!(
+            version = state.version,
+            "配置已写入但未重启 xray（restart_command 为空），已标记待重启 / config written but xray was not restarted (restart_command is empty); marked as restart-pending"
+        );
+    }
+    local.remember_applied(applied);
     tracing::info!(version = state.version, "desired state applied");
 
     // 配置成功之后才尝试升级：升级会重启进程，不能把没落盘的配置带过去。
@@ -1456,19 +1745,108 @@ fn write_file_with_mode(path: &Path, content: &[u8], mode: u32) -> std::io::Resu
     }
 }
 
-/// 重启后健康检查的尝试次数 / 间隔。
+/// restart_command / 配置校验命令的默认超时。
 ///
-/// `restart_command` 的退出码只能说明「服务管理器接受了动作」，不代表 xray
-/// 真的能服务：配置写坏、端口被占、启动即崩溃都会出现「重启命令成功但进程
-/// 不可用」。这里给刚启动的进程一点时间，用 `xray api` 之类的现成命令探测。
-const HEALTH_CHECK_ATTEMPTS: usize = 5;
-const HEALTH_CHECK_DELAY: Duration = Duration::from_millis(300);
+/// `systemctl` 卡住时不能让收敛线程无限等待：超时按失败处理并进入回滚。
+const DEFAULT_RESTART_TIMEOUT_SECS: u64 = 60;
+#[cfg(test)]
+const DEFAULT_RESTART_TIMEOUT: Duration = Duration::from_secs(DEFAULT_RESTART_TIMEOUT_SECS);
+/// 健康检查默认预算：单次命令 2s、最多 5 次、间隔 300ms。
+///
+/// 旧实现的总等待只有 4×300ms = 1.2s，慢启动的 xray 会被误判为失败。现在
+/// 每次探测都有独立的 2s 超时，总窗口是「5×2s + 4×300ms」，并且全部可配。
+const DEFAULT_HEALTH_CHECK_ATTEMPTS: u32 = 5;
+const DEFAULT_HEALTH_CHECK_INTERVAL: Duration = Duration::from_millis(300);
+const DEFAULT_HEALTH_CHECK_TIMEOUT_MS: u64 = 2000;
+const DEFAULT_HEALTH_CHECK_TIMEOUT: Duration =
+    Duration::from_millis(DEFAULT_HEALTH_CHECK_TIMEOUT_MS);
+/// `systemctl is-active` 的超时；心跳也会调用，不能让它卡住。
+const UNIT_CHECK_TIMEOUT: Duration = Duration::from_secs(2);
 
-/// 原子应用 xray 配置：
-/// 1. 写 `<path>.new`；2. 校验，失败只删 `.new`、不碰线上文件；
-/// 3. 备份线上文件到 `<path><backup_suffix>`；4. rename 替换；
-/// 5. 重启并做健康检查，失败用备份还原、再用旧配置重启一次；
-/// 6. 全部成功才返回 Ok。
+/// 健康检查的预算。
+/// 健康检查命令：生产用 `stats_query_command`；e2e/测试可显式覆盖，避免健康
+/// 探针消耗只读的假计数器。空值按未设置处理。
+fn health_command(stats_query_command: &str) -> String {
+    std::env::var("PIERWAVE_HEALTH_CHECK_COMMAND")
+        .ok()
+        .map(|value| value.trim().to_string())
+        .filter(|value| !value.is_empty())
+        .unwrap_or_else(|| stats_query_command.to_string())
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct HealthPolicy {
+    attempts: u32,
+    interval: Duration,
+    command_timeout: Duration,
+}
+
+impl HealthPolicy {
+    fn from_config(cfg: &Config) -> Self {
+        let command_timeout_ms = if cfg.health_check_timeout_ms == 0 {
+            DEFAULT_HEALTH_CHECK_TIMEOUT_MS
+        } else {
+            cfg.health_check_timeout_ms
+        };
+        Self {
+            // 0 会让循环一次都不跑，直接按失败处理；这里兜底成至少 1 次。
+            attempts: cfg.health_check_attempts.max(1),
+            interval: Duration::from_millis(cfg.health_check_interval_ms),
+            command_timeout: Duration::from_millis(command_timeout_ms),
+        }
+    }
+}
+
+impl Default for HealthPolicy {
+    fn default() -> Self {
+        Self {
+            attempts: DEFAULT_HEALTH_CHECK_ATTEMPTS,
+            interval: DEFAULT_HEALTH_CHECK_INTERVAL,
+            command_timeout: DEFAULT_HEALTH_CHECK_TIMEOUT,
+        }
+    }
+}
+
+/// 一次 xray 配置应用的命令与超时参数。
+struct XrayApplyPolicy<'a> {
+    test_command: &'a str,
+    backup_suffix: &'a str,
+    restart_command: &'a str,
+    health_command: &'a str,
+    restart_timeout: Duration,
+    health: HealthPolicy,
+}
+
+impl<'a> XrayApplyPolicy<'a> {
+    fn from_config(cfg: &'a Config, backup_suffix: &'a str) -> Self {
+        let restart_timeout_secs = if cfg.restart_timeout_secs == 0 {
+            DEFAULT_RESTART_TIMEOUT_SECS
+        } else {
+            cfg.restart_timeout_secs
+        };
+        Self {
+            test_command: &cfg.xray_test_command,
+            backup_suffix,
+            restart_command: &cfg.restart_command,
+            health_command: &cfg.stats_query_command,
+            restart_timeout: Duration::from_secs(restart_timeout_secs),
+            health: HealthPolicy::from_config(cfg),
+        }
+    }
+}
+
+/// 应用结果里真正重要的一个事实：xray 进程有没有被重启。
+///
+/// `restarted = false` 只可能来自「配置未变，健康检查通过」或
+/// 「`restart_command` 为空，显式跳过重启」；调用方必须区别处理，不能把
+/// 旧进程的健康检查当成重启成功。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct XrayApplyOutcome {
+    restarted: bool,
+}
+
+/// 兼容入口：使用内置默认超时和健康检查预算。
+#[cfg(test)]
 fn apply_xray_atomic(
     path: &Path,
     content: &[u8],
@@ -1477,6 +1855,27 @@ fn apply_xray_atomic(
     restart_command: &str,
     health_command: &str,
 ) -> Result<()> {
+    let policy = XrayApplyPolicy {
+        test_command,
+        backup_suffix,
+        restart_command,
+        health_command,
+        restart_timeout: DEFAULT_RESTART_TIMEOUT,
+        health: HealthPolicy::default(),
+    };
+    apply_xray_atomic_with_policy(path, content, &policy).map(|_| ())
+}
+
+/// 原子应用 xray 配置：
+/// 1. 写 `<path>.new`；2. 校验，失败只删 `.new`、不碰线上文件；
+/// 3. 备份线上文件到 `<path><backup_suffix>`；4. rename 替换；
+/// 5. 重启并做健康检查，失败用备份还原、再用旧配置重启一次；
+/// 6. 全部成功才返回 Ok。
+fn apply_xray_atomic_with_policy(
+    path: &Path,
+    content: &[u8],
+    policy: &XrayApplyPolicy<'_>,
+) -> Result<XrayApplyOutcome> {
     let new_path = with_suffix(path, ".new");
     if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
         std::fs::create_dir_all(parent)
@@ -1488,13 +1887,13 @@ fn apply_xray_atomic(
         .with_context(|| format!("写入临时配置失败: {}", new_path.display()))?;
 
     // b. 校验失败：删掉 `.new` 原样返回，线上文件一行都不动
-    if let Err(e) = validate_xray(test_command, &new_path) {
+    if let Err(e) = validate_xray(policy.test_command, &new_path, policy.restart_timeout) {
         let _ = std::fs::remove_file(&new_path);
         return Err(e);
     }
 
     // c. 线上文件存在才备份，内容保持旧版本
-    let backup_path = with_suffix(path, backup_suffix);
+    let backup_path = with_suffix(path, policy.backup_suffix);
     let has_backup = path.exists();
     if has_backup {
         std::fs::copy(path, &backup_path)
@@ -1512,37 +1911,62 @@ fn apply_xray_atomic(
     fs_security::ensure_private_file(path)
         .with_context(|| format!("收紧配置文件权限失败: {}", path.display()))?;
 
-    // e. 重启失败：恢复旧配置并再次重启，确保节点回到可用状态（审计 A5）。
-    if let Err(restart_err) = restart_xray(restart_command) {
-        return Err(rollback_xray(
-            path,
-            &backup_path,
-            has_backup,
-            restart_command,
-            health_command,
-            format!("重启 xray 失败 / restarting xray failed: {restart_err:#}"),
-        ));
+    // e. 重启失败：恢复旧配置并再次尝试，确保节点回到可用状态（审计 A5）。
+    let restarted = match restart_xray(policy.restart_command, policy.restart_timeout) {
+        Ok(restarted) => restarted,
+        Err(restart_err) => {
+            return Err(rollback_xray(
+                path,
+                &backup_path,
+                has_backup,
+                policy,
+                format!("重启 xray 失败 / restarting xray failed: {restart_err:#}"),
+            ));
+        }
+    };
+
+    if restarted {
+        // f. 重启成功 ≠ xray 可用：健康检查失败同样回滚并重启旧配置。
+        if let Err(health_err) =
+            check_xray_health(&health_command(policy.health_command), policy.health)
+        {
+            return Err(rollback_xray(
+                path,
+                &backup_path,
+                has_backup,
+                policy,
+                format!(
+                    "xray 重启后健康检查失败 / xray health check failed after restart: {health_err:#}"
+                ),
+            ));
+        }
+    } else {
+        // restart_command 为空：配置已经写盘，但 Agent 不会拉起 xray。这里
+        // 只确认「旧进程还在运行」，绝不把它当成「新配置已重启成功」；
+        // 调用方会记录 restart_pending，等重启命令可用时再真正重启。
+        if let Err(alive_err) =
+            require_process_running(&health_command(policy.health_command), policy.health)
+        {
+            return Err(rollback_xray(
+                path,
+                &backup_path,
+                has_backup,
+                policy,
+                format!(
+                    "restart_command 为空，未重启 xray / restart_command is empty; xray was not restarted: {alive_err:#}"
+                ),
+            ));
+        }
+        tracing::warn!(
+            "restart_command 为空：配置已写入，但未重启 xray；现有进程仍健康 / restart_command is empty; config written without restarting xray and the existing process is still healthy"
+        );
     }
 
-    // f. 重启成功 ≠ xray 可用：健康检查失败同样回滚并重启旧配置。
-    if let Err(health_err) = check_xray_health(health_command) {
-        return Err(rollback_xray(
-            path,
-            &backup_path,
-            has_backup,
-            restart_command,
-            health_command,
-            format!(
-                "xray 重启后健康检查失败 / xray health check failed after restart: {health_err:#}"
-            ),
-        ));
-    }
-
-    // g. 全部成功
-    Ok(())
+    // g. 配置落盘（并在需要时完成了重启）
+    Ok(XrayApplyOutcome { restarted })
 }
 
-/// 把线上文件恢复成上一版，并用旧配置再 restart 一次。
+/// 把线上文件恢复成上一版，并再用旧配置尝试 restart 一次。
 ///
 /// 返回值永远是 `Err`：调用方已经把「新配置没成功」判定了；这里只负责把
 /// 节点尽量拉回可用状态，并把每一步的结果写进错误信息，便于主控/运维判断
@@ -1551,8 +1975,7 @@ fn rollback_xray(
     path: &Path,
     backup_path: &Path,
     has_backup: bool,
-    restart_command: &str,
-    health_command: &str,
+    policy: &XrayApplyPolicy<'_>,
     reason: String,
 ) -> anyhow::Error {
     let restore = if has_backup {
@@ -1567,22 +1990,35 @@ fn rollback_xray(
 
     // 文件没恢复成功也再 restart 一次：此时线上可能还是新配置，但至少要让
     // 服务管理器重新拉起进程，而不是停在半启动状态。
-    let mut restarted = false;
-    let restart_note = match restart_xray(restart_command) {
-        Ok(()) => {
-            restarted = true;
-            "已用回滚后的配置重启 / restarted with the rolled-back config".to_string()
+    let restart_outcome = restart_xray(policy.restart_command, policy.restart_timeout);
+    let restarted = matches!(restart_outcome, Ok(true));
+    let restart_note = match &restart_outcome {
+        Ok(true) => "已用回滚后的配置重启 / restarted with the rolled-back config".to_string(),
+        Ok(false) => {
+            "restart_command 为空，跳过回滚重启 / restart_command is empty; skipped the restart after rollback"
+                .to_string()
         }
         Err(error) => format!("回滚后重启失败 / restart after rollback failed: {error:#}"),
     };
     let health_note = if restarted {
-        match check_xray_health(health_command) {
+        match check_xray_health(&health_command(policy.health_command), policy.health) {
             Ok(()) => "回滚后健康检查通过 / health check passed after rollback".to_string(),
             Err(error) => {
                 format!(
                     "回滚后健康检查仍失败 / health check still failing after rollback: {error:#}"
                 )
             }
+        }
+    } else if policy.restart_command.trim().is_empty() {
+        // 没有重启命令时，至少确认旧进程还活着；这仍然不是「重启成功」。
+        match require_process_running(&health_command(policy.health_command), policy.health) {
+            Ok(()) => {
+                "未重启；现有进程健康检查通过 / not restarted; the existing process is healthy"
+                    .to_string()
+            }
+            Err(error) => format!(
+                "未重启，现有进程仍不可用 / not restarted and the existing process is still unhealthy: {error:#}"
+            ),
         }
     } else {
         "未执行回滚后健康检查 / skipped the post-rollback health check".to_string()
@@ -1591,20 +2027,21 @@ fn rollback_xray(
     anyhow::anyhow!("{reason}；{restore_note}；{restart_note}；{health_note}")
 }
 
-/// 用现成命令（默认 `xray api statsquery`）判断重启后的 xray 是否真的可用。
+/// 用现成命令（默认 `xray api statsquery`）判断 xray 是否真的可用。
 ///
 /// 命令为空 = 运维显式关闭了健康检查（例如 API 入站未启用），此时只 warn；
-/// 否则必须成功退出才算健康，短暂启动延迟用有限次重试吸收。
-fn check_xray_health(command: &str) -> Result<()> {
+/// 否则必须成功退出才算健康。每次命令都有独立超时，短暂启动延迟用有限次
+/// 重试吸收；总预算见 [`HealthPolicy`]。
+fn check_xray_health(command: &str, policy: HealthPolicy) -> Result<()> {
     if command.trim().is_empty() {
         tracing::warn!(
-            "stats_query_command 为空，跳过 xray 重启后健康检查 / stats_query_command is empty; skipping the post-restart health check"
+            "stats_query_command 为空，跳过 xray 健康检查 / stats_query_command is empty; skipping the xray health check"
         );
         return Ok(());
     }
     let mut last = String::from("没有可用的输出 / no output");
-    for attempt in 1..=HEALTH_CHECK_ATTEMPTS {
-        match run_program(command, None) {
+    for attempt in 1..=policy.attempts {
+        match run_program_bounded(command, None, policy.command_timeout) {
             Ok(out) if out.status.success() => return Ok(()),
             Ok(out) => {
                 let detail = command_output(&out);
@@ -1616,21 +2053,43 @@ fn check_xray_health(command: &str) -> Result<()> {
             }
             Err(error) => last = error.to_string(),
         }
-        if attempt < HEALTH_CHECK_ATTEMPTS {
-            std::thread::sleep(HEALTH_CHECK_DELAY);
+        if attempt < policy.attempts {
+            std::thread::sleep(policy.interval);
         }
     }
     anyhow::bail!(
-        "xray 健康检查失败 / xray health check failed（`{command}`，{HEALTH_CHECK_ATTEMPTS} 次尝试 / attempts）：{last}"
+        "xray 健康检查失败 / xray health check failed（`{command}`，{} 次尝试 / attempts）：{last}",
+        policy.attempts
+    )
+}
+
+/// `restart_command` 为空时，要求旧进程确实还在运行。
+///
+/// 有 health 命令就用它探测 API；没有则退回 `systemctl is-active xray`。
+/// 两者都失败时返回错误：此时不能假装「配置已生效」。
+fn require_process_running(health_command: &str, policy: HealthPolicy) -> Result<()> {
+    if !health_command.trim().is_empty() {
+        return check_xray_health(health_command, policy);
+    }
+    if unit_active("xray") {
+        tracing::warn!(
+            "stats_query_command 为空，改用 systemctl is-active xray 确认进程在运行 / stats_query_command is empty; using systemctl is-active xray to confirm the process is running"
+        );
+        return Ok(());
+    }
+    anyhow::bail!(
+        "stats_query_command 为空，且 systemctl is-active xray 显示进程未运行 / stats_query_command is empty and systemctl is-active xray reports the process is not running"
     )
 }
 
 /// 把 `.new` 交给 `xray run -test -config` 之类的命令校验；命令与路径分属独立 argv。
-fn validate_xray(command: &str, config: &Path) -> Result<()> {
+///
+/// 校验命令同样可能卡住（例如二进制损坏、等待锁），因此也带超时。
+fn validate_xray(command: &str, config: &Path, timeout: Duration) -> Result<()> {
     if command.trim().is_empty() {
         anyhow::bail!("xray_test_command 为空，拒绝应用未校验的配置");
     }
-    let out = run_program(command, Some(config))?;
+    let out = run_program_bounded(command, Some(config), timeout)?;
     if out.status.success() {
         return Ok(());
     }
@@ -1641,13 +2100,20 @@ fn validate_xray(command: &str, config: &Path) -> Result<()> {
     anyhow::bail!("xray 配置校验失败（{}）：{}", out.status, detail)
 }
 
-fn restart_xray(command: &str) -> Result<()> {
+/// 执行重启命令并返回是否真的执行了。
+///
+/// `false` 只表示 `restart_command` 为空、显式跳过；命令失败仍然返回 `Err`，
+/// 由调用方回滚。
+fn restart_xray(command: &str, timeout: Duration) -> Result<bool> {
     if command.trim().is_empty() {
-        return Ok(());
+        tracing::warn!(
+            "restart_command 为空，显式跳过 xray 重启 / restart_command is empty; skipping the xray restart"
+        );
+        return Ok(false);
     }
-    let out = run_program(command, None)?;
+    let out = run_program_bounded(command, None, timeout)?;
     if out.status.success() {
-        return Ok(());
+        return Ok(true);
     }
     let detail = command_output(&out);
     if detail.is_empty() {
@@ -1657,7 +2123,30 @@ fn restart_xray(command: &str) -> Result<()> {
 }
 
 /// 按空白切分命令后直接 exec（不经过 shell），可追加一个独立参数。
+///
+/// 不设超时：升级/流量采样这类调用保持原有语义；需要防止卡死的调用方
+/// （重启、配置校验、健康检查）走 [`run_program_bounded`]。
 pub(crate) fn run_program(command: &str, extra_arg: Option<&Path>) -> Result<Output> {
+    run_program_with_timeout(command, extra_arg, None)
+}
+
+/// 带超时的命令执行：超时后杀掉子进程并返回错误。
+fn run_program_bounded(
+    command: &str,
+    extra_arg: Option<&Path>,
+    timeout: Duration,
+) -> Result<Output> {
+    run_program_with_timeout(command, extra_arg, Some(timeout))
+}
+
+fn run_program_with_timeout(
+    command: &str,
+    extra_arg: Option<&Path>,
+    timeout: Option<Duration>,
+) -> Result<Output> {
+    use std::io::Read;
+    use std::process::Stdio;
+
     let mut parts = command.split_whitespace();
     let Some(program) = parts.next() else {
         anyhow::bail!("命令为空");
@@ -1667,8 +2156,71 @@ pub(crate) fn run_program(command: &str, extra_arg: Option<&Path>) -> Result<Out
     if let Some(arg) = extra_arg {
         cmd.arg(arg);
     }
-    cmd.output()
-        .with_context(|| format!("无法执行 `{command}`"))
+    cmd.stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    let mut child = cmd
+        .spawn()
+        .with_context(|| format!("无法执行 `{command}`"))?;
+
+    // 两个读线程分别排空 stdout/stderr，避免子进程因管道写满而卡住。
+    let stdout_reader = child.stdout.take().map(|mut pipe| {
+        std::thread::spawn(move || {
+            let mut buffer = Vec::new();
+            let _ = pipe.read_to_end(&mut buffer);
+            buffer
+        })
+    });
+    let stderr_reader = child.stderr.take().map(|mut pipe| {
+        std::thread::spawn(move || {
+            let mut buffer = Vec::new();
+            let _ = pipe.read_to_end(&mut buffer);
+            buffer
+        })
+    });
+
+    let deadline = timeout.and_then(|limit| {
+        Instant::now()
+            .checked_add(limit)
+            .map(|deadline| (deadline, limit))
+    });
+    let status = loop {
+        match child.try_wait() {
+            Ok(Some(status)) => break status,
+            Ok(None) => {}
+            Err(error) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err(anyhow::Error::new(error).context(format!("等待 `{command}` 退出失败")));
+            }
+        }
+        if let Some((deadline, limit)) = deadline {
+            if Instant::now() >= deadline {
+                let _ = child.kill();
+                let _ = child.wait();
+                // 不 join 读线程：子进程可能留下继承管道的孙进程，阻塞等待
+                // 会把「有超时」变成事实上的无限等待。句柄随线程结束时回收。
+                return Err(anyhow::anyhow!(
+                    "`{command}` 超时（{}ms），已终止 / command timed out after {}ms and was killed",
+                    limit.as_millis(),
+                    limit.as_millis()
+                ));
+            }
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    };
+
+    let stdout = stdout_reader
+        .and_then(|handle| handle.join().ok())
+        .unwrap_or_default();
+    let stderr = stderr_reader
+        .and_then(|handle| handle.join().ok())
+        .unwrap_or_default();
+    Ok(Output {
+        status,
+        stdout,
+        stderr,
+    })
 }
 
 /// 合并 stdout/stderr，去 ANSI 后截断到 2KB。
@@ -1832,13 +2384,16 @@ fn sample_heartbeat(
 /// 通过 `systemctl is-active` 判断某个 unit 是否在运行。
 ///
 /// 单位不存在（没装）时 systemctl 返回非 0，也归为「没在跑」——对面板来说两者
-/// 没有区别，都是「该服务不可用」。
+/// 没有区别，都是「该服务不可用」。带 2s 超时：心跳每轮都会调用，不能让
+/// systemctl 卡住整个心跳。
 fn unit_active(unit: &str) -> bool {
-    std::process::Command::new("systemctl")
-        .args(["is-active", unit])
-        .output()
-        .map(|out| out.status.success())
-        .unwrap_or(false)
+    run_program_bounded(
+        &format!("systemctl is-active {unit}"),
+        None,
+        UNIT_CHECK_TIMEOUT,
+    )
+    .map(|out| out.status.success())
+    .unwrap_or(false)
 }
 
 /// 根分区用量，返回 (已用, 总量)，单位字节。
@@ -1965,6 +2520,16 @@ mod tests {
 
     fn read(path: &Path) -> String {
         std::fs::read_to_string(path).unwrap()
+    }
+
+    /// 协议 35 起才等 `TrafficAck`；旧主控（34 及更早）必须回退到发送成功即
+    /// ack，否则 pending 永远无人确认，采样会停住。
+    #[test]
+    fn traffic_ack_mode_follows_master_protocol_version() {
+        assert!(!requires_traffic_ack(TRAFFIC_ACK_PROTOCOL_VERSION - 1));
+        assert!(!requires_traffic_ack(34));
+        assert!(requires_traffic_ack(TRAFFIC_ACK_PROTOCOL_VERSION));
+        assert!(requires_traffic_ack(PROTOCOL_VERSION));
     }
 
     /// 心跳优先复用 1 秒帧：三个网卡字段必须与帧完全一致，不能再读一次文件。
@@ -2285,6 +2850,9 @@ mod tests {
                 path: cert.display().to_string(),
                 sha256: state::sha256_hex(b"CERT-A"),
             }],
+            server_id: "srv-a".into(),
+            token_fingerprint: state::token_fingerprint("t"),
+            restart_pending: false,
         });
         assert!(
             !desired_needs_apply(&state, &local, &xray_path),
@@ -2343,29 +2911,15 @@ mod tests {
     async fn cached_local_rules_are_restored_before_connecting_to_master() {
         let dir = TempDir::new();
         let cfg = cfg_with_state_dir(dir.path());
-        let forward = DesiredForward {
-            id: "cached-native".into(),
-            listen_port: 0,
-            target_host: "127.0.0.1".into(),
-            target_port: 1,
-            targets: Vec::new(),
-            strategy: Default::default(),
-            engine: ForwardEngine::Native,
-            protocol: Default::default(),
-            udp: false,
-            listen_transport: None,
-            remote_transport: None,
-            disable_udp: false,
-            proxy_protocol: false,
-            listen_host: None,
-            tunnel: None,
-        };
+        let forward = test_forward("cached-native");
         state::save_desired(
             dir.path(),
             &state::DesiredLocalState {
                 version: 9,
                 forwards: vec![forward],
                 nodes: Vec::new(),
+                server_id: "srv-a".into(),
+                token_fingerprint: state::token_fingerprint("t"),
             },
         )
         .unwrap();
@@ -2619,7 +3173,7 @@ mod tests {
 
         let mut engines = test_engines(dir.path());
         let local = test_local(dir.path());
-        let outcome = apply_state(&state, &cfg, &mut engines, &local).await;
+        let outcome = apply_state(&state, &cfg, &mut engines, &local, false).await;
         assert!(outcome.result.ok, "{:?}", outcome.result.error);
         assert_eq!(restarts(), 1, "首次应用必须重启一次");
         assert_eq!(local.applied_version(), 7);
@@ -2632,7 +3186,7 @@ mod tests {
         let restarted = LocalState::load(&cfg);
         assert_eq!(restarted.applied_version(), 7);
         let mut engines = test_engines(dir.path());
-        let outcome = apply_state(&state, &cfg, &mut engines, &restarted).await;
+        let outcome = apply_state(&state, &cfg, &mut engines, &restarted, false).await;
         assert!(outcome.result.ok);
         assert_eq!(restarts(), 1, "配置未变：重启进程后也不能再 restart");
 
@@ -2646,7 +3200,7 @@ mod tests {
             ..state.clone()
         };
         let mut engines = test_engines(dir.path());
-        let outcome = apply_state(&rotated, &cfg, &mut engines, &restarted).await;
+        let outcome = apply_state(&rotated, &cfg, &mut engines, &restarted, false).await;
         assert!(outcome.result.ok);
         assert_eq!(restarts(), 2, "受管文件变化必须 restart");
 
@@ -2656,7 +3210,7 @@ mod tests {
             ..state.clone()
         };
         let mut engines = test_engines(dir.path());
-        let outcome = apply_state(&changed, &cfg, &mut engines, &restarted).await;
+        let outcome = apply_state(&changed, &cfg, &mut engines, &restarted, false).await;
         assert!(outcome.result.ok);
         assert_eq!(restarts(), 3, "xray 配置变化必须 restart");
     }
@@ -2827,7 +3381,37 @@ mod tests {
             state_dir: state_dir.to_path_buf(),
             applied: Mutex::new(None),
             desired: Mutex::new(None),
+            token_fingerprint: state::token_fingerprint("t"),
+            server_id: Mutex::new(None),
         }
+    }
+
+    fn test_forward(id: &str) -> DesiredForward {
+        DesiredForward {
+            id: id.into(),
+            listen_port: 0,
+            target_host: "127.0.0.1".into(),
+            target_port: 1,
+            targets: Vec::new(),
+            strategy: Default::default(),
+            engine: ForwardEngine::Native,
+            protocol: Default::default(),
+            udp: false,
+            listen_transport: None,
+            remote_transport: None,
+            disable_udp: false,
+            proxy_protocol: false,
+            listen_host: None,
+            tunnel: None,
+        }
+    }
+
+    #[cfg(unix)]
+    fn write_exec_script(path: &Path, body: &str) {
+        use std::os::unix::fs::PermissionsExt;
+
+        std::fs::write(path, body).unwrap();
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o755)).unwrap();
     }
 
     /// 接线测试：期望态里的 forwards 要经 apply_state 落到 supervisor，
@@ -2875,7 +3459,7 @@ mod tests {
             nodes: Vec::new(),
         };
 
-        let outcome = apply_state(&state, &cfg, &mut supervisor, &local).await;
+        let outcome = apply_state(&state, &cfg, &mut supervisor, &local, false).await;
         assert!(outcome.result.ok, "转发监听不应影响 xray 应用结果");
 
         let status = supervisor.status_snapshot();
@@ -2899,7 +3483,7 @@ mod tests {
             forwards: Vec::new(),
             ..state
         };
-        let outcome = apply_state(&state, &cfg, &mut supervisor, &local).await;
+        let outcome = apply_state(&state, &cfg, &mut supervisor, &local, false).await;
         assert!(outcome.result.ok);
         assert!(
             supervisor.status_snapshot().is_empty(),
@@ -2972,7 +3556,7 @@ mod tests {
             nodes: Vec::new(),
         };
 
-        let outcome = apply_state(&state, &cfg, &mut engines, &local).await;
+        let outcome = apply_state(&state, &cfg, &mut engines, &local, false).await;
         assert!(outcome.result.ok, "realm 未安装不能把整次 apply 判失败");
 
         let statuses = engines.status_snapshot();
@@ -3084,7 +3668,7 @@ mod tests {
         let mut engines = ForwardEngines::new(&cfg);
         let local = test_local(dir.path());
 
-        let outcome = apply_state(&state, &cfg, &mut engines, &local).await;
+        let outcome = apply_state(&state, &cfg, &mut engines, &local, false).await;
         assert!(outcome.result.ok, "realm 缺失不能让整次 apply 失败");
 
         let statuses = engines.status_snapshot();
@@ -3465,7 +4049,7 @@ mod tests {
         let mut engines = ForwardEngines::new(&cfg);
         let local = test_local(dir.path());
 
-        let outcome = apply_state(&state, &cfg, &mut engines, &local).await;
+        let outcome = apply_state(&state, &cfg, &mut engines, &local, false).await;
 
         assert!(!outcome.result.ok);
         let reported = outcome.result.error.expect("失败时必须带错误信息");
@@ -3594,7 +4178,7 @@ mod tests {
             nodes: Vec::new(),
         };
 
-        let outcome = apply_state(&state, &cfg, &mut engines, &local).await;
+        let outcome = apply_state(&state, &cfg, &mut engines, &local, false).await;
 
         assert!(!outcome.result.ok, "文件写不下去时整轮 apply 必须失败");
         assert!(
@@ -3677,7 +4261,7 @@ mod tests {
             nodes: Vec::new(),
         };
 
-        let outcome = apply_state(&state, &cfg, &mut engines, &local).await;
+        let outcome = apply_state(&state, &cfg, &mut engines, &local, false).await;
         assert!(outcome.result.ok, "realm 未监听不影响 apply 结果");
 
         // 假 realm 用 `echo present > marker` 写观测文件：shell 重定向会**先创建**
@@ -3708,6 +4292,344 @@ mod tests {
             "present",
             "realm 启动时证书文件必须已经落盘（假 realm 判定：{}）",
             seen.trim()
+        );
+    }
+
+    /// 审计回归：配置指纹没变，但 xray 已经挂了（健康检查失败）时必须重启。
+    /// 健康检查失败不能被当成「配置变了」，指纹要保持一致。
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn unchanged_config_with_unhealthy_xray_restarts() {
+        let dir = TempDir::new();
+        let counter = dir.path().join("restarts");
+        let healthy = dir.path().join("healthy");
+        let restart = dir.path().join("restart.sh");
+        write_exec_script(
+            &restart,
+            &format!(
+                "#!/bin/sh\necho x >> \"{}\"\ntouch \"{}\"\nexit 0\n",
+                counter.display(),
+                healthy.display()
+            ),
+        );
+        let health = dir.path().join("health.sh");
+        write_exec_script(
+            &health,
+            &format!(
+                "#!/bin/sh\n[ -f \"{}\" ] && exit 0\nexit 1\n",
+                healthy.display()
+            ),
+        );
+
+        let toml = format!(
+            "master_url = \"http://127.0.0.1:8787\"\n\
+             token = \"t\"\n\
+             xray_config_path = \"{}\"\n\
+             xray_test_command = \"true\"\n\
+             restart_command = \"{}\"\n\
+             stats_query_command = \"{}\"\n\
+             health_check_attempts = 2\n\
+             health_check_interval_ms = 10\n\
+             health_check_timeout_ms = 10000\n\
+             state_dir = \"{}\"\n",
+            dir.path().join("config.json").display(),
+            restart.display(),
+            health.display(),
+            dir.path().display(),
+        );
+        let cfg: Config = toml::from_str(&toml).unwrap();
+        let state = desired_with_xray(7, serde_json::json!({"inbounds": [{"port": 443}]}));
+        let restarts = || {
+            std::fs::read_to_string(&counter)
+                .unwrap_or_default()
+                .lines()
+                .count()
+        };
+
+        let local = test_local(dir.path());
+        let mut engines = test_engines(dir.path());
+        let outcome = apply_state(&state, &cfg, &mut engines, &local, false).await;
+        assert!(outcome.result.ok, "{:?}", outcome.result.error);
+        assert_eq!(restarts(), 1, "首次应用必须重启一次");
+        let fingerprint = local.applied_fingerprint().expect("首次应用必须写缓存");
+
+        // 模拟 xray 在两次期望态之间挂掉：API 探活失败，但配置指纹未变。
+        std::fs::remove_file(&healthy).unwrap();
+        let mut engines = test_engines(dir.path());
+        let outcome = apply_state(&state, &cfg, &mut engines, &local, false).await;
+        assert!(outcome.result.ok, "{:?}", outcome.result.error);
+        assert_eq!(restarts(), 2, "配置未变但 xray 不健康时必须重新重启");
+        assert_eq!(
+            local.applied_fingerprint().as_deref(),
+            Some(fingerprint.as_str()),
+            "健康检查失败不能改配置指纹"
+        );
+    }
+
+    /// 卡住的 restart_command 必须在超时后被杀掉，并回滚旧配置。
+    #[cfg(unix)]
+    #[test]
+    fn stuck_restart_command_times_out_and_rolls_back() {
+        let dir = TempDir::new();
+        let live = dir.path().join("config.json");
+        std::fs::write(&live, "old-config").unwrap();
+        let policy = XrayApplyPolicy {
+            test_command: "true",
+            backup_suffix: ".bak",
+            restart_command: "sleep 30",
+            health_command: "true",
+            restart_timeout: Duration::from_millis(100),
+            health: HealthPolicy {
+                attempts: 1,
+                interval: Duration::ZERO,
+                command_timeout: Duration::from_millis(100),
+            },
+        };
+
+        let started = Instant::now();
+        let err = apply_xray_atomic_with_policy(&live, b"new-config", &policy).unwrap_err();
+        assert!(
+            started.elapsed() < Duration::from_secs(5),
+            "卡住的命令必须由超时终止，不能无限等待"
+        );
+        let message = err.to_string();
+        assert!(message.contains("超时"), "{message}");
+        assert!(message.contains("回滚"), "{message}");
+        assert_eq!(read(&live), "old-config", "重启超时后必须回滚旧配置");
+    }
+
+    /// 卡住的健康检查命令同样有单次超时；失败后走现有回滚逻辑。
+    #[cfg(unix)]
+    #[test]
+    fn stuck_health_command_times_out_and_rolls_back() {
+        let dir = TempDir::new();
+        let live = dir.path().join("config.json");
+        std::fs::write(&live, "old-config").unwrap();
+        let policy = XrayApplyPolicy {
+            test_command: "true",
+            backup_suffix: ".bak",
+            restart_command: "true",
+            health_command: "sleep 30",
+            restart_timeout: Duration::from_millis(100),
+            health: HealthPolicy {
+                attempts: 1,
+                interval: Duration::ZERO,
+                command_timeout: Duration::from_millis(100),
+            },
+        };
+
+        let started = Instant::now();
+        let err = apply_xray_atomic_with_policy(&live, b"new-config", &policy).unwrap_err();
+        assert!(
+            started.elapsed() < Duration::from_secs(5),
+            "健康检查超时必须尽快失败"
+        );
+        let message = err.to_string();
+        assert!(message.contains("超时"), "{message}");
+        assert!(message.contains("健康检查"), "{message}");
+        assert_eq!(read(&live), "old-config", "健康检查失败必须回滚旧配置");
+    }
+
+    /// 健康检查预算必须覆盖慢启动：旧实现只有 4×300ms = 1.2s。
+    /// 这里验证单次探测可以真的跑过 1.2s，且默认总窗口远大于旧预算。
+    #[cfg(unix)]
+    #[test]
+    fn health_check_budget_covers_slow_start_beyond_1_2s() {
+        let dir = TempDir::new();
+        let slow = dir.path().join("slow-health.sh");
+        write_exec_script(&slow, "#!/bin/sh\nsleep 1.4\nexit 0\n");
+
+        let started = Instant::now();
+        check_xray_health(
+            slow.to_str().unwrap(),
+            HealthPolicy {
+                attempts: 1,
+                interval: Duration::ZERO,
+                command_timeout: Duration::from_secs(5),
+            },
+        )
+        .expect("慢启动 1.2s 以上也必须视为健康");
+        let elapsed = started.elapsed();
+        assert!(
+            elapsed >= Duration::from_millis(1200),
+            "测试必须真的超过旧预算，实际 {elapsed:?}"
+        );
+        assert!(elapsed < Duration::from_secs(5), "单次探测不能无限放大");
+
+        // 默认预算：5 × 2s + 4 × 300ms ≈ 11.2s，并且实际重试次数不止 1 次。
+        let cfg = cfg_with_state_dir(dir.path());
+        let policy = HealthPolicy::from_config(&cfg);
+        let total = policy.command_timeout * policy.attempts
+            + policy.interval * policy.attempts.saturating_sub(1);
+        assert!(
+            total > Duration::from_millis(1200),
+            "默认总窗口不能退回 1.2s：{total:?}"
+        );
+        assert_eq!(policy.attempts, 5);
+        assert_eq!(policy.command_timeout, Duration::from_secs(2));
+
+        // 0 不能被解释成 1ms 立即超时；按默认 2s 处理。
+        let mut zero = cfg;
+        zero.health_check_timeout_ms = 0;
+        assert_eq!(
+            HealthPolicy::from_config(&zero).command_timeout,
+            Duration::from_secs(2)
+        );
+    }
+
+    /// restart_command 为空时只写配置、不重启；不能把旧进程健康当成重启成功。
+    /// 缓存必须标记 restart_pending，下一次有重启命令时强制补重启。
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn empty_restart_command_marks_pending_and_retries_with_restart() {
+        let dir = TempDir::new();
+        let counter = dir.path().join("restarts");
+        let restart = dir.path().join("restart.sh");
+        write_exec_script(
+            &restart,
+            &format!("#!/bin/sh\necho x >> \"{}\"\nexit 0\n", counter.display()),
+        );
+        let toml = |restart_command: &str| {
+            format!(
+                "master_url = \"http://127.0.0.1:8787\"\n\
+                 token = \"t\"\n\
+                 xray_config_path = \"{}\"\n\
+                 xray_test_command = \"true\"\n\
+                 restart_command = \"{}\"\n\
+                 stats_query_command = \"true\"\n\
+                 health_check_attempts = 1\n\
+                 health_check_interval_ms = 0\n\
+                 health_check_timeout_ms = 1000\n\
+                 state_dir = \"{}\"\n",
+                dir.path().join("config.json").display(),
+                restart_command,
+                dir.path().display(),
+            )
+        };
+        let cfg: Config = toml::from_str(&toml("")).unwrap();
+        let state = desired_with_xray(7, serde_json::json!({"inbounds": [{"port": 443}]}));
+        let restarts = || {
+            std::fs::read_to_string(&counter)
+                .unwrap_or_default()
+                .lines()
+                .count()
+        };
+
+        let local = test_local(dir.path());
+        let mut engines = test_engines(dir.path());
+        let outcome = apply_state(&state, &cfg, &mut engines, &local, false).await;
+        assert!(outcome.result.ok, "{:?}", outcome.result.error);
+        assert_eq!(restarts(), 0, "空 restart_command 不能执行重启");
+        assert!(
+            local.applied_needs_restart(),
+            "只写配置时必须标记待重启，不能当成重启成功"
+        );
+        assert!(
+            desired_needs_apply(&state, &local, Path::new(&cfg.xray_config_path)),
+            "待重启状态必须让下一轮收敛继续执行"
+        );
+
+        // 运维补上重启命令后，即使版本/指纹没变也必须真正重启一次。
+        let cfg_with_restart: Config = toml::from_str(&toml(restart.to_str().unwrap())).unwrap();
+        let mut engines = test_engines(dir.path());
+        let outcome = apply_state(&state, &cfg_with_restart, &mut engines, &local, false).await;
+        assert!(outcome.result.ok, "{:?}", outcome.result.error);
+        assert_eq!(restarts(), 1, "restart_pending 必须触发一次真正的重启");
+        assert!(!local.applied_needs_restart(), "重启成功后清除待重启标记");
+    }
+
+    /// 空 restart_command + 旧进程也不健康：不能报成功，必须回滚。
+    #[test]
+    fn empty_restart_command_cannot_use_old_process_health_as_success() {
+        let dir = TempDir::new();
+        let live = dir.path().join("config.json");
+        std::fs::write(&live, "old-config").unwrap();
+        let policy = XrayApplyPolicy {
+            test_command: "true",
+            backup_suffix: ".bak",
+            restart_command: "",
+            health_command: "false",
+            restart_timeout: Duration::from_millis(100),
+            health: HealthPolicy {
+                attempts: 1,
+                interval: Duration::ZERO,
+                command_timeout: Duration::from_millis(100),
+            },
+        };
+
+        let err = apply_xray_atomic_with_policy(&live, b"new-config", &policy).unwrap_err();
+        let message = err.to_string();
+        assert!(message.contains("restart_command 为空"), "{message}");
+        assert!(message.contains("健康检查"), "{message}");
+        assert_eq!(read(&live), "old-config", "旧进程不可用时必须回滚配置");
+    }
+
+    /// 换 token 后不能恢复上一个部署的转发规则。
+    #[tokio::test]
+    async fn cache_from_another_token_is_not_restored() {
+        let dir = TempDir::new();
+        let cfg = cfg_with_state_dir(dir.path());
+        state::save_desired(
+            dir.path(),
+            &state::DesiredLocalState {
+                version: 9,
+                forwards: vec![test_forward("stale-token")],
+                nodes: Vec::new(),
+                server_id: "srv-a".into(),
+                token_fingerprint: state::token_fingerprint("old-token"),
+            },
+        )
+        .unwrap();
+
+        let local = LocalState::load(&cfg);
+        assert!(
+            local.desired_snapshot().is_none(),
+            "token 不匹配的缓存必须在加载时丢弃"
+        );
+
+        let mut engines = test_engines(dir.path());
+        let tc_manager = Arc::new(Mutex::new(tc::TcManager::new(
+            None,
+            dir.path().join("tc-originals.json"),
+        )));
+        restore_cached_local_rules(&local, &mut engines, &tc_manager).await;
+        assert!(
+            engines.status_snapshot().is_empty(),
+            "换 token 后不能恢复旧转发"
+        );
+    }
+
+    /// 同 token 但 Ack 返回了另一台服务器：同样丢弃缓存并清掉离线恢复的规则。
+    #[test]
+    fn cache_from_another_server_is_discarded_on_ack() {
+        let dir = TempDir::new();
+        let cfg = cfg_with_state_dir(dir.path());
+        state::save_desired(
+            dir.path(),
+            &state::DesiredLocalState {
+                version: 9,
+                forwards: vec![test_forward("stale-server")],
+                nodes: Vec::new(),
+                server_id: "srv-old".into(),
+                token_fingerprint: state::token_fingerprint("t"),
+            },
+        )
+        .unwrap();
+
+        let local = LocalState::load(&cfg);
+        assert!(local.desired_snapshot().is_some(), "token 相同先允许恢复");
+
+        assert!(!local.confirm_server("srv-old"), "同一台服务器不能丢弃缓存");
+        assert!(local.desired_snapshot().is_some());
+
+        assert!(
+            local.confirm_server("srv-new"),
+            "服务器身份变化必须丢弃缓存"
+        );
+        assert!(local.desired_snapshot().is_none());
+        assert!(
+            !state::desired_path(dir.path()).exists(),
+            "身份不匹配时缓存文件必须删除"
         );
     }
 }

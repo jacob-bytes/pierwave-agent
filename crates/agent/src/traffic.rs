@@ -11,15 +11,20 @@
 //! 建立基线后，Xray 重启会让计数器归零，表现为 `now < last`，此时按整份新
 //! 计数上报并 warn。
 //!
-//! # pending / ack（审计 A7）
+//! # pending / ack（审计 A7，协议 35 起由主控确认）
 //!
-//! 采样得到的增量先暂存成一份**未确认报告**（带 `seq`），只有 `ws.send` 成功
-//! 后才 `ack` 提交基线。发送失败时报告原样保留，下一次（重连后）重试同一个
-//! `seq`：主控按 `(server_id, boot_id, seq)` 幂等去重，重复投递不会重复计费。
+//! 采样得到的增量先暂存成一份**未确认报告**（带 `seq`）。协议 35 起，只有
+//! 主控回 `TrafficAck { boot_id, seq }`（事务提交成功后才会发）才 `ack` 提交
+//! 基线；发送成功本身不再代表落库成功。发送失败/未确认时报告原样保留，下一次
+//! （重连后）重试同一个 `seq`：主控按 `(server_id, boot_id, seq)` 幂等去重，
+//! 重复投递不会重复计费。
+//!
+//! 主控协议 < 35 时没有确认消息，保持旧行为：发送成功即 `ack`，否则会永远
+//! 停在 pending。见 [`TrafficSampler::sent`]。
 //!
 //! 未确认期间**不再采样**：否则新快照会混进同一个 `seq`，而主控可能已经
 //! 记录过这个 `seq`，多出来的字节会被去重键静默丢掉。代价是积压的报告要等
-//! 下一次发送成功后才继续推进基线，但流量计数是累计值，慢一轮不会少算。
+//! 确认/下一次发送成功后才继续推进基线，但流量计数是累计值，慢一轮不会少算。
 
 use std::collections::HashMap;
 
@@ -92,10 +97,48 @@ impl TrafficSampler {
     }
 
     /// 发送成功后提交基线：只有主控能看到的增量才推进 `last`。
+    ///
+    /// 协议 35 起由 [`Self::confirm`] 在收到主控 `TrafficAck` 后调用；旧主控
+    /// （< 35）没有确认消息，由 [`Self::sent`] 在发送成功后直接调用。
     pub fn ack(&mut self) {
         if let Some(staged) = self.staged.take() {
             self.commit(staged.snapshot);
         }
+    }
+
+    /// 报告已经**成功写进连接**之后的本地状态推进。
+    ///
+    /// * `requires_ack = true`（主控协议 >= 35）：保留 pending，返回等待确认的
+    ///   `seq`；只有 [`Self::confirm`] 收到匹配的 `TrafficAck` 才推进基线。
+    /// * `requires_ack = false`（旧主控 < 35）：没有确认消息，发送成功即 `ack`，
+    ///   否则 pending 永远无人确认、Agent 会一直卡住。返回 `None`。
+    ///
+    /// 发送失败时调用方**不会**走到这里，pending 原样保留。
+    pub fn sent(&mut self, requires_ack: bool) -> Option<u64> {
+        if requires_ack {
+            return self.staged.as_ref().map(|staged| staged.report.seq);
+        }
+        self.ack();
+        None
+    }
+
+    /// 收到主控确认：只有 `seq` 与当前未确认报告一致才推进基线。
+    ///
+    /// 返回 `true` 表示已推进；未知/过期 `seq` 返回 `false`，pending 不受影响，
+    /// 避免一个迟到或串线的确认把别的报告提前提交。
+    pub fn confirm(&mut self, seq: u64) -> bool {
+        match &self.staged {
+            Some(staged) if staged.report.seq == seq => {
+                self.ack();
+                true
+            }
+            _ => false,
+        }
+    }
+
+    /// 当前未确认报告的 `seq`（没有 pending 时 `None`）。
+    pub fn pending_seq(&self) -> Option<u64> {
+        self.staged.as_ref().map(|staged| staged.report.seq)
     }
 
     /// 是否有等待确认的报告；重连后据此决定要不要立刻补发。
@@ -499,6 +542,87 @@ mod tests {
             .expect("ack 之后新快照才有增量");
         assert_eq!(next.seq, 2, "ack 之后才分配下一个序号");
         assert_eq!(pending_delta_of(&next, "a@n"), (7500, 8300));
+    }
+
+    /// 协议 35：发送成功 ≠ 落库成功。确认模式保留 pending，只有匹配的
+    /// `TrafficAck` 才推进基线；错误 seq / 迟到重复确认都不能提前提交。
+    #[test]
+    fn confirmation_only_advances_the_matching_seq() {
+        let mut sampler = TrafficSampler::new();
+        sampler.stage(snap(&[("a@n", (1000, 500))]));
+        let report = sampler
+            .stage_report(snap(&[("a@n", (1500, 700))]))
+            .expect("有增量必须产生待确认报告");
+
+        // 发送成功：等待确认，基线仍是已确认的旧值。
+        assert_eq!(sampler.sent(true), Some(report.seq));
+        assert_eq!(sampler.pending_seq(), Some(report.seq));
+        assert_eq!(
+            sampler.baseline().get("a@n"),
+            Some(&(1000, 500)),
+            "未收到确认前不能推进基线"
+        );
+
+        // 错误 seq：忽略，pending 与基线都不变。
+        assert!(!sampler.confirm(report.seq + 1), "错误 seq 必须忽略");
+        assert!(sampler.has_pending());
+        assert_eq!(sampler.baseline().get("a@n"), Some(&(1000, 500)));
+
+        // 匹配 seq：提交基线，之后才允许分配下一个 seq。
+        assert!(sampler.confirm(report.seq));
+        assert!(!sampler.has_pending());
+        assert_eq!(sampler.baseline().get("a@n"), Some(&(1500, 700)));
+
+        // 迟到的重复确认没有副作用。
+        assert!(!sampler.confirm(report.seq));
+        assert_eq!(sampler.baseline().get("a@n"), Some(&(1500, 700)));
+    }
+
+    /// 协议 35：未确认期间重连/重试必须重发同一个 `seq` 和同一份增量，
+    /// 主控按幂等键去重，既不丢字节也不重复计费。
+    #[test]
+    fn unconfirmed_report_replays_the_same_seq_after_reconnect() {
+        let mut sampler = TrafficSampler::new();
+        sampler.stage(snap(&[("a@n", (1000, 500))]));
+        let created = sampler
+            .stage_report(snap(&[("a@n", (1500, 700))]))
+            .expect("待发送报告");
+        assert_eq!(sampler.sent(true), Some(created.seq));
+
+        // 模拟重连：新的等待状态，但 sampler 里 pending 仍在，直接重发。
+        let replay = sampler
+            .next_report("   ")
+            .expect("pending 存在时不应执行采样命令")
+            .expect("未确认报告必须重发");
+        assert_eq!(replay.seq, created.seq, "重连后必须复用同一个 seq");
+        assert_eq!(
+            pending_delta_of(&replay, "a@n"),
+            (500, 200),
+            "重发必须是同一份增量"
+        );
+        assert_eq!(sampler.sent(true), Some(created.seq));
+
+        assert!(sampler.confirm(created.seq));
+        assert!(!sampler.has_pending());
+    }
+
+    /// 旧主控（协议 < 35）没有 `TrafficAck`：发送成功即推进基线，避免永远卡住。
+    #[test]
+    fn old_master_without_ack_advances_on_send() {
+        let mut sampler = TrafficSampler::new();
+        sampler.stage(snap(&[("a@n", (1000, 500))]));
+        let report = sampler
+            .stage_report(snap(&[("a@n", (1500, 700))]))
+            .expect("待发送报告");
+
+        assert_eq!(sampler.sent(false), None, "旧主控没有等待确认的 seq");
+        assert!(
+            !sampler.has_pending(),
+            "旧主控不会回 ack，发送成功必须直接推进，否则永远停在 pending"
+        );
+        assert_eq!(sampler.baseline().get("a@n"), Some(&(1500, 700)));
+        assert_eq!(sampler.pending_seq(), None);
+        assert_eq!(report.seq, 1);
     }
 
     /// 未确认报告存在时，采样失败（命令坏掉）也不能把 pending 丢掉。
