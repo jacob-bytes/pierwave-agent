@@ -3,8 +3,9 @@
 //! 主控在期望态里下发 [`DesiredForward`]，本模块负责让实际监听集合收敛到这份列表：
 //!
 //! - 新增 → 绑定监听并 spawn accept 循环；
-//! - 删除 → 通知 accept 循环退出，并等它真正释放端口；
-//! - 端口或目标变化 → 先关旧监听、再绑新监听（否则同端口换目标会自己撞自己）；
+//! - 删除 → 通知 accept 循环退出、等它真正释放端口，并中止该规则已建立的
+//!   TCP 转发连接（连接 task 随 future drop 关闭两端流）；
+//! - 端口或目标变化 → 先关旧监听与旧连接、再绑新监听（否则同端口换目标会自己撞自己）；
 //! - 幂等 → 同一份列表重复下发只做 diff，不重建任何监听。
 //!
 //! 监听哪些协议由 [`DesiredForward::effective_protocol`] 决定：`tcp` 只绑 TCP
@@ -351,6 +352,100 @@ struct ForwardRuntime {
     connect_failures: Arc<AtomicU64>,
     /// 这条规则 TCP 双向累计字节；UDP-only 时不注册（心跳报 null）。
     traffic: TrafficCounters,
+    /// 当前已 accept 但还没结束的 TCP 连接 task。
+    ///
+    /// 规则删除 / 目标或规则重建时由 [`RunningForward::close`] 统一 abort，
+    /// 已建立的 native TCP 转发连接随之关闭（而不是只关监听、让旧连接
+    /// 一直活到自然断开）。连接自然结束或被 abort 时由 [`ConnectionLease`]
+    /// 自行移除，登记表大小只跟「当前活跃连接数」有关。
+    connections: ConnectionRegistry,
+}
+
+/// 一条规则当前活跃的 native TCP 连接任务登记表。
+///
+/// 必须用 `JoinHandle` 而不是只存 id：`close` 里 abort 之后要 await 任务
+/// 真正退出，才能保证两端 socket 已经 drop、端口可以立即重绑。
+#[derive(Clone, Default)]
+struct ConnectionRegistry {
+    inner: Arc<Mutex<ConnectionRegistryState>>,
+}
+
+#[derive(Default)]
+struct ConnectionRegistryState {
+    next_id: u64,
+    tasks: HashMap<u64, JoinHandle<()>>,
+}
+
+/// 连接任务的 RAII 登记守卫：任务正常结束、出错或被 abort（future 被 drop）
+/// 时都会从登记表移除自己，避免已结束的连接堆积。
+struct ConnectionLease {
+    registry: ConnectionRegistry,
+    id: u64,
+}
+
+impl Drop for ConnectionLease {
+    fn drop(&mut self) {
+        let mut state = self
+            .registry
+            .inner
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let removed = state.tasks.remove(&self.id);
+        // 在锁外 drop JoinHandle：从任务自身内部丢掉自己的句柄只是 detach。
+        drop(removed);
+    }
+}
+
+impl ConnectionRegistry {
+    /// 为一条刚 accept 的客户端连接 spawn task 并登记。
+    ///
+    /// spawn 与插入句柄必须在同一把锁里完成：否则任务可能在登记前就结束，
+    /// 清理时删不到条目，留下永远不回收的句柄（或者误删之后复用的 id）。
+    /// 这里不跨 await 持锁，任务即使抢先结束也只会短暂等锁。
+    fn spawn(&self, runtime: ForwardRuntime, client: TcpStream, peer: SocketAddr) {
+        let mut state = self
+            .inner
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let id = state.next_id;
+        state.next_id = state.next_id.wrapping_add(1);
+        let lease_registry = self.clone();
+        let task = tokio::spawn(async move {
+            let _lease = ConnectionLease {
+                registry: lease_registry,
+                id,
+            };
+            handle_connection(runtime, client, peer).await;
+        });
+        state.tasks.insert(id, task);
+    }
+
+    /// 中止并等完所有当前连接任务：socket 随 task future drop 关闭。
+    async fn close_all(&self) {
+        let tasks: Vec<JoinHandle<()>> = {
+            let mut state = self
+                .inner
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            state.tasks.drain().map(|(_, task)| task).collect()
+        };
+        for task in &tasks {
+            task.abort();
+        }
+        for task in tasks {
+            let _ = task.await;
+        }
+    }
+
+    /// 测试辅助：当前仍登记着的连接任务数。
+    #[cfg(test)]
+    fn len(&self) -> usize {
+        self.inner
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .tasks
+            .len()
+    }
 }
 
 /// 正在运行的一条转发。
@@ -397,6 +492,10 @@ impl RunningForward {
                 let _ = task.await;
             }
         }
+        // accept 循环已经退出，不会再有新连接登记；现在关闭这条规则所有
+        // 已建立的 native TCP 连接（目标/规则重建或规则删除）。UDP 那一半
+        // 与健康探测不受影响，least_conn 计数随连接任务一起释放。
+        self.runtime.connections.close_all().await;
         // UDP 端口与 TCP 端口是两套空间，都要真正释放，否则同端口改配置会撞自己。
         if let Some(udp) = self.udp.take() {
             udp.close().await;
@@ -470,6 +569,14 @@ impl ForwardSupervisor {
                 .unwrap_or_else(|poisoned| poisoned.into_inner())
                 .active_snapshot()
         })
+    }
+
+    /// 测试辅助：读某条规则当前登记着的连接 task 数（验证登记表清理）。
+    #[cfg(test)]
+    pub(crate) fn tracked_connection_count(&self, id: &str) -> Option<usize> {
+        self.running
+            .get(id)
+            .map(|running| running.runtime.connections.len())
     }
 
     /// 一条规则实际使用的监听地址：规则自带 `listen_host` 时优先，否则退回
@@ -749,6 +856,7 @@ impl ForwardSupervisor {
                 probe_requests: probe_tx,
                 connect_failures: failures,
                 traffic,
+                connections: ConnectionRegistry::default(),
             };
             // 仅 UDP 模式没有 accept 循环：TCP 那一半根本不存在。
             let (task, shutdown) = match listener {
@@ -1004,9 +1112,8 @@ async fn accept_loop(
                     Ok((client, peer)) => {
                         let runtime = runtime.clone();
                         // 每条连接独立 task：单条失败/卡住不影响 accept 循环。
-                        tokio::spawn(async move {
-                            handle_connection(runtime, client, peer).await;
-                        });
+                        // 任务登记在规则自己的连接表里，规则删除/重建时统一 abort。
+                        runtime.connections.spawn(runtime.clone(), client, peer);
                     }
                     Err(error) => {
                         // accept 失败（EMFILE 等）不能退出监听，否则整条规则假死。
@@ -1612,6 +1719,142 @@ mod tests {
                 .await
                 .is_err(),
             "删除规则后端口必须不再可连"
+        );
+    }
+
+    /// 删除规则不只关监听：已经建立的 native TCP 连接也要被关闭，
+    /// 客户端必须读到 EOF / 连接重置，而不是继续转发到目标。
+    #[tokio::test]
+    async fn removing_rule_closes_established_tcp_connection() {
+        let target = spawn_tagged_echo(b'E').await;
+        let mut supervisor = ForwardSupervisor::new("127.0.0.1");
+        let port = next_test_port();
+        supervisor.apply(&[rule("fwd", port, target)]).await;
+        let listen_port = supervisor.bound_port("fwd").unwrap();
+
+        let mut client = TcpStream::connect(("127.0.0.1", listen_port))
+            .await
+            .unwrap();
+        let mut tag = [0u8; 1];
+        client.read_exact(&mut tag).await.unwrap();
+        assert_eq!(tag[0], b'E');
+        client.write_all(b"before").await.unwrap();
+        let mut echoed = [0u8; 6];
+        client.read_exact(&mut echoed).await.unwrap();
+        assert_eq!(&echoed, b"before");
+
+        wait_for_tracked_connections(&supervisor, "fwd", 1).await;
+        assert_eq!(
+            supervisor.active_connections("fwd"),
+            Some(vec![1]),
+            "活跃连接计数应把这条连接算进去"
+        );
+
+        supervisor.apply(&[]).await;
+
+        // 连接 task 已被 abort 并 await，客户端应立刻看到连接关闭。
+        assert_client_closed(&mut client).await;
+        assert_eq!(
+            supervisor.tracked_connection_count("fwd"),
+            None,
+            "规则删除后整条运行态（含连接登记表）都应移除"
+        );
+    }
+
+    /// 未移除规则的已建立连接必须保持可用；被删除规则只关闭自己的连接。
+    #[tokio::test]
+    async fn removing_other_rule_keeps_established_connection() {
+        let target = spawn_tagged_echo(b'E').await;
+        let mut supervisor = ForwardSupervisor::new("127.0.0.1");
+        supervisor
+            .apply(&[rule("keep", 0, target), rule("drop", 0, target)])
+            .await;
+        let keep_port = supervisor.bound_port("keep").unwrap();
+        let drop_port = supervisor.bound_port("drop").unwrap();
+
+        let mut keep_client = TcpStream::connect(("127.0.0.1", keep_port)).await.unwrap();
+        let mut dropped_client = TcpStream::connect(("127.0.0.1", drop_port)).await.unwrap();
+        let mut tag = [0u8; 1];
+        keep_client.read_exact(&mut tag).await.unwrap();
+        assert_eq!(tag[0], b'E');
+        dropped_client.read_exact(&mut tag).await.unwrap();
+        assert_eq!(tag[0], b'E');
+
+        wait_for_tracked_connections(&supervisor, "keep", 1).await;
+        wait_for_tracked_connections(&supervisor, "drop", 1).await;
+
+        supervisor.apply(&[rule("keep", 0, target)]).await;
+
+        assert_client_closed(&mut dropped_client).await;
+        assert_eq!(
+            supervisor.active_connections("drop"),
+            None,
+            "被删除规则不再有运行态"
+        );
+        assert_eq!(
+            supervisor.active_connections("keep"),
+            Some(vec![1]),
+            "未移除规则的 least-conn 计数不能被干扰"
+        );
+        assert_eq!(supervisor.tracked_connection_count("keep"), Some(1));
+
+        // 未移除规则的同一条连接仍可双向传输。
+        keep_client.write_all(b"still").await.unwrap();
+        let mut echoed = [0u8; 5];
+        keep_client.read_exact(&mut echoed).await.unwrap();
+        assert_eq!(&echoed, b"still");
+        assert_eq!(
+            supervisor.active_connections("keep"),
+            Some(vec![1]),
+            "正常连接保持期间 least-conn 计数仍为 1"
+        );
+    }
+
+    /// 连接 task 结束后登记表必须自动清理；大量并发/连续连接不能累积句柄。
+    #[tokio::test]
+    async fn connection_registry_reaps_finished_tasks() {
+        let target = spawn_tagged_echo(b'E').await;
+        let mut supervisor = ForwardSupervisor::new("127.0.0.1");
+        supervisor.apply(&[rule("fwd", 0, target)]).await;
+        let listen_port = supervisor.bound_port("fwd").unwrap();
+
+        // 并发建立一批连接并保持打开：登记表大小应等于当前活跃连接数。
+        const CONCURRENT: usize = 64;
+        let mut clients = Vec::with_capacity(CONCURRENT);
+        for _ in 0..CONCURRENT {
+            let mut client = TcpStream::connect(("127.0.0.1", listen_port))
+                .await
+                .unwrap();
+            let mut tag = [0u8; 1];
+            client.read_exact(&mut tag).await.unwrap();
+            assert_eq!(tag[0], b'E');
+            clients.push(client);
+        }
+        wait_for_tracked_connections(&supervisor, "fwd", CONCURRENT).await;
+        assert_eq!(
+            supervisor.tracked_connection_count("fwd"),
+            Some(CONCURRENT),
+            "登记表只应包含当前活跃连接"
+        );
+
+        // 客户端全部断开后，连接任务自然结束并自行注销，不能留下句柄。
+        drop(clients);
+        wait_for_tracked_connections(&supervisor, "fwd", 0).await;
+        wait_for_no_connections(&supervisor, "fwd").await;
+        assert_eq!(supervisor.tracked_connection_count("fwd"), Some(0));
+
+        // 再连续跑一批「建立 → 使用 → 关闭」，结束后登记表仍必须是 0。
+        for _ in 0..64 {
+            let (tag, echoed) = roundtrip(listen_port, b"reaped").await;
+            assert_eq!(tag, b'E');
+            assert_eq!(echoed, b"reaped");
+        }
+        wait_for_tracked_connections(&supervisor, "fwd", 0).await;
+        wait_for_no_connections(&supervisor, "fwd").await;
+        assert_eq!(
+            supervisor.tracked_connection_count("fwd"),
+            Some(0),
+            "已结束的连接不能留在登记表里"
         );
     }
 
@@ -2245,6 +2488,40 @@ mod tests {
             tokio::time::sleep(Duration::from_millis(5)).await;
         }
         tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+
+    /// 等一条规则的连接登记表达到期望数量。
+    async fn wait_for_tracked_connections(
+        supervisor: &ForwardSupervisor,
+        id: &str,
+        expected: usize,
+    ) {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            if supervisor.tracked_connection_count(id) == Some(expected) {
+                return;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "等待 {id} 的连接登记表达到 {expected} 超时，当前 {:?}",
+                supervisor.tracked_connection_count(id)
+            );
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    }
+
+    /// 断言客户端连接已被关闭：干净 EOF 或 RST 都算关闭，收到数据则失败。
+    async fn assert_client_closed(client: &mut TcpStream) {
+        let mut buf = [0u8; 16];
+        let read = timeout(Duration::from_secs(3), client.read(&mut buf))
+            .await
+            .expect("客户端连接应被关闭，不能永久挂起");
+        match read {
+            Ok(0) => {}
+            Err(error) if error.kind() == io::ErrorKind::ConnectionReset => {}
+            Ok(n) => panic!("连接关闭后不应再收到数据，实际收到 {n} 字节"),
+            Err(error) => panic!("客户端应读到 EOF / 连接重置，实际错误: {error}"),
+        }
     }
 
     /// 取一个**不在内核 ephemeral 段**、且同号 TCP + UDP 都空闲的端口。

@@ -313,6 +313,35 @@ impl LocalState {
             .unwrap_or_else(|poisoned| poisoned.into_inner())
             .clone()
     }
+
+    /// 主控撤销本服务器后清空两份本地缓存。
+    ///
+    /// 必须同时删磁盘文件：否则 Agent 被 systemd 重新拉起时会先按旧缓存
+    /// 恢复转发/隧道（离线恢复），再被主控拒绝，期间仍会对外服务。
+    fn clear_caches(&self) {
+        *self
+            .applied
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = None;
+        *self
+            .desired
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = None;
+        for path in [
+            state::desired_path(&self.state_dir),
+            state::applied_path(&self.state_dir),
+        ] {
+            if let Err(error) = std::fs::remove_file(&path) {
+                if error.kind() != std::io::ErrorKind::NotFound {
+                    tracing::warn!(
+                        path = %path.display(),
+                        %error,
+                        "删除撤销后的本地缓存失败 / failed to remove local cache after revocation"
+                    );
+                }
+            }
+        }
+    }
 }
 
 /// 一次收敛的结果；`upgraded` 表示新二进制已替换、需要当前进程退场。
@@ -581,6 +610,7 @@ async fn main() -> Result<()> {
     let mut forward_engines = ForwardEngines::new(&cfg);
     // nft 表不会随进程退出自动消失：信号处理任务持有清理句柄，优雅退出时删除。
     let nft_cleanup = forward_engines.nftables_cleanup();
+    let nft_cleanup_for_revocation = nft_cleanup.clone();
     // tc 状态跨重连保留：断线期间安全阀仍要能删掉自己的 qdisc，所以单独起一个
     // 每秒检查一次的看门狗，而不是只在 websocket 的 select 循环里检查。
     let tc_manager = Arc::new(Mutex::new(tc::TcManager::new(
@@ -643,12 +673,28 @@ async fn main() -> Result<()> {
                 backoff = 1;
                 tokio::time::sleep(Duration::from_secs(CLEAN_CLOSE_BACKOFF_SECS)).await;
             }
-            Err(e) => {
-                let delay = reconnect_delay(&e, backoff);
-                tracing::warn!(error = %e, backoff, delay_secs = delay, "connection dropped");
-                tokio::time::sleep(Duration::from_secs(delay)).await;
-                backoff = (backoff * 2).min(60);
-            }
+            Err(e) => match reconnect_decision(&e, backoff) {
+                ReconnectDecision::Stop => {
+                    tracing::error!(
+                        error = %e,
+                        "master revoked this server; entering safe state / 主控已撤销本服务器，进入安全态"
+                    );
+                    enter_revoked_safe_state(
+                        &cfg,
+                        &mut forward_engines,
+                        &tc_manager,
+                        &nft_cleanup_for_revocation,
+                        &context.local,
+                    )
+                    .await;
+                    return Ok(());
+                }
+                ReconnectDecision::Retry { delay } => {
+                    tracing::warn!(error = %e, backoff, delay_secs = delay, "connection dropped");
+                    tokio::time::sleep(Duration::from_secs(delay)).await;
+                    backoff = (backoff * 2).min(60);
+                }
+            },
         }
     }
 }
@@ -748,6 +794,68 @@ impl std::fmt::Display for MasterClosed {
 
 impl std::error::Error for MasterClosed {}
 
+/// 主控通知「服务器已删除」的私有 Close code（与 crates/master 同步）。
+const SERVER_DELETED_CLOSE_CODE: u16 = 4004;
+/// 主控通知「token 已重置」的私有 Close code（与 crates/master 同步）。
+const TOKEN_RESET_CLOSE_CODE: u16 = 4005;
+
+/// 主控明确撤销本服务器（token 无效 / 服务器已删除 / token 已重置）时返回的错误。
+///
+/// 外层重连循环看到它就不再退避重连，而是停止自己管理的 xray / 转发 / 隧道
+/// 并清空本地缓存，进入安全态。普通网络错误、主控临时故障不会构造它。
+#[derive(Debug)]
+struct AuthRejected {
+    reason: String,
+}
+
+impl std::fmt::Display for AuthRejected {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "master rejected this agent permanently: {}", self.reason)
+    }
+}
+
+impl std::error::Error for AuthRejected {}
+
+fn auth_rejected_error(reason: impl Into<String>) -> anyhow::Error {
+    anyhow::Error::new(AuthRejected {
+        reason: reason.into(),
+    })
+}
+
+/// 主控 `Error` 消息里哪些是「永久拒绝」而不是临时故障。
+///
+/// `temporary auth error`（主控查库失败）必须继续重试；`invalid token` 与
+/// `too many auth failures`（token 不存在且该 IP 已被锁定）继续重连只会循环。
+fn master_auth_rejection(message: &str) -> Option<&'static str> {
+    match message.trim().to_ascii_lowercase().as_str() {
+        "invalid token" => Some("invalid token"),
+        "too many auth failures" => Some("too many auth failures"),
+        _ => None,
+    }
+}
+
+/// Close 帧是否是主控明确的撤销/鉴权拒绝。
+///
+/// 优先按 4004/4005 私有 code；reason 仅作兜底（例如未来主控换 code 但
+/// 保留可读原因）。标准 AWAY(1001)（连接顶替）和普通网络断线不算撤销。
+fn close_revocation(code: Option<u16>, reason: &str) -> Option<&'static str> {
+    match code {
+        Some(SERVER_DELETED_CLOSE_CODE) => return Some("server deleted"),
+        Some(TOKEN_RESET_CLOSE_CODE) => return Some("token reset"),
+        _ => {}
+    }
+    let reason = reason.trim().to_ascii_lowercase();
+    if reason.contains("server deleted") {
+        Some("server deleted")
+    } else if reason.contains("token reset") || reason.contains("token rotated") {
+        Some("token reset")
+    } else if reason.contains("invalid token") || reason.contains("too many auth failures") {
+        Some("invalid token")
+    } else {
+        None
+    }
+}
+
 fn master_closed_error(code: Option<u16>, reason: String) -> anyhow::Error {
     anyhow::Error::new(MasterClosed { code, reason })
 }
@@ -760,6 +868,92 @@ fn reconnect_delay(error: &anyhow::Error, backoff: u64) -> u64 {
         None => 0,
     };
     backoff.max(floor)
+}
+
+/// 外层循环对一次断线/失败的处理：继续退避重试，还是永久停服进入安全态。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ReconnectDecision {
+    Stop,
+    Retry { delay: u64 },
+}
+
+fn reconnect_decision(error: &anyhow::Error, backoff: u64) -> ReconnectDecision {
+    if error.downcast_ref::<AuthRejected>().is_some() {
+        ReconnectDecision::Stop
+    } else {
+        ReconnectDecision::Retry {
+            delay: reconnect_delay(error, backoff),
+        }
+    }
+}
+
+/// 停止 Agent 自己管理的全部服务并清空本地缓存。
+///
+/// 主控删除服务器 / 重置 token 后调用：先停 xray（命令受 `restart_timeout_secs`
+/// 约束），再停 native/realm/nftables/隧道转发、节点限速与 nftables 表，最后
+/// 清两份缓存，避免 Agent 被重新拉起时按旧缓存恢复监听。单步失败只记日志，
+/// 不能因为某个外部命令失败而漏停其它服务。
+async fn stop_managed_services_for_revocation(
+    cfg: &Config,
+    forwards: &mut ForwardEngines,
+    tc_manager: &Arc<Mutex<tc::TcManager>>,
+    nft_cleanup: &nftables::NftablesCleanup,
+    local: &LocalState,
+) {
+    if cfg.xray_stop_command.trim().is_empty() {
+        tracing::warn!(
+            "xray_stop_command 为空，跳过停止 xray / xray_stop_command is empty; skipping the xray stop"
+        );
+    } else {
+        let timeout = Duration::from_secs(cfg.restart_timeout_secs.max(1));
+        match run_program_bounded(&cfg.xray_stop_command, None, timeout) {
+            Ok(out) if out.status.success() => {
+                tracing::info!("已停止 xray / stopped xray after master revocation");
+            }
+            Ok(out) => {
+                let detail = command_output(&out);
+                tracing::warn!(
+                    command = %cfg.xray_stop_command,
+                    %detail,
+                    "停止 xray 失败（继续停其它服务）/ stopping xray failed; continuing with the other services"
+                );
+            }
+            Err(error) => tracing::warn!(
+                command = %cfg.xray_stop_command,
+                %error,
+                "停止 xray 命令执行失败（继续停其它服务）/ failed to run the xray stop command; continuing with the other services"
+            ),
+        }
+    }
+    forwards.apply(&[]).await;
+    nft_cleanup.cleanup();
+    tc_manager
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .cleanup();
+    local.clear_caches();
+    tracing::warn!(
+        "已停止 xray / 转发 / 隧道并清空本地缓存 / stopped xray, forwards and tunnels and cleared local caches"
+    );
+}
+
+/// 被主控撤销后进入安全态：服务已停、缓存已清，进程保持休眠直到运维重新
+/// 安装/更新 token 后重启。保持进程存活而不是退出，是为了避免 systemd
+/// `Restart=always` 让 Agent 反复重连并被拒绝。
+async fn enter_revoked_safe_state(
+    cfg: &Config,
+    forwards: &mut ForwardEngines,
+    tc_manager: &Arc<Mutex<tc::TcManager>>,
+    nft_cleanup: &nftables::NftablesCleanup,
+    local: &LocalState,
+) {
+    stop_managed_services_for_revocation(cfg, forwards, tc_manager, nft_cleanup, local).await;
+    tracing::error!(
+        "主控已删除服务器或重置 token，Agent 进入安全态并停止对外服务；请在面板重新获取安装命令或更新 token 后重启 Agent / \
+         the master deleted this server or reset its token; the agent is parked in a safe state with all managed services stopped. \
+         Reinstall from the panel or update the token and restart the agent"
+    );
+    std::future::pending::<()>().await;
 }
 
 /// 与主控的 WebSocket 连接类型（`connect_async` 的返回值）。
@@ -881,7 +1075,8 @@ async fn run_once(
             incoming = ws.next() => {
                 let Some(frame) = incoming else { return Ok(()) };
                 let frame = frame?;
-                // 主控主动 Close（顶替 / 重置 token / 补发失败）：识别出来走
+                // 主控主动 Close：删除服务器 / 重置 token 使用可区分的私有
+                // code，必须停止本机托管服务；顶替 / 补发失败等其它关闭走
                 // 带下限的重连退避，不能像 Ping/Pong 一样 continue。
                 if let Message::Close(frame) = &frame {
                     let code = frame.as_ref().map(|frame| u16::from(frame.code));
@@ -889,6 +1084,15 @@ async fn run_once(
                         .as_ref()
                         .map(|frame| frame.reason.to_string())
                         .unwrap_or_default();
+                    if let Some(revocation) = close_revocation(code, &reason) {
+                        tracing::error!(
+                            ?code,
+                            %reason,
+                            revocation,
+                            "master closed the connection after revoking this server"
+                        );
+                        return Err(auth_rejected_error(revocation));
+                    }
                     tracing::warn!(?code, %reason, "master closed the connection");
                     return Err(master_closed_error(code, reason));
                 }
@@ -1068,6 +1272,13 @@ async fn run_once(
                     }
                     Ok(MasterMessage::Error { message }) => {
                         tracing::error!(%message, "master rejected agent");
+                        if let Some(revocation) = master_auth_rejection(&message) {
+                            // token 不存在 / 已被重置 / 服务器已删除，或该 IP
+                            // 因无效 token 被锁定：继续重连只会循环收到同一条
+                            // 拒绝，必须在主循环停下并进入安全态。
+                            return Err(auth_rejected_error(revocation));
+                        }
+                        // 例如 temporary auth error：主控查库临时失败，不能当删除。
                         anyhow::bail!("master rejected agent: {message}");
                     }
                     Ok(MasterMessage::Ping) => {
@@ -1867,7 +2078,8 @@ fn apply_xray_atomic(
 }
 
 /// 原子应用 xray 配置：
-/// 1. 写 `<path>.new`；2. 校验，失败只删 `.new`、不碰线上文件；
+/// 1. 写同目录的 `config.new.json`（保持最后扩展名 `.json`）临时文件；
+///    2. 校验，失败只删临时文件、不碰线上文件；
 /// 3. 备份线上文件到 `<path><backup_suffix>`；4. rename 替换；
 /// 5. 重启并做健康检查，失败用备份还原、再用旧配置重启一次；
 /// 6. 全部成功才返回 Ok。
@@ -1876,17 +2088,19 @@ fn apply_xray_atomic_with_policy(
     content: &[u8],
     policy: &XrayApplyPolicy<'_>,
 ) -> Result<XrayApplyOutcome> {
-    let new_path = with_suffix(path, ".new");
+    let new_path = xray_staging_path(path);
     if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
         std::fs::create_dir_all(parent)
             .with_context(|| format!("创建配置目录失败: {}", parent.display()))?;
     }
 
-    // a. 新配置写在同目录的 `.new`，保证后续 rename 原子
+    // a. 新配置写在同目录的 `<name>.new.<ext>`，保证后续 rename 原子。
+    //    必须保留 `.json` 作为最后扩展名：Xray 按最后扩展名判断配置格式，
+    //    `config.json.new` 会被当成未知格式并报 `Failed to get format`。
     fs_security::write_private_file(&new_path, content)
         .with_context(|| format!("写入临时配置失败: {}", new_path.display()))?;
 
-    // b. 校验失败：删掉 `.new` 原样返回，线上文件一行都不动
+    // b. 校验失败：删掉临时文件原样返回，线上文件一行都不动
     if let Err(e) = validate_xray(policy.test_command, &new_path, policy.restart_timeout) {
         let _ = std::fs::remove_file(&new_path);
         return Err(e);
@@ -2082,7 +2296,7 @@ fn require_process_running(health_command: &str, policy: HealthPolicy) -> Result
     )
 }
 
-/// 把 `.new` 交给 `xray run -test -config` 之类的命令校验；命令与路径分属独立 argv。
+/// 把 `config.new.json` 交给 `xray run -test -config` 之类的命令校验；命令与路径分属独立 argv。
 ///
 /// 校验命令同样可能卡住（例如二进制损坏、等待锁），因此也带超时。
 fn validate_xray(command: &str, config: &Path, timeout: Duration) -> Result<()> {
@@ -2275,10 +2489,34 @@ fn truncate_output(text: &str, limit: usize) -> String {
 }
 
 /// 在完整文件名后追加后缀（`config.json` → `config.json.new`），不替换扩展名。
+///
+/// 用于受管文件与状态缓存的 `.new` / `.tmp` 临时文件：它们的文件名不参与
+/// 格式判断，追加即可。
 fn with_suffix(path: &Path, suffix: &str) -> PathBuf {
     let mut name = path.as_os_str().to_os_string();
     name.push(suffix);
     PathBuf::from(name)
+}
+
+/// Xray 配置校验用的临时路径：在最后一个扩展名前插入 `.new`
+/// （`/etc/xray/config.json` → `/etc/xray/config.new.json`）。
+///
+/// Xray 用最后扩展名判断配置格式；校验命令默认没有 `-format`，所以临时文件
+/// 必须以 `.json` 结尾。没有扩展名时退回追加 `.new`（由运维的校验命令指定格式）。
+fn xray_staging_path(path: &Path) -> PathBuf {
+    let Some(extension) = path.extension() else {
+        return with_suffix(path, ".new");
+    };
+    if extension.is_empty() {
+        return with_suffix(path, ".new");
+    }
+    let Some(stem) = path.file_stem() else {
+        return with_suffix(path, ".new");
+    };
+    let mut name = stem.to_os_string();
+    name.push(".new.");
+    name.push(extension);
+    path.with_file_name(name)
 }
 
 /// 心跳里三个外部引擎能力，单独打包避免 `sample_heartbeat` 参数继续膨胀。
@@ -2981,6 +3219,357 @@ mod tests {
         assert_eq!(reconnect_delay(&other, 1), 1);
     }
 
+    fn pem_der(pem: &str) -> Vec<u8> {
+        use base64::Engine as _;
+        let body: String = pem
+            .lines()
+            .filter(|line| !line.starts_with("-----"))
+            .collect();
+        base64::engine::general_purpose::STANDARD
+            .decode(body)
+            .expect("测试夹具必须是合法 PEM")
+    }
+
+    /// wss:// 必须真的做 TLS 握手并完成 WebSocket upgrade；不依赖外网。
+    /// 用仓库里的 tunnel 测试 CA 链自签一张 SAN 含 127.0.0.1 的叶子证书，
+    /// 客户端用自定义 Connector 信任该 CA（生产客户端用内置 Mozilla 根）。
+    #[tokio::test]
+    async fn wss_connects_to_local_tls_server() {
+        use rustls::pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer};
+        use tokio::net::TcpListener;
+
+        const CA: &str = include_str!("../tests/fixtures/tunnel-ca.pem");
+        const CERT: &str = include_str!("../tests/fixtures/tunnel-server.pem");
+        const KEY: &str = include_str!("../tests/fixtures/tunnel-server-key.pem");
+
+        let server_config = rustls::ServerConfig::builder()
+            .with_no_client_auth()
+            .with_single_cert(
+                vec![CertificateDer::from(pem_der(CERT))],
+                PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(pem_der(KEY))),
+            )
+            .expect("测试证书与私钥必须匹配");
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let task = tokio::spawn(async move {
+            let (tcp, _) = listener.accept().await.unwrap();
+            let tls = tokio_rustls::TlsAcceptor::from(Arc::new(server_config))
+                .accept(tcp)
+                .await
+                .expect("TLS 握手应成功");
+            let mut ws = tokio_tungstenite::accept_async(tls)
+                .await
+                .expect("TLS 上应完成 WebSocket upgrade");
+            ws.send(Message::Text("hello-over-wss".into()))
+                .await
+                .unwrap();
+        });
+
+        let mut roots = rustls::RootCertStore::empty();
+        roots
+            .add(CertificateDer::from(pem_der(CA)))
+            .expect("测试 CA 必须可加入信任根");
+        let client = rustls::ClientConfig::builder()
+            .with_root_certificates(roots)
+            .with_no_client_auth();
+        let url = format!("wss://127.0.0.1:{}/api/agent/ws", addr.port());
+        let (mut ws, _) = tokio::time::timeout(
+            Duration::from_secs(5),
+            tokio_tungstenite::connect_async_tls_with_config(
+                url,
+                None,
+                false,
+                Some(tokio_tungstenite::Connector::Rustls(Arc::new(client))),
+            ),
+        )
+        .await
+        .expect("wss 连接不能卡住")
+        .expect("wss:// 必须完成 TLS 握手与 WebSocket upgrade");
+
+        let frame = ws.next().await.unwrap().unwrap();
+        let Message::Text(text) = frame else {
+            panic!("expected text frame, got {frame:?}");
+        };
+        assert_eq!(text.as_str(), "hello-over-wss");
+        task.await.unwrap();
+    }
+
+    /// 生产 `connect_async` 走 wss:// 时真的发 TLS ClientHello（0x16），
+    /// 而不是只建 TCP 或发明文 HTTP；自签证书不被 Mozilla 根信任，握手应失败。
+    #[tokio::test]
+    async fn production_wss_client_sends_a_tls_client_hello() {
+        use tokio::io::AsyncReadExt;
+        use tokio::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let (mut tcp, _) = listener.accept().await.unwrap();
+            let mut first = [0u8; 1];
+            tcp.read_exact(&mut first).await.unwrap();
+            first[0]
+        });
+
+        let url = format!("wss://127.0.0.1:{}/api/agent/ws", addr.port());
+        let result = tokio::time::timeout(
+            Duration::from_secs(5),
+            tokio_tungstenite::connect_async(url),
+        )
+        .await
+        .expect("connect_async 不能卡住");
+        assert!(
+            result.is_err(),
+            "本地自签证书不在 Mozilla 根里，wss 握手必须失败"
+        );
+        let first_byte = tokio::time::timeout(Duration::from_secs(5), server)
+            .await
+            .expect("服务端等待 ClientHello 不能卡住")
+            .unwrap();
+        assert_eq!(
+            first_byte, 0x16,
+            "wss:// 必须发送 TLS handshake record（0x16），不能退化成明文"
+        );
+    }
+
+    /// ws:// 明文（回环）仍然可用：开启 TLS feature 不影响本地开发连接。
+    #[tokio::test]
+    async fn ws_connects_to_local_plaintext_server() {
+        use tokio::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let task = tokio::spawn(async move {
+            let (tcp, _) = listener.accept().await.unwrap();
+            let mut ws = tokio_tungstenite::accept_async(tcp).await.unwrap();
+            ws.send(Message::Text("hello-over-ws".into()))
+                .await
+                .unwrap();
+        });
+        let url = format!("ws://127.0.0.1:{}/api/agent/ws", addr.port());
+        let (mut ws, _) = tokio_tungstenite::connect_async(url).await.unwrap();
+        let frame = ws.next().await.unwrap().unwrap();
+        assert_eq!(frame.into_text().unwrap().as_str(), "hello-over-ws");
+        task.await.unwrap();
+    }
+
+    /// 第 4 项：主控明确撤销（私有 Close code / invalid token）必须停止重连，
+    /// 普通网络错误、主控临时故障（temporary auth error / ERROR Close）继续重试。
+    #[test]
+    fn revocation_decisions_stop_but_transient_and_network_errors_retry() {
+        for code in [SERVER_DELETED_CLOSE_CODE, TOKEN_RESET_CLOSE_CODE] {
+            let error = auth_rejected_error("revoked");
+            assert!(matches!(
+                reconnect_decision(&error, 1),
+                ReconnectDecision::Stop
+            ));
+            assert!(
+                close_revocation(Some(code), "agent connection closed").is_some(),
+                "私有 code {code} 必须被识别为撤销"
+            );
+        }
+        assert_eq!(
+            close_revocation(Some(SERVER_DELETED_CLOSE_CODE), "anything"),
+            Some("server deleted")
+        );
+        assert_eq!(
+            close_revocation(Some(TOKEN_RESET_CLOSE_CODE), "anything"),
+            Some("token reset")
+        );
+        // reason 兜底：即使主控换了 code，可读原因仍能区分。
+        assert_eq!(
+            close_revocation(None, "server deleted"),
+            Some("server deleted")
+        );
+        assert_eq!(close_revocation(None, "token reset"), Some("token reset"));
+        assert_eq!(
+            close_revocation(None, "invalid token"),
+            Some("invalid token")
+        );
+        // 顶替（AWAY 1001）不是撤销：两个同 token 实例不能互相把对方停服。
+        assert_eq!(
+            close_revocation(Some(AWAY_CLOSE_CODE), "agent connection replaced"),
+            None
+        );
+        assert_eq!(
+            master_auth_rejection("invalid token"),
+            Some("invalid token")
+        );
+        assert_eq!(
+            master_auth_rejection("too many auth failures"),
+            Some("too many auth failures")
+        );
+        // 主控查库临时失败 → 必须继续重试，不能误判成删除。
+        assert_eq!(master_auth_rejection("temporary auth error"), None);
+        assert!(matches!(
+            reconnect_decision(
+                &anyhow::anyhow!("master rejected agent: temporary auth error"),
+                1
+            ),
+            ReconnectDecision::Retry { .. }
+        ));
+        let master_closed = master_closed_error(Some(1011), "temporary auth error".into());
+        assert_eq!(master_auth_rejection("temporary auth error"), None);
+        assert!(matches!(
+            reconnect_decision(&master_closed, 1),
+            ReconnectDecision::Retry { .. }
+        ));
+        let network = anyhow::anyhow!("connection refused");
+        assert_eq!(
+            reconnect_decision(&network, 8),
+            ReconnectDecision::Retry { delay: 8 },
+            "网络错误必须继续指数退避重试"
+        );
+    }
+
+    /// 真实 WebSocket：主控回 `Error{"invalid token"}` 时 `run_once` 返回
+    /// `AuthRejected`，外层循环据此进入安全态而不是继续重连。
+    #[tokio::test]
+    async fn invalid_token_from_master_stops_the_reconnect_loop() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.unwrap();
+            let mut ws = tokio_tungstenite::accept_async(stream).await.unwrap();
+            let _ = ws.next().await;
+            let message = MasterMessage::Error {
+                message: "invalid token".into(),
+            };
+            ws.send(Message::Text(serde_json::to_string(&message).unwrap()))
+                .await
+                .unwrap();
+            let _ = ws.close(None).await;
+        });
+
+        let dir = TempDir::new();
+        let toml = format!(
+            "master_url = \"http://{addr}\"\n\
+             token = \"t\"\n\
+             xray_config_path = \"{}\"\n\
+             state_dir = \"{}\"\n",
+            dir.path().join("config.json").display(),
+            dir.path().display()
+        );
+        let cfg: Config = toml::from_str(&toml).unwrap();
+        let context = AgentContext {
+            boot_id: "test-boot".into(),
+            system_info: system_info::SystemInfo::default(),
+            cpu_sampler: Mutex::new(cpu::CpuSampler::new()),
+            local: test_local(dir.path()),
+        };
+        let mut sampler = TrafficSampler::new();
+        let probe_cache = probe::ProbeCache::default();
+        let tc_manager = Arc::new(Mutex::new(tc::TcManager::new(
+            None,
+            dir.path().join("tc-originals.json"),
+        )));
+        let mut engines = test_engines(dir.path());
+
+        let error = tokio::time::timeout(
+            Duration::from_secs(5),
+            run_once(
+                &cfg,
+                &context,
+                &mut sampler,
+                &probe_cache,
+                &tc_manager,
+                &mut engines,
+            ),
+        )
+        .await
+        .expect("run_once 不能卡住")
+        .expect_err("invalid token 必须返回错误");
+        assert!(
+            error.downcast_ref::<AuthRejected>().is_some(),
+            "必须是永久鉴权拒绝：{error:#}"
+        );
+        assert!(matches!(
+            reconnect_decision(&error, 1),
+            ReconnectDecision::Stop
+        ));
+        server.await.unwrap();
+    }
+
+    /// 被撤销时：执行 xray 停止命令、停掉转发监听、删除两份缓存文件。
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn revocation_stops_managed_services_and_clears_caches() {
+        let dir = TempDir::new();
+        let stopped = dir.path().join("xray-stopped");
+        let stop_script = dir.path().join("stop-xray.sh");
+        write_exec_script(
+            &stop_script,
+            &format!("#!/bin/sh\necho stopped > \"{}\"\n", stopped.display()),
+        );
+        let xray_config = dir.path().join("config.json");
+        std::fs::write(&xray_config, "{}").unwrap();
+        let toml = format!(
+            "master_url = \"http://127.0.0.1:8787\"\n\
+             token = \"t\"\n\
+             xray_config_path = \"{}\"\n\
+             xray_stop_command = \"{}\"\n\
+             state_dir = \"{}\"\n",
+            xray_config.display(),
+            stop_script.display(),
+            dir.path().display()
+        );
+        let cfg: Config = toml::from_str(&toml).unwrap();
+
+        let mut engines = test_engines(dir.path());
+        engines.apply(&[test_forward("revoked-native")]).await;
+        assert_eq!(engines.status_snapshot().len(), 1, "先有一条正在监听的转发");
+
+        let local = test_local(dir.path());
+        state::save_desired(
+            dir.path(),
+            &state::DesiredLocalState {
+                version: 1,
+                forwards: vec![test_forward("cached-native")],
+                nodes: Vec::new(),
+                server_id: "srv-a".into(),
+                token_fingerprint: state::token_fingerprint("t"),
+            },
+        )
+        .unwrap();
+        state::save_applied(
+            dir.path(),
+            &state::AppliedConfig {
+                version: 1,
+                config_sha256: "x".into(),
+                fingerprint: "f".into(),
+                files: Vec::new(),
+                server_id: "srv-a".into(),
+                token_fingerprint: state::token_fingerprint("t"),
+                restart_pending: false,
+            },
+        )
+        .unwrap();
+        assert!(state::desired_path(dir.path()).is_file());
+        assert!(state::applied_path(dir.path()).is_file());
+
+        let tc_manager = Arc::new(Mutex::new(tc::TcManager::new(
+            None,
+            dir.path().join("tc-originals.json"),
+        )));
+        let nft_cleanup = engines.nftables_cleanup();
+        stop_managed_services_for_revocation(&cfg, &mut engines, &tc_manager, &nft_cleanup, &local)
+            .await;
+
+        assert!(
+            stopped.is_file(),
+            "xray_stop_command 必须被执行，停止自己管理的 xray"
+        );
+        assert!(
+            engines.status_snapshot().is_empty(),
+            "转发 / 隧道监听必须全部停止：{:?}",
+            engines.status_snapshot()
+        );
+        assert!(
+            !state::desired_path(dir.path()).exists() && !state::applied_path(dir.path()).exists(),
+            "本地缓存必须清空，避免重启后按旧缓存恢复监听"
+        );
+        assert!(local.desired_snapshot().is_none());
+    }
+
     #[test]
     fn validation_failure_leaves_live_file_untouched() {
         let dir = TempDir::new();
@@ -2993,8 +3582,8 @@ mod tests {
         assert!(err.to_string().contains("校验失败"), "{err}");
         assert_eq!(read(&live), "old-config", "校验失败时线上文件必须原样保留");
         assert!(
-            !with_suffix(&live, ".new").exists(),
-            "校验失败不能残留 .new"
+            !xray_staging_path(&live).exists(),
+            "校验失败不能残留临时文件"
         );
         assert!(!with_suffix(&live, ".bak").exists(), "校验失败不应产生备份");
     }
@@ -3010,7 +3599,7 @@ mod tests {
 
         assert!(err.to_string().contains("回滚"), "{err}");
         assert_eq!(read(&live), "old-config", "重启失败必须还原旧配置");
-        assert!(!with_suffix(&live, ".new").exists(), "回滚后不能残留 .new");
+        assert!(!xray_staging_path(&live).exists(), "回滚后不能残留临时文件");
     }
 
     #[test]
@@ -3033,7 +3622,7 @@ mod tests {
 
         assert_eq!(read(&live), "new-config");
         assert_eq!(read(&with_suffix(&live, ".bak")), "old-config");
-        assert!(!with_suffix(&live, ".new").exists());
+        assert!(!xray_staging_path(&live).exists());
     }
 
     #[test]
@@ -3090,7 +3679,7 @@ mod tests {
             2,
             "新配置重启一次 + 回滚后重启一次"
         );
-        assert!(!with_suffix(&live, ".new").exists(), "回滚后不能残留 .new");
+        assert!(!xray_staging_path(&live).exists(), "回滚后不能残留临时文件");
     }
 
     /// A5：健康检查通过时新配置保留，不触发回滚。
@@ -3290,7 +3879,7 @@ mod tests {
 
         assert!(err.to_string().contains("xray_test_command"), "{err}");
         assert_eq!(read(&live), "old-config");
-        assert!(!with_suffix(&live, ".new").exists());
+        assert!(!xray_staging_path(&live).exists());
     }
 
     /// 用假 xray 脚本验证：错误回传会去掉 ANSI，并把长输出截断到 2KB。
@@ -3328,7 +3917,7 @@ mod tests {
         assert!(msg.contains("已截断"), "超长输出应被截断: {}", msg.len());
         assert!(msg.len() < ERROR_OUTPUT_LIMIT + 128, "输出应限制在 2KB");
         assert_eq!(read(&live), "old-config");
-        assert!(!with_suffix(&live, ".new").exists());
+        assert!(!xray_staging_path(&live).exists());
     }
 
     #[test]
@@ -3354,6 +3943,69 @@ mod tests {
             with_suffix(Path::new("/etc/xray/config.json"), ".new"),
             PathBuf::from("/etc/xray/config.json.new")
         );
+    }
+
+    /// Xray 校验临时文件名必须保留 `.json` 作为最后扩展名；否则 xray
+    /// 会按扩展名判断格式时报 `Failed to get format`。
+    #[test]
+    fn xray_staging_path_keeps_json_extension_last() {
+        assert_eq!(
+            xray_staging_path(Path::new("/etc/xray/config.json")),
+            PathBuf::from("/etc/xray/config.new.json")
+        );
+        assert_eq!(
+            xray_staging_path(Path::new("config.json")),
+            PathBuf::from("config.new.json")
+        );
+        assert_eq!(
+            xray_staging_path(Path::new("/etc/xray/node.config.json")),
+            PathBuf::from("/etc/xray/node.config.new.json")
+        );
+        assert_eq!(
+            xray_staging_path(Path::new("/etc/xray/config")),
+            PathBuf::from("/etc/xray/config.new"),
+            "没有扩展名时追加 .new，不伪造扩展名"
+        );
+    }
+
+    /// 真实格式名：假 xray 像真 xray 一样只接受 `.json` 结尾，确认校验
+    /// 命令收到的是 `config.new.json` 而不是 `config.json.new`。
+    #[cfg(unix)]
+    #[test]
+    fn xray_validation_sees_a_json_temp_file() {
+        let dir = TempDir::new();
+        let script = dir.path().join("fake-xray");
+        let args_file = dir.path().join("args.txt");
+        write_exec_script(
+            &script,
+            &format!(
+                "#!/bin/sh\nprintf '%s' \"$1\" > '{}'\ncase \"$1\" in\n  *.json) exit 0 ;;\n  *) echo 'Failed to get format' >&2; exit 2 ;;\nesac\n",
+                args_file.display()
+            ),
+        );
+        let live = dir.path().join("config.json");
+        std::fs::write(&live, "old-config").unwrap();
+
+        apply_xray_atomic(
+            &live,
+            b"new-config",
+            script.to_str().unwrap(),
+            ".bak",
+            "true",
+            "true",
+        )
+        .unwrap();
+
+        assert_eq!(
+            std::fs::read_to_string(&args_file).unwrap(),
+            dir.path().join("config.new.json").display().to_string(),
+            "校验命令必须拿到以 .json 结尾的临时文件"
+        );
+        assert!(
+            !xray_staging_path(&live).exists(),
+            "校验成功后临时文件已 rename 到线上，不应残留"
+        );
+        assert_eq!(read(&live), "new-config");
     }
 
     /// 测试用的双引擎集合：realm 指向一个不存在的二进制，

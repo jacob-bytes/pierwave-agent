@@ -24,6 +24,12 @@ pub struct Config {
     /// 重启命令；测试里给 `true` 就能跳过真实 systemd
     #[serde(default = "default_restart_command")]
     pub restart_command: String,
+    /// 主控撤销此服务器（删除服务器 / 重置 token）时停止自己管理的 xray 的命令。
+    ///
+    /// 默认 `systemctl stop xray`，与默认的 `restart_command` 配套；自定义了
+    /// service 名/管理方式时改这里。留空 = 不执行停止命令（仍会停掉转发/隧道并清缓存）。
+    #[serde(default = "default_xray_stop_command")]
+    pub xray_stop_command: String,
     /// xray 配置校验命令；配置路径会作为独立 argv 追加，不经过 shell
     #[serde(default = "default_xray_test_command")]
     pub xray_test_command: String,
@@ -116,6 +122,9 @@ fn default_xray_config() -> String {
 }
 fn default_restart_command() -> String {
     "systemctl restart xray".into()
+}
+fn default_xray_stop_command() -> String {
+    "systemctl stop xray".into()
 }
 fn default_xray_test_command() -> String {
     "xray run -test -config".into()
@@ -283,6 +292,7 @@ mod tests {
             master_public_key: None,
             xray_config_path: default_xray_config(),
             restart_command: default_restart_command(),
+            xray_stop_command: default_xray_stop_command(),
             xray_test_command: default_xray_test_command(),
             backup_suffix: default_backup_suffix(),
             stats_query_command: default_stats_query_command(),
@@ -326,6 +336,22 @@ mod tests {
             toml::from_str("master_url = \"http://127.0.0.1:8787\"\ntoken = \"t\"\n").unwrap();
         assert_eq!(parsed.xray_test_command, "xray run -test -config");
         assert_eq!(parsed.backup_suffix.as_deref(), Some(".bak"));
+    }
+
+    #[test]
+    fn xray_stop_command_defaults_and_can_be_overridden() {
+        let parsed: Config =
+            toml::from_str("master_url = \"http://127.0.0.1:8787\"\ntoken = \"t\"\n").unwrap();
+        assert_eq!(parsed.xray_stop_command, "systemctl stop xray");
+        let parsed: Config = toml::from_str(
+            "master_url = \"http://127.0.0.1:8787\"\ntoken = \"t\"\n\
+             xray_stop_command = \"/usr/bin/systemctl stop xray@node\"\n",
+        )
+        .unwrap();
+        assert_eq!(
+            parsed.xray_stop_command,
+            "/usr/bin/systemctl stop xray@node"
+        );
     }
 
     #[test]

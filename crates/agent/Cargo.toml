@@ -21,7 +21,7 @@ pierwave-common = { git = "https://github.com/jacob-bytes/pierwave.git", tag = "
 pierwave-proto = { git = "https://github.com/jacob-bytes/pierwave.git", tag = "proto-v0.5.0" }
 anyhow = "1"
 tokio = { version = "1", features = ["full"] }
-tokio-tungstenite = "0.24"
+tokio-tungstenite = { version = "0.24", features = ["rustls-tls-webpki-roots"] }
 # nft spawn 的重试判定：EAGAIN / EINTR / EMFILE / ENFILE 的 errno 只有 libc
 # 能跨平台给出（Linux 与 macOS 的 EAGAIN 数值不同）。
 libc = "0.2"
