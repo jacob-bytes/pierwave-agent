@@ -403,18 +403,23 @@ impl TunnelSupervisor {
             .order
             .iter()
             .map(|id| match self.running.get(id) {
-                Some(_) => ForwardStatus {
-                    id: id.clone(),
-                    listening: true,
-                    error: String::new(),
-                    target_ok: None,
-                    target_error: None,
-                    targets: Vec::new(),
-                    traffic_in: None,
-                    traffic_out: None,
-                    probe_attempts: None,
-                    probe_failures: None,
-                },
+                Some(running) => {
+                    // 流量是累计值：端点还活着就一直有数据源，哪怕当前没有
+                    // 连接 / 目标已经断开，累计字节也不能被清掉。
+                    let traffic = running.stats.as_ref().map(|stats| stats.snapshot());
+                    ForwardStatus {
+                        id: id.clone(),
+                        listening: true,
+                        error: String::new(),
+                        target_ok: None,
+                        target_error: None,
+                        targets: Vec::new(),
+                        traffic_in: traffic.map(|snapshot| snapshot.uplink),
+                        traffic_out: traffic.map(|snapshot| snapshot.downlink),
+                        probe_attempts: None,
+                        probe_failures: None,
+                    }
+                }
                 None => ForwardStatus {
                     id: id.clone(),
                     listening: false,
@@ -586,25 +591,39 @@ async fn start_endpoint(spec: &DesiredForward) -> Result<StartedEndpoint> {
             };
             let udp_stats = udp.as_ref().map(|udp| UdpStats::Dialer(udp.stats_handle()));
             let id = spec.id.clone();
+            // Dialer 没有 TunnelServer，但同样要上报本端点的累计字节；
+            // 每个端点独立一份，避免多条 tunnel 规则串账。
+            let stats = TunnelStatsHandle::new();
+            let dialer_stats = stats.clone();
             let task = tokio::spawn(async move {
                 match udp {
                     // 两个循环放在同一个任务里：abort 时 UDP socket 随 future 一起
                     // drop，端口立即释放，不会留下脱离监管的后台任务。
                     Some(udp) => {
-                        let tcp = dialer_accept_loop(id, listener, client, target, bound_addr);
+                        let tcp = dialer_accept_loop(
+                            id,
+                            listener,
+                            client,
+                            target,
+                            bound_addr,
+                            dialer_stats,
+                        );
                         tokio::pin!(tcp);
                         tokio::select! {
                             () = &mut tcp => {}
                             () = udp.serve() => {}
                         }
                     }
-                    None => dialer_accept_loop(id, listener, client, target, bound_addr).await,
+                    None => {
+                        dialer_accept_loop(id, listener, client, target, bound_addr, dialer_stats)
+                            .await
+                    }
                 }
             });
             Ok(StartedEndpoint {
                 spec: tunnel,
                 task,
-                stats: None,
+                stats: Some(stats),
                 udp_stats,
                 bound_addr,
             })
@@ -898,6 +917,7 @@ async fn dialer_accept_loop(
     client: Arc<TunnelClient>,
     target: TargetAddr,
     bound_addr: SocketAddr,
+    stats: TunnelStatsHandle,
 ) {
     tracing::info!(%id, %bound_addr, ?target, "隧道 Dialer 开始监听 / tunnel dialer listening");
     loop {
@@ -912,8 +932,9 @@ async fn dialer_accept_loop(
         let client = Arc::clone(&client);
         let target = target.clone();
         let id = id.clone();
+        let stats = stats.clone();
         tokio::spawn(async move {
-            if let Err(error) = dialer_connection(&id, client, target, stream, peer).await {
+            if let Err(error) = dialer_connection(&id, client, target, stream, peer, stats).await {
                 tracing::debug!(%id, %peer, "隧道 Dialer 连接结束 / tunnel dialer connection ended: {error:#}");
             }
         });
@@ -924,10 +945,13 @@ async fn dialer_connection(
     id: &str,
     client: Arc<TunnelClient>,
     target: TargetAddr,
-    mut stream: TcpStream,
+    stream: TcpStream,
     peer: SocketAddr,
+    stats: TunnelStatsHandle,
 ) -> Result<()> {
     let _ = stream.set_nodelay(true);
+    // 包住客户端 TCP：从客户端读到 = 上行，写到客户端 = 下行。
+    let mut stream = super::CountingStream::new(stream, stats, true);
     let tunnel = client.connect(&target).await?;
     let mut framed = tunnel.into_frame_io();
     let close = framed.close_notify();
@@ -1185,6 +1209,54 @@ mod tests {
                 return;
             }
             assert!(Instant::now() < deadline, "等待 {id} 任务退出超时");
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    }
+
+    /// 等某个 tunnel 端点的累计字节达到下界（`uplink`/`downlink` 都是精确 payload）。
+    async fn wait_for_tunnel_traffic(
+        supervisor: &TunnelSupervisor,
+        id: &str,
+        min_in: u64,
+        min_out: u64,
+    ) -> crate::tunnel::TunnelStats {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            let snapshot = supervisor
+                .running
+                .get(id)
+                .and_then(|running| running.stats.as_ref())
+                .unwrap_or_else(|| panic!("{id} 缺少流量计数句柄"))
+                .snapshot();
+            if snapshot.uplink >= min_in && snapshot.downlink >= min_out {
+                return snapshot;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "等待 {id} 的累计流量超时：{snapshot:?}"
+            );
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    }
+
+    /// 等某个端点当前占用连接数回到期望值（确认连接任务已收尾）。
+    async fn wait_for_tunnel_active(supervisor: &TunnelSupervisor, id: &str, expected: usize) {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            let active = supervisor
+                .running
+                .get(id)
+                .and_then(|running| running.stats.as_ref())
+                .unwrap_or_else(|| panic!("{id} 缺少统计句柄"))
+                .snapshot()
+                .active;
+            if active == expected {
+                return;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "等待 {id} active={expected} 超时（当前 {active}）"
+            );
             tokio::time::sleep(Duration::from_millis(10)).await;
         }
     }
@@ -1965,6 +2037,18 @@ mod tests {
         assert_eq!(dialer_stats.sessions, 1, "{dialer_stats:?}");
         println!("[udp tunnel] server={server:?} dialer={dialer_stats:?}");
 
+        // UDP/QUIC 数据报不走 TCP 的 copy_bidirectional 计数路径：心跳里的
+        // traffic_in/out 是「TCP 数据面」口径，UDP 中继由 QUIC 自己的计数器观测。
+        supervisor.reconcile().await;
+        for id in ["udp-listener", "udp-dialer"] {
+            let status = status_of(&supervisor, id);
+            assert_eq!(
+                (status.traffic_in, status.traffic_out),
+                (Some(0), Some(0)),
+                "{id} 的 UDP 数据报不能被计入 TCP 累计字节：{status:?}"
+            );
+        }
+
         supervisor.apply(&[]).await;
     }
 
@@ -2337,11 +2421,34 @@ mod tests {
             assert!(status.error.is_empty(), "{id}: {status:?}");
         }
 
+        let payload = b"three-hop-payload";
         assert_eq!(
-            roundtrip(entry_port, b"three-hop-payload").await,
-            b"three-hop-payload",
+            roundtrip(entry_port, payload).await,
+            payload.as_slice(),
             "数据必须经两段加密隧道到达目标并回显"
         );
+        // 多跳链路都在同一个 Agent 时，每条规则只统计自己那一段：入口/中间/
+        // 出口都必须是 1× payload。若把中间跳的内嵌 downstream 和 inbound
+        // 各计一次，这里会看到 2×；主控链计费又只采样入口 forward id，
+        // 因此同一字节既不会在 Agent 内重复，也不会在账单上重复。
+        let expected = payload.len() as u64;
+        for id in ["three-entry", "three-middle", "three-exit"] {
+            wait_for_tunnel_traffic(&supervisor, id, expected, expected).await;
+        }
+        supervisor.reconcile().await;
+        for id in ["three-entry", "three-middle", "three-exit"] {
+            let status = status_of(&supervisor, id);
+            assert_eq!(
+                status.traffic_in,
+                Some(expected),
+                "{id} 上行必须正好是本端点的 payload：{status:?}"
+            );
+            assert_eq!(
+                status.traffic_out,
+                Some(expected),
+                "{id} 下行必须正好是本端点的 payload：{status:?}"
+            );
+        }
         // 中间跳真的接受了一条隧道连接（不是绕过去直连目标）。
         let middle_stats = supervisor.running["three-middle"]
             .stats
@@ -2365,6 +2472,176 @@ mod tests {
 
         supervisor.apply(&[]).await;
         echo_task.abort();
+    }
+
+    /// 同一 Agent 上两条 Dialer 规则指向同一个 Listener：各规则只能报自己的
+    /// 字节数，不能全局共用一个计数器把两份流量串在一起。
+    #[tokio::test]
+    async fn tunnel_traffic_is_accounted_per_endpoint_without_cross_talk() {
+        let (echo_addr, echo_task) = spawn_echo().await;
+        let (_dir, cert, key, ca) = certs();
+        let listener_port = free_port();
+        let first_port = free_port();
+        let second_port = free_port();
+        let listener_addr = listen_addr(listener_port);
+        let allowed = [listener_addr, echo_addr];
+
+        let listener =
+            listener_spec_allowed("traffic-listener", listener_port, &cert, &key, &[echo_addr]);
+        let first = dialer_spec("traffic-first", first_port, listener_port, &ca, &allowed);
+        let second = dialer_spec("traffic-second", second_port, listener_port, &ca, &allowed);
+
+        let mut supervisor = TunnelSupervisor::new();
+        supervisor.apply(&[listener, first, second]).await;
+        for id in ["traffic-listener", "traffic-first", "traffic-second"] {
+            let status = status_of(&supervisor, id);
+            assert!(status.listening, "{id}: {status:?}");
+            assert_eq!(status.traffic_in, Some(0), "{id}: {status:?}");
+            assert_eq!(status.traffic_out, Some(0), "{id}: {status:?}");
+        }
+
+        let first_payload = b"alpha";
+        let second_payload = b"bravobravo";
+        assert_eq!(
+            roundtrip(first_port, first_payload).await,
+            first_payload.as_slice()
+        );
+        assert_eq!(
+            roundtrip(second_port, second_payload).await,
+            second_payload.as_slice()
+        );
+
+        let first_len = first_payload.len() as u64;
+        let second_len = second_payload.len() as u64;
+        wait_for_tunnel_traffic(&supervisor, "traffic-first", first_len, first_len).await;
+        wait_for_tunnel_traffic(&supervisor, "traffic-second", second_len, second_len).await;
+        wait_for_tunnel_traffic(
+            &supervisor,
+            "traffic-listener",
+            first_len + second_len,
+            first_len + second_len,
+        )
+        .await;
+
+        supervisor.reconcile().await;
+        let first_status = status_of(&supervisor, "traffic-first");
+        assert_eq!(first_status.traffic_in, Some(first_len), "{first_status:?}");
+        assert_eq!(
+            first_status.traffic_out,
+            Some(first_len),
+            "{first_status:?}"
+        );
+        let second_status = status_of(&supervisor, "traffic-second");
+        assert_eq!(
+            second_status.traffic_in,
+            Some(second_len),
+            "{second_status:?}"
+        );
+        assert_eq!(
+            second_status.traffic_out,
+            Some(second_len),
+            "{second_status:?}"
+        );
+        let listener_status = status_of(&supervisor, "traffic-listener");
+        assert_eq!(
+            listener_status.traffic_in,
+            Some(first_len + second_len),
+            "{listener_status:?}"
+        );
+        assert_eq!(
+            listener_status.traffic_out,
+            Some(first_len + second_len),
+            "{listener_status:?}"
+        );
+
+        supervisor.apply(&[]).await;
+        echo_task.abort();
+    }
+
+    /// 目标主动断开后，累计字节必须保留到下一次采样，而不是随连接任务结束而归零。
+    #[tokio::test]
+    async fn tunnel_traffic_survives_target_disconnect_until_next_sample() {
+        let target = TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("目标监听必须能绑定");
+        let target_addr = target.local_addr().expect("读取目标地址");
+        let target_task = tokio::spawn(async move {
+            let (mut stream, _) = target.accept().await.expect("目标接受连接");
+            let mut request = [0u8; 4];
+            stream.read_exact(&mut request).await.expect("目标读取请求");
+            stream.write_all(b"12345678").await.expect("目标写回");
+            let _ = stream.shutdown().await;
+        });
+
+        let (_dir, cert, key, ca) = certs();
+        let listener_port = free_port();
+        let dialer_port = free_port();
+        let listener = listener_spec_allowed(
+            "disconnect-listener",
+            listener_port,
+            &cert,
+            &key,
+            &[target_addr],
+        );
+        let allowed = [listen_addr(listener_port), target_addr];
+        let dialer = dialer_spec(
+            "disconnect-dialer",
+            dialer_port,
+            listener_port,
+            &ca,
+            &allowed,
+        );
+
+        let mut supervisor = TunnelSupervisor::new();
+        supervisor.apply(&[listener, dialer]).await;
+
+        let mut client = TcpStream::connect(("127.0.0.1", dialer_port))
+            .await
+            .expect("连接 Dialer");
+        client.write_all(b"ping").await.expect("写入 Dialer");
+        let mut reply = [0u8; 8];
+        timeout(Duration::from_secs(5), client.read_exact(&mut reply))
+            .await
+            .expect("读回包超时")
+            .expect("读回包失败");
+        assert_eq!(&reply, b"12345678");
+        // 目标关闭后，隧道搬运应把 EOF 传到客户端，连接任务随之结束。
+        let mut tail = [0u8; 1];
+        let read = timeout(Duration::from_secs(5), client.read(&mut tail))
+            .await
+            .expect("等待 EOF 超时")
+            .expect("读取 EOF 失败");
+        assert_eq!(read, 0, "目标断开后客户端应看到 EOF");
+        target_task.await.expect("目标任务应正常结束");
+        drop(client);
+        wait_for_tunnel_active(&supervisor, "disconnect-listener", 0).await;
+
+        wait_for_tunnel_traffic(&supervisor, "disconnect-listener", 4, 8).await;
+        wait_for_tunnel_traffic(&supervisor, "disconnect-dialer", 4, 8).await;
+        supervisor.reconcile().await;
+        for id in ["disconnect-listener", "disconnect-dialer"] {
+            let status = status_of(&supervisor, id);
+            assert_eq!(
+                status.traffic_in,
+                Some(4),
+                "{id} 目标断开后累计上行必须保留：{status:?}"
+            );
+            assert_eq!(
+                status.traffic_out,
+                Some(8),
+                "{id} 目标断开后累计下行必须保留：{status:?}"
+            );
+        }
+
+        // 再采样一次（没有新流量）也不能把累计值清零。
+        supervisor.reconcile().await;
+        for id in ["disconnect-listener", "disconnect-dialer"] {
+            let status = status_of(&supervisor, id);
+            assert_eq!(status.traffic_in, Some(4), "{id}: {status:?}");
+            assert_eq!(status.traffic_out, Some(8), "{id}: {status:?}");
+        }
+
+        supervisor.apply(&[]).await;
     }
 
     /// 4 跳：入口 → 中间 1 → 中间 2 → 出口，三段独立隧道全部跑通。

@@ -63,8 +63,10 @@ use std::collections::HashMap;
 use std::fmt;
 use std::io;
 use std::path::{Path, PathBuf};
+use std::pin::Pin;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
+use std::task::{Context as TaskContext, Poll};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use anyhow::{anyhow, bail, Context, Result};
@@ -74,7 +76,7 @@ use rustls::pki_types::{
     ServerName,
 };
 use rustls::{ClientConfig, RootCertStore, ServerConfig};
-use tokio::io::{AsyncRead, AsyncReadExt, AsyncWriteExt};
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadBuf};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::time::timeout;
 use tokio_rustls::{TlsAcceptor, TlsConnector};
@@ -243,6 +245,14 @@ pub struct TunnelStats {
     pub rejected: u64,
     /// 累计因目标不在白名单被拒绝的连接数。
     pub denied: u64,
+    /// 累计上行字节（客户端 → 目标），只统计 TCP 数据面 payload。
+    ///
+    /// 每跳端点各计各的：入口 Dialer 在客户端 TCP 侧计数，出口/中间跳
+    /// Listener 在到目标（或下一跳）的搬运侧计数。UDP/QUIC 中继的数据报
+    /// 不走 TCP 搬运路径，因此**不计入**这里（仍由 QUIC 自己的计数器观测）。
+    pub uplink: u64,
+    /// 累计下行字节（目标 → 客户端），只统计 TCP 数据面 payload。
+    pub downlink: u64,
 }
 
 /// 无锁读取 [`TunnelStats`] 的句柄；心跳线程只 clone 这个。
@@ -252,13 +262,128 @@ pub struct TunnelStatsHandle {
 }
 
 impl TunnelStatsHandle {
+    /// 新建一个独立的计数句柄。
+    ///
+    /// Dialer 端点没有 [`TunnelServer`]，但心跳同样要上报它的累计字节；
+    /// 每个端点必须各自持有一份，避免多条规则串账。
+    pub(crate) fn new() -> Self {
+        Self {
+            metrics: Arc::new(Metrics::default()),
+        }
+    }
+
     pub fn snapshot(&self) -> TunnelStats {
         TunnelStats {
             active: self.metrics.active.load(Ordering::Acquire),
             total: self.metrics.total.load(Ordering::Relaxed),
             rejected: self.metrics.rejected.load(Ordering::Relaxed),
             denied: self.metrics.denied.load(Ordering::Relaxed),
+            uplink: self.metrics.uplink.load(Ordering::Relaxed),
+            downlink: self.metrics.downlink.load(Ordering::Relaxed),
         }
+    }
+
+    /// 数据面搬运的字节累加；只允许隧道数据面调用。
+    fn add_uplink(&self, bytes: u64) {
+        if bytes > 0 {
+            self.metrics.uplink.fetch_add(bytes, Ordering::Relaxed);
+        }
+    }
+
+    fn add_downlink(&self, bytes: u64) {
+        if bytes > 0 {
+            self.metrics.downlink.fetch_add(bytes, Ordering::Relaxed);
+        }
+    }
+}
+
+impl Default for TunnelStatsHandle {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+/// 把一条字节流的读写映射到端点的累计字节计数器。
+///
+/// 为什么包住流的一端、而不是等 `copy_bidirectional` 返回后读返回值：
+///
+/// * 长连接在仍然存活时就能被心跳采样，不必等连接关闭；
+/// * 上层 `select!` 因 CLOSE 帧提前取消 copy 时，已经搬运的字节不会丢；
+/// * 目标断开后计数器仍保留，下一次心跳继续上报累计值。
+///
+/// `read_is_uplink` 决定“从 inner 读到”的方向：入口 Dialer 包住客户端 TCP
+/// （读=上行），出口 Listener 包住目标 TCP / 中间跳包住下一跳帧流（读=下行）。
+pub(crate) struct CountingStream<S> {
+    inner: S,
+    stats: TunnelStatsHandle,
+    read_is_uplink: bool,
+}
+
+impl<S> CountingStream<S> {
+    pub(crate) fn new(inner: S, stats: TunnelStatsHandle, read_is_uplink: bool) -> Self {
+        Self {
+            inner,
+            stats,
+            read_is_uplink,
+        }
+    }
+
+    fn record_read(&self, bytes: u64) {
+        if self.read_is_uplink {
+            self.stats.add_uplink(bytes);
+        } else {
+            self.stats.add_downlink(bytes);
+        }
+    }
+
+    fn record_write(&self, bytes: u64) {
+        if self.read_is_uplink {
+            self.stats.add_downlink(bytes);
+        } else {
+            self.stats.add_uplink(bytes);
+        }
+    }
+}
+
+impl<S: AsyncRead + Unpin> AsyncRead for CountingStream<S> {
+    fn poll_read(
+        self: Pin<&mut Self>,
+        cx: &mut TaskContext<'_>,
+        buf: &mut ReadBuf<'_>,
+    ) -> Poll<io::Result<()>> {
+        let this = self.get_mut();
+        let before = buf.filled().len();
+        let result = Pin::new(&mut this.inner).poll_read(cx, buf);
+        if let Poll::Ready(Ok(())) = &result {
+            let read = buf.filled().len().saturating_sub(before);
+            this.record_read(read as u64);
+        }
+        result
+    }
+}
+
+impl<S: AsyncWrite + Unpin> AsyncWrite for CountingStream<S> {
+    fn poll_write(
+        self: Pin<&mut Self>,
+        cx: &mut TaskContext<'_>,
+        buf: &[u8],
+    ) -> Poll<io::Result<usize>> {
+        let this = self.get_mut();
+        let result = Pin::new(&mut this.inner).poll_write(cx, buf);
+        if let Poll::Ready(Ok(written)) = &result {
+            this.record_write(*written as u64);
+        }
+        result
+    }
+
+    fn poll_flush(self: Pin<&mut Self>, cx: &mut TaskContext<'_>) -> Poll<io::Result<()>> {
+        let this = self.get_mut();
+        Pin::new(&mut this.inner).poll_flush(cx)
+    }
+
+    fn poll_shutdown(self: Pin<&mut Self>, cx: &mut TaskContext<'_>) -> Poll<io::Result<()>> {
+        let this = self.get_mut();
+        Pin::new(&mut this.inner).poll_shutdown(cx)
     }
 }
 
@@ -268,6 +393,10 @@ struct Metrics {
     total: AtomicU64,
     rejected: AtomicU64,
     denied: AtomicU64,
+    /// 客户端 → 目标累计字节（TCP payload）。
+    uplink: AtomicU64,
+    /// 目标 → 客户端累计字节（TCP payload）。
+    downlink: AtomicU64,
     /// 上次打「连接数超限」warn 的时间；30s 内只打一次，避免刷爆日志。
     last_reject_warn: Mutex<Option<Instant>>,
     /// 上次打「目标不在白名单」warn 的时间；同样 30s 节流。
@@ -728,7 +857,7 @@ impl TunnelServer {
                 target = ?downstream.target,
                 "中间跳已连上下一跳，开始帧层搬运 / middle hop connected to the next hop, relaying frames"
             );
-            return relay_frames(stream, connection, initial, peer).await;
+            return relay_frames(stream, connection, initial, peer, self.stats_handle()).await;
         }
 
         let upstream = match connect_target(&target).await {
@@ -740,7 +869,7 @@ impl TunnelServer {
             }
         };
 
-        forward(stream, upstream, initial, peer).await
+        forward(stream, upstream, initial, peer, self.stats_handle()).await
     }
 
     /// 只做 TLS 握手；证书未加载时给出可读错误（fail closed，不回退明文）。
@@ -833,10 +962,13 @@ async fn reject_handshake(
 /// 「客户端显式 CLOSE」：那是立即断开，不能等目标方向自然 EOF。
 async fn forward(
     stream: BoxedStream,
-    mut upstream: TcpStream,
+    upstream: TcpStream,
     initial: Vec<u8>,
     peer: std::net::SocketAddr,
+    stats: TunnelStatsHandle,
 ) -> Result<()> {
+    // 包住目标侧：从目标读到 = 下行，写到目标 = 上行。
+    let mut upstream = CountingStream::new(upstream, stats, false);
     if !initial.is_empty() {
         upstream.write_all(&initial).await?;
     }
@@ -864,7 +996,7 @@ async fn forward(
         }
         result = &mut copy => {
             match result {
-                Ok((client_to_target, target_to_client)) => {
+                Ok((target_to_client, client_to_target)) => {
                     tracing::debug!(
                         peer = %peer,
                         client_to_target,
@@ -901,17 +1033,19 @@ async fn relay_frames(
     outbound: TunnelConnection,
     initial: Vec<u8>,
     peer: std::net::SocketAddr,
+    stats: TunnelStatsHandle,
 ) -> Result<()> {
     let mut inbound = FrameIo::new(inbound);
-    let mut outbound = outbound.into_frame_io();
-    if !initial.is_empty() {
-        outbound.write_all(&initial).await?;
-    }
-
+    let outbound = outbound.into_frame_io();
     let inbound_close = inbound.close_notify();
     let inbound_closed = inbound.saw_close();
     let outbound_close = outbound.close_notify();
     let outbound_closed = outbound.saw_close();
+    // 包住下一跳帧流：从下一跳读到 = 下行，写到下一跳 = 上行。
+    let mut outbound = CountingStream::new(outbound, stats, false);
+    if !initial.is_empty() {
+        outbound.write_all(&initial).await?;
+    }
     let copy = tokio::io::copy_bidirectional_with_sizes(
         &mut inbound,
         &mut outbound,
@@ -2083,6 +2217,21 @@ mod tests {
         for message in &messages {
             tunnel.send_data(message).await.expect("发送数据帧");
             assert_eq!(&recv_exact(&mut tunnel, message.len()).await, message);
+        }
+
+        // 服务端统计的累计字节必须等于业务 payload 之和（PING 不属于数据面）。
+        let expected: u64 = messages.iter().map(|message| message.len() as u64).sum();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            let snapshot = harness.stats.snapshot();
+            if snapshot.uplink == expected && snapshot.downlink == expected {
+                break;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "等待隧道字节计数超时：{snapshot:?}，期望各 {expected}"
+            );
+            tokio::time::sleep(Duration::from_millis(10)).await;
         }
 
         assert_eq!(harness.stats.snapshot().total, 1);

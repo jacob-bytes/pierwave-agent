@@ -20,6 +20,7 @@ use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::pin::Pin;
 use std::process::Stdio;
+use std::time::{Duration, Instant};
 
 use anyhow::{anyhow, bail, Context, Result};
 use pierwave_common::release::{is_newer, verify_asset, verify_manifest};
@@ -176,8 +177,91 @@ pub struct UpgradeContext {
 }
 
 /// 纯逻辑：目标版本比当前新才升级。
+///
+/// 比较走 [`pierwave_common::release::is_newer`]：先去掉可选的 `v` 前缀，再按
+/// `.`/`-`/`+` 切段逐段比较数字（`0.10.0` 比 `0.9.9` 新，缺的段按 0 补）。
+/// 因此同一目标版本重复下发是幂等 Noop，不会触发下载；只有严格更新的版本
+/// 才会真正升级。非数字段按 0 处理，所以正式版与预发布后缀不会被当成新版本。
 pub fn should_upgrade(plan_version: &str, current_version: &str) -> bool {
     is_newer(plan_version, current_version)
+}
+
+/// 升级失败后的首次重试间隔。
+pub const FIRST_RETRY_DELAY_SECS: u64 = 30;
+/// 升级连续失败后的重试间隔上限（直到成功或目标版本变化）。
+pub const RETRY_DELAY_SECS: u64 = 300;
+
+/// 同一目标版本的升级重试状态。
+///
+/// 失败一次后先等 30 秒再试，之后每次失败等 5 分钟；目标版本变化（或升级
+/// 成功）会清掉旧状态。这里只做时间决策，不发起任何 IO，便于单测。
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct UpgradeRetry {
+    target: Option<String>,
+    failures: u32,
+    next_attempt_at: Option<Instant>,
+    succeeded_target: Option<String>,
+}
+
+impl UpgradeRetry {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// 记住当前目标版本；目标变了就重置退避与成功标记。
+    fn observe(&mut self, target: &str) {
+        if self.target.as_deref() != Some(target) {
+            self.target = Some(target.to_string());
+            self.failures = 0;
+            self.next_attempt_at = None;
+            self.succeeded_target = None;
+        }
+    }
+
+    /// 当前时间是否应该对 `target` 发起（或重试）一次升级。
+    pub fn is_due(&mut self, target: &str, now: Instant) -> bool {
+        self.observe(target);
+        if self.succeeded_target.as_deref() == Some(target) {
+            return false;
+        }
+        self.next_attempt_at.is_none_or(|at| now >= at)
+    }
+
+    /// 该目标的成功标记是否已经存在（同一版本成功过就绝不再下载）。
+    pub fn is_succeeded(&self, target: &str) -> bool {
+        self.succeeded_target.as_deref() == Some(target)
+    }
+
+    /// 记录一次失败，返回下一次允许尝试的最早时间。
+    pub fn on_failure(&mut self, target: &str, now: Instant) -> Instant {
+        self.observe(target);
+        self.failures = self.failures.saturating_add(1);
+        let delay = if self.failures <= 1 {
+            FIRST_RETRY_DELAY_SECS
+        } else {
+            RETRY_DELAY_SECS
+        };
+        let next = now + Duration::from_secs(delay);
+        self.next_attempt_at = Some(next);
+        next
+    }
+
+    /// 记录升级成功（或目标不新于当前版本的 Noop）：同一版本不再重试。
+    pub fn on_success(&mut self, target: &str) {
+        self.observe(target);
+        self.succeeded_target = Some(target.to_string());
+        self.next_attempt_at = None;
+    }
+
+    /// 下一次允许尝试的时间；`None` = 没有等待窗口（立即可试）。
+    pub fn next_attempt_at(&self) -> Option<Instant> {
+        self.next_attempt_at
+    }
+
+    /// 目标版本变化 / 计划被撤销时清空全部状态。
+    pub fn reset(&mut self) {
+        *self = Self::default();
+    }
 }
 
 /// 纯逻辑：ok 标记不存在时才回滚。
@@ -305,6 +389,7 @@ pub async fn run<D: Downloader + ?Sized>(
                     &helper_path,
                     &ok_marker,
                     &backup_path,
+                    &ctx.current_exe,
                     &ctx.restart_command,
                 )?;
                 Ok(())
@@ -487,6 +572,7 @@ fn register_watchdog(
     helper: &Path,
     ok_marker: &Path,
     backup: &Path,
+    live: &Path,
     restart_command: &str,
 ) -> Result<bool> {
     if wd.program.trim().is_empty() {
@@ -500,6 +586,7 @@ fn register_watchdog(
         .arg(helper)
         .arg(ok_marker)
         .arg(backup)
+        .arg(live)
         .arg(restart_command)
         .output()
         .with_context(|| format!("无法执行 `{}`", wd.program))?;
@@ -1161,6 +1248,67 @@ mod tests {
     }
 
     #[test]
+    fn should_upgrade_compares_versions_numerically_and_is_idempotent() {
+        assert!(should_upgrade("v0.6.0", "0.5.0"));
+        assert!(
+            should_upgrade("0.10.0", "0.9.9"),
+            "必须按数字段比较，不是字符串比较"
+        );
+        assert!(!should_upgrade("0.6.0", "0.6.0"), "同版本必须 Noop");
+        assert!(
+            !should_upgrade("v0.6.0", "0.6.0"),
+            "带 v 前缀的同一版本也必须 Noop"
+        );
+        assert!(!should_upgrade("0.5.9", "0.6.0"), "降级永远不是升级");
+        assert!(
+            !should_upgrade("0.6.0-rc1", "0.6.0"),
+            "非数字后缀按 0 处理，不算更新"
+        );
+        assert!(should_upgrade("1.0.0", "0.99.99"));
+    }
+
+    #[test]
+    fn upgrade_retry_backs_off_until_success_or_target_change() {
+        let t0 = Instant::now();
+        let mut retry = UpgradeRetry::new();
+
+        assert!(retry.is_due("0.6.0", t0), "首次应立即尝试");
+        let next = retry.on_failure("0.6.0", t0);
+        assert_eq!(next, t0 + Duration::from_secs(FIRST_RETRY_DELAY_SECS));
+        assert!(
+            !retry.is_due("0.6.0", t0 + Duration::from_secs(29)),
+            "同版本失败后 30 秒内不能重试"
+        );
+        assert!(
+            retry.is_due("0.6.0", t0 + Duration::from_secs(30)),
+            "到 30 秒必须允许重试"
+        );
+
+        let second = retry.on_failure("0.6.0", t0 + Duration::from_secs(30));
+        assert_eq!(
+            second,
+            t0 + Duration::from_secs(30) + Duration::from_secs(RETRY_DELAY_SECS),
+            "连续失败后改为 5 分钟重试"
+        );
+        assert!(!retry.is_due("0.6.0", t0 + Duration::from_secs(329)));
+        assert!(retry.is_due("0.6.0", t0 + Duration::from_secs(330)));
+
+        // 目标版本变化：重置退避，新版本立即可试。
+        assert!(retry.is_due("0.6.1", t0 + Duration::from_secs(330)));
+        assert!(!retry.is_succeeded("0.6.1"));
+
+        // 成功之后同一目标版本不再重复尝试。
+        retry.on_success("0.6.1");
+        assert!(!retry.is_due("0.6.1", t0 + Duration::from_secs(10_000)));
+        assert!(retry.is_succeeded("0.6.1"));
+
+        // 再换到更新版本仍然会重新尝试。
+        assert!(retry.is_due("0.6.2", t0 + Duration::from_secs(10_000)));
+        retry.reset();
+        assert!(retry.is_due("0.6.1", t0));
+    }
+
+    #[test]
     fn watchdog_rolls_back_when_ok_marker_is_missing() {
         let dir = TempDir::new();
         let live = dir.path().join("pierwave-agent");
@@ -1360,12 +1508,13 @@ mod tests {
             unit: DEFAULT_WATCHDOG_UNIT.into(),
             delay_secs: 120,
         };
-        let helper = rollback_helper(&dir.path().join("pierwave-agent"));
+        let live = dir.path().join("pierwave-agent");
+        let helper = rollback_helper(&live);
         let ok = dir.path().join(OK_MARKER_FILE);
         let backup = dir.path().join("pierwave-agent.bak");
 
         let restart = "systemctl restart pierwave-agent";
-        assert!(register_watchdog(&wd, &helper, &ok, &backup, restart).unwrap());
+        assert!(register_watchdog(&wd, &helper, &ok, &backup, &live, restart).unwrap());
         let args = std::fs::read_to_string(&args_file).unwrap();
         assert!(args.contains("--on-active=120"), "{args}");
         assert!(args.contains("--unit=pierwave-agent-rollback"), "{args}");
@@ -1377,7 +1526,85 @@ mod tests {
         assert!(args.contains(helper.to_str().unwrap()), "{args}");
         assert!(args.contains(ok.to_str().unwrap()), "{args}");
         assert!(args.contains(backup.to_str().unwrap()), "{args}");
+        assert!(args.contains(live.to_str().unwrap()), "{args}");
         assert!(args.contains(restart), "{args}");
+        // helper 必须按固定顺序收到 4 个参数：ok 标记、备份、线上二进制、重启命令。
+        let lines: Vec<&str> = args.lines().collect();
+        let expected = [
+            "/bin/sh",
+            helper.to_str().unwrap(),
+            ok.to_str().unwrap(),
+            backup.to_str().unwrap(),
+            live.to_str().unwrap(),
+            restart,
+        ];
+        assert_eq!(&lines[lines.len() - 6..], expected.as_slice());
+    }
+
+    /// 看门狗注册后真正执行 helper：缺少线上二进制参数时，坏二进制不会被换回，
+    /// 还会在当前目录生成名为 `systemctl restart pierwave-agent` 的文件。
+    #[cfg(unix)]
+    #[test]
+    fn watchdog_helper_restores_live_binary_and_never_creates_restart_command_file() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = TempDir::new();
+        let live = dir.path().join("pierwave-agent");
+        let backup = with_suffix(&live, BACKUP_SUFFIX);
+        let helper = rollback_helper(&live);
+        let ok = dir.path().join(OK_MARKER_FILE);
+        std::fs::write(&live, b"new-agent").unwrap();
+        std::fs::write(&backup, b"old-agent").unwrap();
+        write_helper(&helper).unwrap();
+
+        let fake_bin = dir.path().join("bin");
+        std::fs::create_dir_all(&fake_bin).unwrap();
+        let restart_marker = dir.path().join("restart-called.txt");
+        let fake_systemctl = fake_bin.join("systemctl");
+        std::fs::write(
+            &fake_systemctl,
+            format!(
+                "#!/bin/sh\nprintf '%s\\n' \"$*\" >> '{}'\n",
+                restart_marker.display()
+            ),
+        )
+        .unwrap();
+        std::fs::set_permissions(&fake_systemctl, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let script = dir.path().join("fake-systemd-run");
+        std::fs::write(
+            &script,
+            format!(
+                "#!/bin/sh\ncd '{}' || exit 1\nexport PATH='{}':\"$PATH\"\nwhile [ \"$#\" -gt 0 ] && [ \"$1\" != /bin/sh ]; do shift; done\n[ \"$#\" -gt 0 ] || exit 2\nshift\nexec /bin/sh \"$@\"\n",
+                dir.path().display(),
+                fake_bin.display()
+            ),
+        )
+        .unwrap();
+        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let wd = WatchdogConfig {
+            program: script.display().to_string(),
+            unit: DEFAULT_WATCHDOG_UNIT.into(),
+            delay_secs: 120,
+        };
+        let restart = "systemctl restart pierwave-agent";
+        assert!(register_watchdog(&wd, &helper, &ok, &backup, &live, restart).unwrap());
+
+        assert_eq!(
+            read(&live),
+            b"old-agent",
+            "看门狗必须按第 3 个参数（线上二进制）还原，而不是把旧二进制写到别处"
+        );
+        assert!(
+            !dir.path().join("systemctl restart pierwave-agent").exists(),
+            "不能把重启命令当成线上路径，生成名为 `systemctl restart pierwave-agent` 的文件"
+        );
+        let called = std::fs::read_to_string(&restart_marker).unwrap_or_default();
+        assert!(
+            called.contains("restart pierwave-agent"),
+            "还原后应执行重启命令：{called:?}"
+        );
     }
 
     /// 看门狗脚本必须真的能把备份换回去，且不会误伤已确认的版本。

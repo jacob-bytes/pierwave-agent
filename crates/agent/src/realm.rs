@@ -22,12 +22,14 @@
 use std::collections::{HashMap, HashSet};
 use std::fmt::Write as _;
 use std::io;
+use std::net::IpAddr;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime};
 
 use pierwave_proto::{DesiredForward, ForwardEngine, ForwardStatus, ForwardStrategy, TargetProbe};
+use serde::{Deserialize, Serialize};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::oneshot;
 use tokio::task::JoinHandle;
@@ -70,6 +72,21 @@ pub const NOT_INSTALLED: &str = "realm 未安装";
 /// 进程活着但端口还没绑上时的原因：最常见的是 realm 正在启动，
 /// 或某个 endpoint 绑定失败（例如端口被别的程序抢走）。
 pub const NOT_LISTENING: &str = "realm 未监听端口";
+
+/// 独立 nftables 计数脚本的文件名（落在 state_dir 下，便于排障）。
+const TRAFFIC_SCRIPT_FILE_NAME: &str = "realm-traffic.nft";
+
+/// 计数结转状态（按 rule id 的绝对累计值 + 当前 generation 表名）。
+///
+/// 进程重启 / 表重建后靠它把旧表里已经读到的计数续上，避免主控看到计数器
+/// 回退；只有成功读过计数才会写，文件权限与 realm 配置一致（0600）。
+const TRAFFIC_STATE_FILE_NAME: &str = "realm-traffic.json";
+
+/// 计数规则 `comment` 的前缀；后跟 rule id 的稳定哈希，用来按规则身份对账。
+const REALM_RULE_TAG_PREFIX: &str = "realm-";
+
+/// nft 失败后的重试间隔：不要每个 15s 心跳都 spawn 失败一次。
+const TRAFFIC_RETRY_INTERVAL: Duration = Duration::from_secs(60);
 
 /// `realm --version` 的探测超时。
 ///
@@ -153,6 +170,9 @@ struct RealmStatusState {
     statuses: Vec<ForwardStatus>,
     /// 规则 id → 最近一轮目标探测结果；明文规则是 TCP 计时，加密规则是 TLS 握手。
     probes: HashMap<String, ProbeHealth>,
+    /// 规则 id → (上行字节, 下行字节)。来自独立的 nftables 端口计数器；
+    /// `None`/缺条目都表示没有数据源，绝不写成 0。
+    traffic: HashMap<String, (Option<u64>, Option<u64>)>,
 }
 
 /// 一条规则最近一轮目标探测的结果。
@@ -182,6 +202,10 @@ impl RealmStatusHandle {
                     status.target_error = health.error.clone();
                     status.targets = health.targets.clone();
                 }
+                if let Some((inbound, outbound)) = state.traffic.get(&status.id) {
+                    status.traffic_in = *inbound;
+                    status.traffic_out = *outbound;
+                }
                 status
             })
             .collect()
@@ -196,6 +220,32 @@ impl RealmStatusHandle {
         state.statuses = statuses;
         // 已经不在期望态里的规则不能留下探针缓存。
         state.probes.retain(|id, _| ids.contains(id));
+        // 刷新监听/目标状态不等于计数表重建：仍在期望态里的规则保留已读到的
+        // 累计值，直到计数表重建成功并写入新值（不允许出现「先清零再重建」）。
+        state.traffic.retain(|id, _| ids.contains(id));
+    }
+
+    /// 写入一条规则的不可用状态：清掉目标探测与流量缓存。
+    ///
+    /// 只覆盖 `statuses` 不够：探针任务在进程刚退出时可能已经留下上一轮的
+    /// `target_ok=true`，快照会把「不可用」覆盖成「可达」。这里把两份缓存
+    /// 都清掉，保证主控看到的是真实的不可用状态。
+    fn store_inactive(&self, statuses: Vec<ForwardStatus>) {
+        let mut state = self
+            .inner
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        state.statuses = statuses;
+        state.probes.clear();
+        state.traffic.clear();
+    }
+
+    fn store_traffic(&self, traffic: HashMap<String, (Option<u64>, Option<u64>)>) {
+        let mut state = self
+            .inner
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        state.traffic = traffic;
     }
 
     /// 写一条规则的目标探测结果。
@@ -229,7 +279,9 @@ impl RealmStatusHandle {
                 id: id.clone(),
                 listening: false,
                 error: reason.clone(),
-                target_ok: None,
+                // 进程没了，目标当然不可达：显式 false 让主控累计
+                // `target_fail_count` 并判降级，而不是把未知当健康。
+                target_ok: Some(false),
                 target_error: None,
                 targets: Vec::new(),
                 traffic_in: None,
@@ -238,7 +290,484 @@ impl RealmStatusHandle {
                 probe_failures: None,
             })
             .collect();
-        self.store(statuses);
+        self.store_inactive(statuses);
+    }
+}
+
+/// realm 流量统计：用独立的 nftables generation 表按规则身份累计 input/output 字节。
+///
+/// 为什么是 nftables 计数器而不是在 Agent 前面做计数代理：
+///
+/// * realm 的配置模型要求同一个 `listen` 同时承载 TCP 与 UDP，还要保留它
+///   自己的 TLS/transport 语义；在前面再套一层用户态代理就得同时接管
+///   TCP/UDP、TLS 透传、会话回收，改动面和故障面都大得多；
+/// * Agent 已经依赖 nftables（并已有能力探测/失败语义），这里复用同一套
+///   `nft` 调用与权限前提，把 realm 的监听端口单独放进自有表：input 链按
+///   `dport` 计客户端→realm，output 链按 `sport` 计 realm→客户端。
+///
+/// 口径与边界：
+///
+/// * 每条计数规则都带 `comment "realm-<rule id 的稳定哈希>"`，读取时只按这个
+///   标签归属到规则，不按端口归属：同端口删 A 建 B 不会继承 A 的累计值；
+///   同一 rule id 改端口则按 id 结转旧累计值。
+/// * 表名是 `inet pierwave_realm_g<hash>_<uuid>`（`hash` 来自完整计数规则），
+///   每次重建都用新表名。规则变化时先读旧表 counters，再把「创建新表 +
+///   删除已确认存在的旧表」放进同一个 `nft -f` 事务：不依赖 `table_exists`
+///   预判，误判也不会向旧表重复追加规则或让计数翻倍，旧计数由 Agent 按 rule
+///   id 结转，不会先丢再读。
+/// * 读到的绝对累计值按 rule id 持久化在 state_dir；Agent 重启后继续沿用，
+///   规则被删除后该 id 的结转一起丢弃，重新创建同一 id 从 0 开始。
+/// * 需要 `nft` 可执行且进程有 `CAP_NET_ADMIN`（通常 root）；没有 nft / 无
+///   权限 / 表下发失败时，从未读过计数则保持 `null`，读过则保留最后一次上报
+///   值，绝不编造；失败 60 秒后重试。
+/// * 计的是 IP 层字节（含协议头与重传）；对外上报的累计值在表重建后继续
+///   单调递增，主控仍按 `current - last` 差分（与 nftables 引擎同口径）。
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+struct RealmTrafficTotals {
+    #[serde(default)]
+    inbound: u64,
+    #[serde(default)]
+    outbound: u64,
+}
+
+impl RealmTrafficTotals {
+    fn saturating_add(self, other: Self) -> Self {
+        Self {
+            inbound: self.inbound.saturating_add(other.inbound),
+            outbound: self.outbound.saturating_add(other.outbound),
+        }
+    }
+}
+
+#[derive(Debug, Default, Serialize, Deserialize)]
+struct PersistedRealmTraffic {
+    #[serde(default)]
+    table: Option<String>,
+    #[serde(default)]
+    hash: Option<u64>,
+    #[serde(default)]
+    carried: HashMap<String, RealmTrafficTotals>,
+    #[serde(default)]
+    totals: HashMap<String, RealmTrafficTotals>,
+}
+
+fn load_persisted_traffic(path: &Path) -> PersistedRealmTraffic {
+    std::fs::read_to_string(path)
+        .ok()
+        .and_then(|raw| serde_json::from_str(&raw).ok())
+        .unwrap_or_default()
+}
+
+fn traffic_status_map(
+    totals: &HashMap<String, RealmTrafficTotals>,
+) -> HashMap<String, (Option<u64>, Option<u64>)> {
+    totals
+        .iter()
+        .map(|(id, total)| (id.clone(), (Some(total.inbound), Some(total.outbound))))
+        .collect()
+}
+
+struct RealmTrafficNft {
+    /// `None` = 未配置（测试默认），不碰 nft。
+    bin: Option<PathBuf>,
+    script_path: PathBuf,
+    state_path: PathBuf,
+    /// 当前表对应的规则集合哈希；`None` = 当前没有由本进程建立的表。
+    installed_hash: Option<u64>,
+    table_ready: bool,
+    active_table: Option<String>,
+    /// 每条规则在当前表之前已经读到的绝对累计值（表重建时结转）。
+    carried: HashMap<String, RealmTrafficTotals>,
+    /// 最近一次成功上报给主控的绝对累计值（按 rule id）。
+    reported: HashMap<String, RealmTrafficTotals>,
+    retry_after: Option<Instant>,
+    /// 上一次尝试的规则哈希：规则没变时遵守 retry_after，规则变了立刻重试。
+    last_attempt_hash: Option<u64>,
+    last_error: Option<String>,
+    /// 启动后是否已经尝试清理过遗留表（无规则时也只清一次，避免空转）。
+    cleanup_attempted: bool,
+}
+
+impl RealmTrafficNft {
+    fn new(state_dir: &Path) -> Self {
+        let state_path = state_dir.join(TRAFFIC_STATE_FILE_NAME);
+        let persisted = load_persisted_traffic(&state_path);
+        Self {
+            bin: None,
+            script_path: state_dir.join(TRAFFIC_SCRIPT_FILE_NAME),
+            state_path,
+            installed_hash: persisted.hash,
+            table_ready: persisted.hash.is_some() && persisted.table.is_some(),
+            active_table: persisted.table,
+            carried: persisted.carried,
+            reported: persisted.totals,
+            retry_after: None,
+            last_attempt_hash: None,
+            last_error: None,
+            cleanup_attempted: false,
+        }
+    }
+
+    fn set_bin(&mut self, bin: PathBuf) {
+        self.bin = Some(bin);
+        // 换 nft 路径后重试/错误缓存作废；已持久化的表与计数保留，下一轮
+        // reconcile 会先验证/读取它，读不到再用唯一新表重建。
+        self.retry_after = None;
+        self.last_attempt_hash = None;
+        self.last_error = None;
+        self.cleanup_attempted = false;
+    }
+
+    fn log_failure_once(&mut self, reason: String) {
+        if self.last_error.as_deref() != Some(reason.as_str()) {
+            tracing::warn!(
+                bin = ?self.bin.as_ref().map(|path| path.display().to_string()),
+                %reason,
+                "realm 流量统计不可用，保留最后一次计数或保持 null / realm traffic accounting unavailable; keeping the last known counters or null"
+            );
+            self.last_error = Some(reason);
+        }
+    }
+
+    fn mark_failure(&mut self, reason: String, hash: u64) {
+        self.retry_after = Some(Instant::now() + TRAFFIC_RETRY_INTERVAL);
+        self.last_attempt_hash = Some(hash);
+        self.log_failure_once(reason);
+    }
+
+    fn persist(&self) {
+        let state = PersistedRealmTraffic {
+            table: self.active_table.clone(),
+            hash: self.installed_hash,
+            carried: self.carried.clone(),
+            totals: self.reported.clone(),
+        };
+        let content = match serde_json::to_string_pretty(&state) {
+            Ok(content) => content,
+            Err(error) => {
+                tracing::warn!(%error, "序列化 realm 流量状态失败");
+                return;
+            }
+        };
+        if let Err(error) = write_config_atomic(&self.state_path, &content) {
+            tracing::warn!(
+                path = %self.state_path.display(),
+                %error,
+                "写入 realm 流量状态失败 / failed to persist realm traffic state"
+            );
+        }
+    }
+
+    fn clear_persisted(&self) {
+        if let Err(error) = std::fs::remove_file(&self.state_path) {
+            if error.kind() != io::ErrorKind::NotFound {
+                tracing::debug!(
+                    path = %self.state_path.display(),
+                    %error,
+                    "删除 realm 流量状态文件失败"
+                );
+            }
+        }
+    }
+
+    /// 读取并上报当前计数表。读/解析失败保持上一次上报值，不先清零。
+    async fn refresh(
+        &mut self,
+        bin: &Path,
+        table: &str,
+        rules: &[DesiredForward],
+        status: &RealmStatusHandle,
+    ) -> Result<(), String> {
+        let raw =
+            crate::nftables::run_nft_capture(bin, &["-j", "list", "table", "inet", table]).await?;
+        let totals = realm_totals_from_raw(table, &raw, rules, &self.carried)?;
+        let changed = totals != self.reported;
+        self.reported = totals.clone();
+        if changed {
+            self.persist();
+        }
+        status.store_traffic(traffic_status_map(&totals));
+        Ok(())
+    }
+
+    /// 对齐计数表并刷新计数。无规则 / realm 未运行时由 [`Self::deactivate`] 清理。
+    async fn sync(
+        &mut self,
+        rules: &[DesiredForward],
+        bind_host: &str,
+        status: &RealmStatusHandle,
+    ) {
+        let Some(bin) = self.bin.clone() else {
+            return;
+        };
+        let body = render_realm_traffic_body(rules, bind_host);
+        let hash = config_hash(&body);
+
+        // 快路径：同一份规则、表已就绪，只读 counters。
+        if self.table_ready && self.installed_hash == Some(hash) {
+            if let Some(active) = self.active_table.clone() {
+                match self.refresh(&bin, &active, rules, status).await {
+                    Ok(()) => return,
+                    Err(error) => {
+                        tracing::debug!(bin = %bin.display(), %error, "读取 realm 流量计数器失败");
+                        // 表还能读出 JSON 说明只是解析/瞬时问题，不要为此
+                        // 每轮重建；读不到才进入重建路径（唯一表名 + 先读后删）。
+                        if probe_realm_table(&bin, &active).await.is_some() {
+                            return;
+                        }
+                        self.table_ready = false;
+                        self.installed_hash = None;
+                        self.retry_after = None;
+                    }
+                }
+            } else {
+                self.table_ready = false;
+                self.installed_hash = None;
+            }
+        }
+
+        if !crate::nftables::binary_available(&bin) {
+            self.mark_failure(format!("nft 不可用: {}", bin.display()), hash);
+            return;
+        }
+
+        let now = Instant::now();
+        if self.retry_after.is_some_and(|until| now < until) && self.last_attempt_hash == Some(hash)
+        {
+            // 新规则还没下发成功时旧表仍在计数：继续读旧表上报，别让退避
+            // 窗口里的流量停在旧快照上。
+            if self.table_ready {
+                if let Some(active) = self.active_table.clone() {
+                    let _ = self.refresh(&bin, &active, rules, status).await;
+                }
+            }
+            return;
+        }
+
+        // 1) 先找出并读取现存表：逐个用 `-j list table` 确认可读（不单凭
+        //    `list tables`，它偶发误报），把旧 counters 在删除前读出来。
+        let mut candidates: Vec<String> = list_realm_table_names(&bin).await.unwrap_or_default();
+        candidates.push(crate::nftables::REALM_TABLE.to_string());
+        if let Some(active) = &self.active_table {
+            candidates.push(active.clone());
+        }
+        candidates.sort();
+        candidates.dedup();
+
+        let mut confirmed: HashMap<String, String> = HashMap::new();
+        for name in candidates {
+            if let Some(raw) = probe_realm_table(&bin, &name).await {
+                confirmed.insert(name, raw);
+            }
+        }
+
+        let source = self
+            .active_table
+            .as_ref()
+            .filter(|name| confirmed.contains_key(*name))
+            .cloned()
+            .or_else(|| {
+                confirmed
+                    .contains_key(crate::nftables::REALM_TABLE)
+                    .then(|| crate::nftables::REALM_TABLE.to_string())
+            })
+            .or_else(|| {
+                confirmed
+                    .keys()
+                    .filter(|name| name.starts_with(crate::nftables::REALM_TABLE_PREFIX))
+                    .max()
+                    .cloned()
+            });
+
+        let old_totals = match source {
+            Some(name) => {
+                let raw = confirmed.get(&name).map(String::as_str).unwrap_or("");
+                let base = if self.active_table.as_deref() == Some(name.as_str()) {
+                    self.carried.clone()
+                } else if name == crate::nftables::REALM_TABLE {
+                    HashMap::new()
+                } else {
+                    // 状态里的 active 与实际存在的表不一致（例如刚换表后
+                    // 进程被杀）：last reported 就是这张新表的结转基线。
+                    self.reported.clone()
+                };
+                match realm_totals_from_raw(&name, raw, rules, &base) {
+                    Ok(totals) => totals,
+                    Err(error) => {
+                        // 旧表在但读不懂：宁可先不删，保留旧计数后再重试。
+                        self.mark_failure(
+                            format!("读取 realm 旧流量计数器失败（{}）：{error}", name),
+                            hash,
+                        );
+                        return;
+                    }
+                }
+            }
+            None => self.reported.clone(),
+        };
+
+        let desired_ids: HashSet<&str> = rules
+            .iter()
+            .filter(|rule| rule.engine == ForwardEngine::Realm)
+            .map(|rule| rule.id.as_str())
+            .collect();
+        let mut old_totals: HashMap<String, RealmTrafficTotals> = old_totals
+            .into_iter()
+            .filter(|(id, _)| desired_ids.contains(id.as_str()))
+            .collect();
+
+        // 先上报旧计数并落盘：即使紧接着的 nft 事务失败，也已保留/上报旧值。
+        self.reported = old_totals.clone();
+        status.store_traffic(traffic_status_map(&old_totals));
+        self.persist();
+
+        let mut new_carried: HashMap<String, RealmTrafficTotals> = HashMap::new();
+        for rule in rules
+            .iter()
+            .filter(|rule| rule.engine == ForwardEngine::Realm)
+        {
+            new_carried.insert(
+                rule.id.clone(),
+                old_totals.remove(&rule.id).unwrap_or_default(),
+            );
+        }
+
+        let table = realm_traffic_table_name(hash);
+        let script = render_realm_traffic_script(&table, &body);
+        let mut batch = script;
+        let mut removals: Vec<String> = confirmed.keys().cloned().collect();
+        removals.sort();
+        for name in removals {
+            let _ = writeln!(batch, "delete table inet {name}");
+        }
+        if let Err(error) = write_config_atomic(&self.script_path, &batch) {
+            self.mark_failure(format!("写入 realm 流量脚本失败：{error}"), hash);
+            return;
+        }
+        let script_arg = self.script_path.to_string_lossy().into_owned();
+        match crate::nftables::run_nft(&bin, &["-f", &script_arg]).await {
+            Ok(()) => {
+                self.carried = new_carried;
+                self.active_table = Some(table.clone());
+                self.installed_hash = Some(hash);
+                self.table_ready = true;
+                self.retry_after = None;
+                self.last_attempt_hash = Some(hash);
+                self.last_error = None;
+                self.persist();
+                tracing::info!(
+                    bin = %bin.display(),
+                    script = %self.script_path.display(),
+                    table = %table,
+                    endpoints = rules.len(),
+                    "realm 流量统计表已重建 / realm traffic counter table rebuilt"
+                );
+                if let Err(error) = self.refresh(&bin, &table, rules, status).await {
+                    tracing::debug!(bin = %bin.display(), %error, "读取新 realm 流量计数器失败");
+                }
+            }
+            Err(error) => {
+                self.mark_failure(error, hash);
+            }
+        }
+    }
+
+    /// 不可用 / 没有规则：清掉累计值并删除自建表（含 legacy 与所有 generation 表）。
+    async fn deactivate(&mut self, status: &RealmStatusHandle) {
+        status.store_traffic(HashMap::new());
+        let had_table = self.installed_hash.is_some()
+            || self.table_ready
+            || self.active_table.is_some()
+            || !self.carried.is_empty()
+            || !self.reported.is_empty();
+        let first_cleanup = !self.cleanup_attempted;
+        self.cleanup_attempted = true;
+        self.installed_hash = None;
+        self.table_ready = false;
+        self.active_table = None;
+        self.carried.clear();
+        self.reported.clear();
+        self.retry_after = None;
+        self.last_attempt_hash = None;
+        self.last_error = None;
+        self.clear_persisted();
+        let Some(bin) = self.bin.clone() else {
+            return;
+        };
+        if !(had_table || first_cleanup) {
+            return;
+        }
+        if !crate::nftables::binary_available(&bin) {
+            return;
+        }
+        match list_realm_table_names(&bin).await {
+            Ok(names) => {
+                for name in names {
+                    if let Err(error) =
+                        crate::nftables::run_nft(&bin, &["delete", "table", "inet", &name]).await
+                    {
+                        // 表本来就不存在也会到这里，属于正常情况。
+                        tracing::debug!(
+                            bin = %bin.display(),
+                            table = %name,
+                            %error,
+                            "删除 realm 流量统计表结束（可能本来不存在）"
+                        );
+                    }
+                }
+            }
+            Err(error) => {
+                tracing::debug!(bin = %bin.display(), %error, "列出 realm 流量统计表失败");
+                let _ = crate::nftables::run_nft(
+                    &bin,
+                    &["delete", "table", "inet", crate::nftables::REALM_TABLE],
+                )
+                .await;
+            }
+        }
+    }
+}
+
+/// 列出内核里属于 realm 计数的表（legacy 固定表 + generation 表）。
+async fn list_realm_table_names(bin: &Path) -> Result<Vec<String>, String> {
+    let output = crate::nftables::run_nft_capture(bin, &["list", "tables"]).await?;
+    let mut names = Vec::new();
+    for line in output.lines() {
+        let Some(name) = line.trim().strip_prefix("table inet ") else {
+            continue;
+        };
+        let name = name.trim();
+        if name == crate::nftables::REALM_TABLE
+            || name.starts_with(crate::nftables::REALM_TABLE_PREFIX)
+        {
+            names.push(name.to_string());
+        }
+    }
+    names.sort();
+    names.dedup();
+    Ok(names)
+}
+
+/// 读一张表的原始 JSON；`Some` 表示这张表真实存在且可读。
+async fn probe_realm_table(bin: &Path, table: &str) -> Option<String> {
+    crate::nftables::run_nft_capture(bin, &["-j", "list", "table", "inet", table])
+        .await
+        .ok()
+}
+
+/// 按表格式解析并映射到规则累计值；没有计数器时返回空表。
+fn realm_totals_from_raw(
+    table: &str,
+    raw: &str,
+    rules: &[DesiredForward],
+    base: &HashMap<String, RealmTrafficTotals>,
+) -> Result<HashMap<String, RealmTrafficTotals>, String> {
+    if table == crate::nftables::REALM_TABLE {
+        let counters = parse_realm_counters(raw)?;
+        Ok(realm_legacy_traffic_totals(rules, &counters))
+    } else {
+        let counters = parse_realm_rule_counters(raw)?;
+        Ok(realm_traffic_totals(rules, &counters, base))
     }
 }
 
@@ -326,6 +855,8 @@ pub struct RealmSupervisor {
     /// 目标探针：明文规则做 TCP 计时，带 `remote_transport` 的规则做 TLS 握手。
     /// 只观测，不影响转发。
     probe: Option<RunningProbe>,
+    /// 可选的 nftables 端口计数器；没有配置 nft 或没有权限时保持 null。
+    nft_traffic: RealmTrafficNft,
     status: RealmStatusHandle,
 }
 
@@ -341,9 +872,10 @@ impl RealmSupervisor {
         } else {
             bind_host
         };
+        let state_dir = state_dir.into();
         Self {
             bin: bin.into(),
-            config_path: state_dir.into().join(CONFIG_FILE_NAME),
+            config_path: state_dir.join(CONFIG_FILE_NAME),
             bind_host,
             log_level: "warn".to_string(),
             rules: Vec::new(),
@@ -352,8 +884,17 @@ impl RealmSupervisor {
             content_hash: None,
             process: None,
             probe: None,
+            nft_traffic: RealmTrafficNft::new(&state_dir),
             status: RealmStatusHandle::default(),
         }
+    }
+
+    /// 配置 `nft` 路径以启用 realm 端口流量统计。
+    ///
+    /// 不调用时保持关闭（`traffic_in/out = null`）；生产在 `ForwardEngines::new`
+    /// 里注入 `Config::nft_bin`，测试默认不碰宿主机 nft。
+    pub fn set_nft_bin(&mut self, bin: impl Into<PathBuf>) {
+        self.nft_traffic.set_bin(bin.into());
     }
 
     /// 心跳侧读状态用；clone 出来的句柄可以脱离 supervisor 借用。
@@ -422,11 +963,31 @@ impl RealmSupervisor {
         }
     }
 
+    /// 按当前规则与进程状态对齐 realm 端口计数表。
+    ///
+    /// 只有 realm 进程活着且存在规则时才安装/刷新；其余情况清理自建表并把
+    /// 累计值清空（没有数据面就不能继续显示上一轮的计数）。
+    async fn sync_realm_traffic(&mut self) {
+        if self.rules.is_empty() || !self.process_alive() {
+            self.nft_traffic.deactivate(&self.status).await;
+            return;
+        }
+        self.nft_traffic
+            .sync(&self.rules, &self.bind_host, &self.status)
+            .await;
+    }
+
     /// 收敛到期望列表。非 realm 规则会被忽略（分流在调用方做，这里防御一次）。
     ///
     /// 只有规则集合真的变了才重写配置并重启；进程已退出时也会尝试重新拉起，
     /// 这样 realm 装好/崩溃恢复后不需要等主控重新下发。
     pub async fn apply(&mut self, desired: &[DesiredForward]) {
+        self.apply_inner(desired).await;
+        // 状态与进程都对齐后再同步计数表：失败不能影响 realm 本身的数据面。
+        self.sync_realm_traffic().await;
+    }
+
+    async fn apply_inner(&mut self, desired: &[DesiredForward]) {
         let mut seen = HashSet::new();
         let mut rules: Vec<DesiredForward> = desired
             .iter()
@@ -460,7 +1021,8 @@ impl RealmSupervisor {
             );
             self.stop("realm 未安装").await;
             self.content_hash = None;
-            self.status.store(self.inactive_statuses(NOT_INSTALLED));
+            self.status
+                .store_inactive(self.inactive_statuses(NOT_INSTALLED));
             return;
         }
 
@@ -478,7 +1040,7 @@ impl RealmSupervisor {
                 );
                 self.stop("realm 不支持 transport").await;
                 self.content_hash = None;
-                self.status.store(self.inactive_statuses(reason));
+                self.status.store_inactive(self.inactive_statuses(reason));
                 return;
             }
         }
@@ -494,7 +1056,7 @@ impl RealmSupervisor {
                 self.stop("realm 配置不合法").await;
                 self.content_hash = None;
                 self.status
-                    .store(self.inactive_statuses(&format!("realm 配置不合法: {error}")));
+                    .store_inactive(self.inactive_statuses(&format!("realm 配置不合法: {error}")));
                 return;
             }
         };
@@ -513,8 +1075,9 @@ impl RealmSupervisor {
                     // 配置都写不下去时不要留着一个跑旧配置的子进程。
                     self.stop("realm 配置写入失败").await;
                     self.content_hash = None;
-                    self.status
-                        .store(self.inactive_statuses(&format!("写入 realm 配置失败: {error}")));
+                    self.status.store_inactive(
+                        self.inactive_statuses(&format!("写入 realm 配置失败: {error}")),
+                    );
                     return;
                 }
                 tracing::info!(
@@ -550,6 +1113,11 @@ impl RealmSupervisor {
     /// （能力探测走缓存，成本只有一次 `stat`），因此可以安全地高频调用。
     /// 唯一的例外是能力从 `Unknown` 变成确定「不支持」：这时会主动停进程并上报。
     pub async fn ensure_running(&mut self) {
+        self.ensure_running_inner().await;
+        self.sync_realm_traffic().await;
+    }
+
+    async fn ensure_running_inner(&mut self) {
         if self.rules.is_empty() {
             return;
         }
@@ -566,7 +1134,7 @@ impl RealmSupervisor {
                 );
                 self.stop("realm 不支持 transport").await;
                 self.content_hash = None;
-                self.status.store(self.inactive_statuses(reason));
+                self.status.store_inactive(self.inactive_statuses(reason));
                 return;
             }
         }
@@ -581,7 +1149,8 @@ impl RealmSupervisor {
         if !self.bin.exists() {
             // 运行中二进制被删掉：如实上报未安装。
             self.stop_probe();
-            self.status.store(self.inactive_statuses(NOT_INSTALLED));
+            self.status
+                .store_inactive(self.inactive_statuses(NOT_INSTALLED));
             return;
         }
         if !is_available(&self.bin) {
@@ -671,7 +1240,10 @@ impl RealmSupervisor {
                 id: rule.id.clone(),
                 listening: false,
                 error: reason.to_string(),
-                target_ok: None,
+                // 不可用（未安装 / 配置非法 / 启动失败 / 无 transport）时
+                // 目标当然不可达：显式 false，主控才会累计 target_fail_count
+                // 并按连续失败判降级；写成 None 会被当成「未知」，永远不降级。
+                target_ok: Some(false),
                 target_error: None,
                 targets: Vec::new(),
                 traffic_in: None,
@@ -698,7 +1270,8 @@ impl RealmSupervisor {
                 bin = %self.bin.display(),
                 "realm 未安装，realm 规则保持未监听（native 规则不受影响）"
             );
-            self.status.store(self.inactive_statuses(NOT_INSTALLED));
+            self.status
+                .store_inactive(self.inactive_statuses(NOT_INSTALLED));
             return;
         }
 
@@ -723,7 +1296,7 @@ impl RealmSupervisor {
                     "realm 启动失败，realm 规则保持未监听"
                 );
                 self.status
-                    .store(self.inactive_statuses(&format!("realm 启动失败: {error}")));
+                    .store_inactive(self.inactive_statuses(&format!("realm 启动失败: {error}")));
                 return;
             }
         };
@@ -1433,6 +2006,338 @@ fn format_addr(host: &str, port: i64) -> String {
 /// TOML 基本字符串转义：只处理会破坏语法的 `\` 与 `"`。
 fn toml_escape(raw: &str) -> String {
     raw.replace('\\', "\\\\").replace('"', "\\\"")
+}
+
+/// 计数方向：客户端 → realm 是上行（input 链），realm → 客户端是下行（output 链）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+enum RealmTrafficDirection {
+    In,
+    Out,
+}
+
+/// 地址匹配：规则有明确 listen_host 时只匹配该地址；未指定 / 0.0.0.0 / ::
+/// 退回本机地址判定，避免误伤其它网卡上的同名端口。
+fn realm_addr_matcher(bind: &str, input: bool) -> String {
+    let field = if input { "daddr" } else { "saddr" };
+    match bind.trim().parse::<IpAddr>() {
+        Ok(IpAddr::V4(addr)) if !addr.is_unspecified() => format!("ip {field} {addr}"),
+        Ok(IpAddr::V6(addr)) if !addr.is_unspecified() => format!("ip6 {field} {addr}"),
+        _ if input => "fib daddr type local".to_string(),
+        _ => "fib saddr type local".to_string(),
+    }
+}
+
+/// 规则的稳定计数标签：rule id 的 FNV-1a 64 位哈希。
+///
+/// 用标签而不是端口把 counters 归属到规则：同端口的不同规则不会互相继承
+/// 累计值，rule id 改端口后仍能按 id 结转。标签只含 `[a-z0-9-]`，可直接
+/// 放进 nft 字符串 comment，不必处理引号/反斜杠转义。
+fn realm_rule_tag(id: &str) -> String {
+    format!("{REALM_RULE_TAG_PREFIX}{:016x}", config_hash(id))
+}
+
+/// 渲染计数表的两条链（不含外层 `table inet ... { }`）。
+///
+/// 只做计数，不做任何 DNAT / drop；每条规则末尾的 comment 是 rule id 标签。
+fn render_realm_traffic_body(rules: &[DesiredForward], bind_host: &str) -> String {
+    let mut ordered: Vec<&DesiredForward> = rules
+        .iter()
+        .filter(|rule| rule.engine == ForwardEngine::Realm)
+        .collect();
+    ordered.sort_by(|a, b| {
+        a.listen_port
+            .cmp(&b.listen_port)
+            .then_with(|| a.id.cmp(&b.id))
+    });
+
+    let mut input_rules = Vec::new();
+    let mut output_rules = Vec::new();
+    for rule in ordered {
+        let bind = rule
+            .listen_host
+            .as_deref()
+            .map(str::trim)
+            .filter(|host| !host.is_empty())
+            .unwrap_or(bind_host);
+        let input_addr = realm_addr_matcher(bind, true);
+        let output_addr = realm_addr_matcher(bind, false);
+        let protocol = rule.effective_protocol();
+        // 与 render_config 同一口径：transport 端点会显式关闭 UDP。
+        let udp = protocol.allows_udp() && !rule.disable_udp;
+        let tag = realm_rule_tag(&rule.id);
+        let comment = format!(" comment \"{tag}\"");
+        if protocol.allows_tcp() {
+            input_rules.push(format!(
+                "        {input_addr} tcp dport {} counter{comment}",
+                rule.listen_port
+            ));
+            output_rules.push(format!(
+                "        {output_addr} tcp sport {} counter{comment}",
+                rule.listen_port
+            ));
+        }
+        if udp {
+            input_rules.push(format!(
+                "        {input_addr} udp dport {} counter{comment}",
+                rule.listen_port
+            ));
+            output_rules.push(format!(
+                "        {output_addr} udp sport {} counter{comment}",
+                rule.listen_port
+            ));
+        }
+    }
+
+    let mut body = String::new();
+    body.push_str("    chain input {\n");
+    body.push_str("        type filter hook input priority filter; policy accept;\n");
+    for rule in &input_rules {
+        body.push_str(rule);
+        body.push('\n');
+    }
+    body.push_str("    }\n");
+    body.push_str("    chain output {\n");
+    body.push_str("        type filter hook output priority filter; policy accept;\n");
+    for rule in &output_rules {
+        body.push_str(rule);
+        body.push('\n');
+    }
+    body.push_str("    }\n");
+    body
+}
+
+/// 用给定的表名包住计数规则，生成可交给 `nft -f` 的脚本。
+fn render_realm_traffic_script(table: &str, body: &str) -> String {
+    format!("table inet {table} {{\n{body}}}\n")
+}
+
+/// 新 generation 表名：rules 哈希 + 随机后缀，保证每次重建都是全新表。
+///
+/// 唯一表名让「table_exists 偶发误判」也不可能把规则追加到旧表里；旧表在
+/// 读取完 counters 后由同一批 nft 事务删除。
+fn realm_traffic_table_name(hash: u64) -> String {
+    format!(
+        "{}{hash:016x}_{}",
+        crate::nftables::REALM_TABLE_PREFIX,
+        uuid::Uuid::new_v4().simple()
+    )
+}
+
+/// 解析 `nft -j list table` 里带 rule id comment 的计数器。
+///
+/// 返回 `(rule tag, protocol, direction) -> bytes`；同一条规则在 input/output
+/// 两个方向分别累加。没有 realm 标签的规则一律忽略，不会按端口误归属。
+fn parse_realm_rule_counters(
+    raw: &str,
+) -> Result<HashMap<(String, &'static str, RealmTrafficDirection), u64>, String> {
+    let value: serde_json::Value =
+        serde_json::from_str(raw).map_err(|error| format!("nft JSON 解析失败：{error}"))?;
+    let items = value
+        .get("nftables")
+        .and_then(serde_json::Value::as_array)
+        .ok_or_else(|| "nft JSON 缺少 nftables 数组".to_string())?;
+    let mut totals: HashMap<(String, &'static str, RealmTrafficDirection), u64> = HashMap::new();
+    for item in items {
+        let Some(rule) = item.get("rule") else {
+            continue;
+        };
+        let Some(tag) = rule.get("comment").and_then(serde_json::Value::as_str) else {
+            continue;
+        };
+        if !tag.starts_with(REALM_RULE_TAG_PREFIX) {
+            continue;
+        }
+        let direction = match rule.get("chain").and_then(serde_json::Value::as_str) {
+            Some("input") => RealmTrafficDirection::In,
+            Some("output") => RealmTrafficDirection::Out,
+            _ => continue,
+        };
+        let expected_field = match direction {
+            RealmTrafficDirection::In => "dport",
+            RealmTrafficDirection::Out => "sport",
+        };
+        let Some(exprs) = rule.get("expr").and_then(serde_json::Value::as_array) else {
+            continue;
+        };
+        let mut protocol: Option<&'static str> = None;
+        for expr in exprs {
+            let Some(payload) = expr.pointer("/match/left/payload") else {
+                continue;
+            };
+            let proto = payload.get("protocol").and_then(serde_json::Value::as_str);
+            let field = payload.get("field").and_then(serde_json::Value::as_str);
+            if field != Some(expected_field)
+                || expr
+                    .pointer("/match/right")
+                    .and_then(serde_json::Value::as_i64)
+                    .is_none()
+            {
+                continue;
+            }
+            match proto {
+                Some("tcp") => protocol = Some("tcp"),
+                Some("udp") => protocol = Some("udp"),
+                _ => continue,
+            }
+        }
+        let Some(protocol) = protocol else {
+            continue;
+        };
+        let bytes: u64 = exprs
+            .iter()
+            .filter_map(|expr| expr.get("counter"))
+            .filter_map(|counter| counter.get("bytes"))
+            .filter_map(serde_json::Value::as_u64)
+            .sum();
+        if bytes > 0 || exprs.iter().any(|expr| expr.get("counter").is_some()) {
+            *totals
+                .entry((tag.to_string(), protocol, direction))
+                .or_default() += bytes;
+        }
+    }
+    Ok(totals)
+}
+
+/// 按 rule id 标签把表内计数器映射为每条规则的累计值，并加上结转基线。
+fn realm_traffic_totals(
+    rules: &[DesiredForward],
+    counters: &HashMap<(String, &'static str, RealmTrafficDirection), u64>,
+    carried: &HashMap<String, RealmTrafficTotals>,
+) -> HashMap<String, RealmTrafficTotals> {
+    let mut totals = HashMap::with_capacity(rules.len());
+    for rule in rules
+        .iter()
+        .filter(|rule| rule.engine == ForwardEngine::Realm)
+    {
+        let tag = realm_rule_tag(&rule.id);
+        let mut inbound = 0u64;
+        let mut outbound = 0u64;
+        for protocol in ["tcp", "udp"] {
+            inbound = inbound.saturating_add(
+                counters
+                    .get(&(tag.clone(), protocol, RealmTrafficDirection::In))
+                    .copied()
+                    .unwrap_or(0),
+            );
+            outbound = outbound.saturating_add(
+                counters
+                    .get(&(tag.clone(), protocol, RealmTrafficDirection::Out))
+                    .copied()
+                    .unwrap_or(0),
+            );
+        }
+        let base = carried.get(&rule.id).copied().unwrap_or_default();
+        totals.insert(
+            rule.id.clone(),
+            base.saturating_add(RealmTrafficTotals { inbound, outbound }),
+        );
+    }
+    totals
+}
+
+/// 解析旧版 `nft -j list table inet pierwave_realm` 的端口计数器。
+///
+/// 只用于升级迁移：旧表按端口记，读一次转成新口径后即删除。返回
+/// `(port, protocol, direction) -> bytes`；同一端口在同一方向上的 tcp/udp
+/// 规则分别累加。
+fn parse_realm_counters(
+    raw: &str,
+) -> Result<HashMap<(i64, &'static str, RealmTrafficDirection), u64>, String> {
+    let value: serde_json::Value =
+        serde_json::from_str(raw).map_err(|error| format!("nft JSON 解析失败：{error}"))?;
+    let items = value
+        .get("nftables")
+        .and_then(serde_json::Value::as_array)
+        .ok_or_else(|| "nft JSON 缺少 nftables 数组".to_string())?;
+    let mut totals: HashMap<(i64, &'static str, RealmTrafficDirection), u64> = HashMap::new();
+    for item in items {
+        let Some(rule) = item.get("rule") else {
+            continue;
+        };
+        let direction = match rule.get("chain").and_then(serde_json::Value::as_str) {
+            Some("input") => RealmTrafficDirection::In,
+            Some("output") => RealmTrafficDirection::Out,
+            _ => continue,
+        };
+        let expected_field = match direction {
+            RealmTrafficDirection::In => "dport",
+            RealmTrafficDirection::Out => "sport",
+        };
+        let Some(exprs) = rule.get("expr").and_then(serde_json::Value::as_array) else {
+            continue;
+        };
+        let mut protocol: Option<&'static str> = None;
+        let mut port: Option<i64> = None;
+        for expr in exprs {
+            let Some(payload) = expr.pointer("/match/left/payload") else {
+                continue;
+            };
+            let proto = payload.get("protocol").and_then(serde_json::Value::as_str);
+            let field = payload.get("field").and_then(serde_json::Value::as_str);
+            if field != Some(expected_field) {
+                continue;
+            }
+            let proto = match proto {
+                Some("tcp") => "tcp",
+                Some("udp") => "udp",
+                _ => continue,
+            };
+            let Some(value) = expr
+                .pointer("/match/right")
+                .and_then(serde_json::Value::as_i64)
+            else {
+                continue;
+            };
+            protocol = Some(proto);
+            port = Some(value);
+        }
+        let (Some(protocol), Some(port)) = (protocol, port) else {
+            continue;
+        };
+        let bytes: u64 = exprs
+            .iter()
+            .filter_map(|expr| expr.get("counter"))
+            .filter_map(|counter| counter.get("bytes"))
+            .filter_map(serde_json::Value::as_u64)
+            .sum();
+        if bytes > 0 || exprs.iter().any(|expr| expr.get("counter").is_some()) {
+            *totals.entry((port, protocol, direction)).or_default() += bytes;
+        }
+    }
+    Ok(totals)
+}
+
+/// 把旧版端口计数器映射到规则累计值（迁移用；新表不再按端口归属）。
+fn realm_legacy_traffic_totals(
+    rules: &[DesiredForward],
+    counters: &HashMap<(i64, &'static str, RealmTrafficDirection), u64>,
+) -> HashMap<String, RealmTrafficTotals> {
+    let mut totals = HashMap::with_capacity(rules.len());
+    for rule in rules
+        .iter()
+        .filter(|rule| rule.engine == ForwardEngine::Realm)
+    {
+        let inbound: u64 = ["tcp", "udp"]
+            .iter()
+            .map(|protocol| {
+                counters
+                    .get(&(rule.listen_port, *protocol, RealmTrafficDirection::In))
+                    .copied()
+                    .unwrap_or(0)
+            })
+            .sum();
+        let outbound: u64 = ["tcp", "udp"]
+            .iter()
+            .map(|protocol| {
+                counters
+                    .get(&(rule.listen_port, *protocol, RealmTrafficDirection::Out))
+                    .copied()
+                    .unwrap_or(0)
+            })
+            .sum();
+        totals.insert(rule.id.clone(), RealmTrafficTotals { inbound, outbound });
+    }
+    totals
 }
 
 /// 配置内容哈希（FNV-1a 64 位）。
@@ -2372,6 +3277,13 @@ mod tests {
         assert!(!statuses[0].listening, "没装 realm 不能报 listening=true");
         assert_eq!(statuses[0].error, NOT_INSTALLED, "错误文案必须稳定");
         assert_eq!(statuses[0].id, "r1");
+        assert_eq!(
+            statuses[0].target_ok,
+            Some(false),
+            "realm 不可用必须显式报目标不可达，主控才能累计 target_fail_count 判降级"
+        );
+        assert_eq!(statuses[0].traffic_in, None, "没有数据源时不能编造流量");
+        assert_eq!(statuses[0].traffic_out, None);
         // 没装 realm 时不落配置：一份永远不会被用到的文件只会让人误解
         // 「已经准备好了」。装上之后下一次 apply 会直接生成。
         assert!(
@@ -2382,6 +3294,44 @@ mod tests {
         // 空期望态：状态清空，不 panic。
         supervisor.apply(&[]).await;
         assert!(supervisor.status_handle().snapshot().is_empty());
+    }
+
+    /// 旧探针缓存不能把「realm 不可用」覆盖成可达：未安装时 target_ok 必须保持 false。
+    #[tokio::test]
+    async fn unavailable_realm_clears_stale_probe_results() {
+        let dir = TempDir::new();
+        let mut supervisor =
+            RealmSupervisor::new(dir.path().join("no-such-realm"), dir.path(), "127.0.0.1");
+        let rules = [realm_rule("r1", 30501, &[("10.0.0.2", 443)])];
+        supervisor.apply(&rules).await;
+
+        // 模拟 realm 还在运行时探针留下的「目标可达」结论。
+        supervisor.status.set_probe_health(
+            "r1",
+            ProbeHealth {
+                ok: true,
+                error: None,
+                targets: Vec::new(),
+            },
+        );
+        assert_eq!(
+            supervisor.status_handle().snapshot()[0].target_ok,
+            Some(true),
+            "前提：缓存里确实有旧的探针结论"
+        );
+
+        // 再收敛一次仍然缺二进制：不可用状态必须清掉旧探针并写 false。
+        supervisor.apply(&rules).await;
+        let status = &supervisor.status_handle().snapshot()[0];
+        assert!(!status.listening);
+        assert_eq!(status.error, NOT_INSTALLED);
+        assert_eq!(
+            status.target_ok,
+            Some(false),
+            "旧探针不能把不可用覆盖成可达：{status:?}"
+        );
+
+        supervisor.apply(&[]).await;
     }
 
     /// 真跑子进程：内容哈希相同不重启；端口变化重启一次。
@@ -3090,5 +4040,751 @@ remote = \"10.0.0.2:443\"\n";
         let toml = render_config(&[pinned, fallback], "0.0.0.0", "warn").unwrap();
         assert!(toml.contains("listen = \"10.0.0.2:30001\""), "{toml}");
         assert!(toml.contains("listen = \"0.0.0.0:30002\""), "{toml}");
+    }
+
+    /// 假 nft 的状态目录：`tables/<name>` 是这张表当前返回的计数器 JSON。
+    #[cfg(unix)]
+    fn nft_state(dir: &Path) -> PathBuf {
+        dir.join("nft-state")
+    }
+
+    #[cfg(unix)]
+    fn table_path(dir: &Path, table: &str) -> PathBuf {
+        nft_state(dir).join("tables").join(table)
+    }
+
+    #[cfg(unix)]
+    fn write_fake_table(dir: &Path, table: &str, counters: &str) {
+        let path = table_path(dir, table);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(path, counters).unwrap();
+    }
+
+    /// 假的 `nft`：用文件模拟内核算子，支持列出/读取/删除/原子下发。
+    ///
+    /// * `list tables` 正常从 tables/ 目录生成，`list_override` 可模拟误判；
+    /// * `-j list table inet <t>` 返回该表的计数器 JSON；
+    /// * `-f <script>` 解析脚本里的删表/建表，若建表前没有删除同名旧表就记到
+    ///   `duplicates`（模拟「重复追加规则」）；
+    /// * `fail_script` 存在时 `-f` 失败且不改状态。
+    #[cfg(unix)]
+    fn fake_nft(dir: &Path) -> PathBuf {
+        use std::os::unix::fs::PermissionsExt;
+
+        let state = nft_state(dir);
+        let template = r#"#!/bin/sh
+STATE="__STATE__"
+mkdir -p "$STATE/tables"
+printf '%s\n' "$*" >> "$STATE/log"
+case "$*" in
+  "list tables")
+    if [ -f "$STATE/list_override" ]; then
+      cat "$STATE/list_override"
+    else
+      for f in "$STATE/tables"/*; do
+        [ -e "$f" ] || continue
+        printf 'table inet %s\n' "$(basename "$f")"
+      done
+    fi
+    ;;
+  "-j list table inet "*)
+    name="$5"
+    if [ -f "$STATE/tables/$name" ]; then
+      cat "$STATE/tables/$name"
+    else
+      exit 1
+    fi
+    ;;
+  "list table inet "*)
+    name="$4"
+    if [ -f "$STATE/tables/$name" ]; then
+      cat "$STATE/tables/$name"
+    else
+      exit 1
+    fi
+    ;;
+  "delete table inet "*)
+    name="$4"
+    rm -f "$STATE/tables/$name"
+    ;;
+  "-f "*)
+    if [ -f "$STATE/fail_script" ]; then
+      exit 1
+    fi
+    script="$2"
+    new="$STATE/.new.$$"
+    old="$STATE/.old.$$"
+    : > "$new"
+    : > "$old"
+    while IFS= read -r line; do
+      case "$line" in
+        "delete table inet "*) printf '%s\n' "${line#delete table inet }" >> "$old" ;;
+        "table inet "*" {") rest="${line#table inet }"; printf '%s\n' "${rest%% *}" >> "$new" ;;
+      esac
+    done < "$script"
+    while IFS= read -r name; do
+      [ -n "$name" ] || continue
+      rm -f "$STATE/tables/$name"
+    done < "$old"
+    while IFS= read -r name; do
+      [ -n "$name" ] || continue
+      if [ -f "$STATE/tables/$name" ]; then
+        printf '%s\n' "$name" >> "$STATE/duplicates"
+      fi
+      printf '{"nftables":[]}\n' > "$STATE/tables/$name"
+    done < "$new"
+    rm -f "$new" "$old"
+    ;;
+  *)
+    ;;
+esac
+"#;
+        let script = dir.join("nft");
+        std::fs::write(
+            &script,
+            template.replace("__STATE__", &state.display().to_string()),
+        )
+        .unwrap();
+        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+        script
+    }
+
+    #[cfg(unix)]
+    fn free_port() -> i64 {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        i64::from(listener.local_addr().unwrap().port())
+    }
+
+    /// 带 rule id 标签的 nft 计数器规则 JSON（新表口径）。
+    fn fake_rule_counter(
+        rule_id: &str,
+        chain: &str,
+        protocol: &str,
+        port: i64,
+        bytes: u64,
+    ) -> String {
+        let tag = realm_rule_tag(rule_id);
+        let field = if chain == "input" { "dport" } else { "sport" };
+        format!(
+            r#"{{"rule":{{"chain":"{chain}","comment":"{tag}","expr":[{{"match":{{"op":"==","left":{{"payload":{{"protocol":"{protocol}","field":"{field}"}}}},"right":{port}}}}},{{"counter":{{"bytes":{bytes}}}}}]}}}}"#
+        )
+    }
+
+    /// 旧版按端口计数的规则 JSON（无 comment，迁移测试用）。
+    fn fake_legacy_counter(chain: &str, protocol: &str, port: i64, bytes: u64) -> String {
+        let field = if chain == "input" { "dport" } else { "sport" };
+        format!(
+            r#"{{"rule":{{"chain":"{chain}","expr":[{{"match":{{"op":"==","left":{{"payload":{{"protocol":"{protocol}","field":"{field}"}}}},"right":{port}}}}},{{"counter":{{"bytes":{bytes}}}}}]}}}}"#
+        )
+    }
+
+    fn fake_table_json(entries: &[String]) -> String {
+        format!(r#"{{"nftables":[{}]}}"#, entries.join(","))
+    }
+
+    /// 脚本按监听端口分别生成 input/output 计数规则，并遵循 transport 关闭 UDP；
+    /// 每条规则带 rule id 标签，表名由 generation 生成而不是固定端口表。
+    #[test]
+    fn realm_traffic_script_counts_port_directions_and_respects_udp_off() {
+        let mut plain = realm_rule("plain", 30001, &[("10.0.0.2", 443)]);
+        plain.listen_host = Some("10.0.0.2".into());
+        let mut tcp_only = realm_rule("tcp-only", 30002, &[("10.0.0.3", 443)]);
+        tcp_only.protocol = pierwave_proto::ForwardProtocol::Tcp;
+        tcp_only.udp = false;
+        let mut transport = realm_rule("transport", 30003, &[("10.0.0.4", 443)]);
+        transport.disable_udp = true;
+
+        let body = render_realm_traffic_body(&[plain, tcp_only, transport], "0.0.0.0");
+        let script = render_realm_traffic_script("pierwave_realm_gtest", &body);
+        assert!(
+            script.contains("table inet pierwave_realm_gtest {"),
+            "{script}"
+        );
+        assert!(
+            script.contains(&format!(
+                "ip daddr 10.0.0.2 tcp dport 30001 counter comment \"{}\"",
+                realm_rule_tag("plain")
+            )),
+            "指定 listen_host 只匹配该地址：{script}"
+        );
+        assert!(
+            script.contains(&format!(
+                "ip saddr 10.0.0.2 tcp sport 30001 counter comment \"{}\"",
+                realm_rule_tag("plain")
+            )),
+            "{script}"
+        );
+        assert!(
+            script.contains("ip daddr 10.0.0.2 udp dport 30001 counter"),
+            "realm_rule 默认 both：UDP 也要计数：{script}"
+        );
+        assert!(
+            !script.contains("udp dport 30002") && !script.contains("udp sport 30002"),
+            "TCP-only 规则不能生成 UDP 计数：{script}"
+        );
+        assert!(
+            !script.contains("udp dport 30003") && !script.contains("udp sport 30003"),
+            "disable_udp 的 transport 端点不能统计 UDP：{script}"
+        );
+        assert!(
+            script.contains("fib daddr type local tcp dport 30002 counter"),
+            "未指定 listen_host 用本机地址匹配：{script}"
+        );
+        assert!(
+            script.contains(&format!("comment \"{}\"", realm_rule_tag("tcp-only"))),
+            "规则必须按 rule id 打标签：{script}"
+        );
+
+        let empty_body = render_realm_traffic_body(&[], "0.0.0.0");
+        let empty = render_realm_traffic_script("pierwave_realm_gempty", &empty_body);
+        assert!(
+            empty.contains("table inet pierwave_realm_gempty {"),
+            "{empty}"
+        );
+        assert!(!empty.contains("dport"), "{empty}");
+        assert!(
+            realm_rule_tag("plain") != realm_rule_tag("tcp-only"),
+            "不同 rule id 的标签必须不同"
+        );
+        assert_eq!(
+            realm_rule_tag("same"),
+            realm_rule_tag("same"),
+            "同一 rule id 的标签必须稳定（端口变化不影响）"
+        );
+    }
+
+    /// 新表解析严格按 rule id 标签归属，方向按 input/output + dport/sport，
+    /// 同端口的不同规则与无标签规则不能串账。
+    #[test]
+    fn parses_realm_traffic_counters_by_rule_tag_and_direction() {
+        let entries = vec![
+            fake_rule_counter("rule-a", "input", "tcp", 30001, 100),
+            fake_rule_counter("rule-a", "input", "udp", 30001, 23),
+            fake_rule_counter("rule-a", "output", "tcp", 30001, 400),
+            fake_rule_counter("rule-a", "output", "udp", 30001, 56),
+            fake_rule_counter("rule-b", "input", "tcp", 30001, 999),
+            fake_legacy_counter("input", "tcp", 30001, 7777),
+        ];
+        let counters = parse_realm_rule_counters(&fake_table_json(&entries)).unwrap();
+        assert_eq!(
+            counters.get(&(realm_rule_tag("rule-a"), "tcp", RealmTrafficDirection::In)),
+            Some(&100)
+        );
+        assert_eq!(
+            counters.get(&(realm_rule_tag("rule-a"), "udp", RealmTrafficDirection::In)),
+            Some(&23)
+        );
+        assert_eq!(
+            counters.get(&(realm_rule_tag("rule-a"), "tcp", RealmTrafficDirection::Out)),
+            Some(&400)
+        );
+        assert_eq!(
+            counters.get(&(realm_rule_tag("rule-a"), "udp", RealmTrafficDirection::Out)),
+            Some(&56)
+        );
+        assert_eq!(
+            counters.get(&(realm_rule_tag("rule-b"), "tcp", RealmTrafficDirection::In)),
+            Some(&999),
+            "同端口的另一条规则按自己的 rule id 计数"
+        );
+        assert_eq!(counters.len(), 5, "无标签规则必须忽略：{counters:?}");
+        assert!(parse_realm_rule_counters("not json").is_err());
+        assert!(parse_realm_rule_counters("{}").is_err());
+
+        let rules = [
+            realm_rule("rule-a", 30001, &[("10.0.0.2", 443)]),
+            realm_rule("rule-b", 30001, &[("10.0.0.3", 443)]),
+        ];
+        let mut carried = HashMap::new();
+        carried.insert(
+            "rule-a".to_string(),
+            RealmTrafficTotals {
+                inbound: 10,
+                outbound: 20,
+            },
+        );
+        let totals = realm_traffic_totals(&rules, &counters, &carried);
+        assert_eq!(
+            totals.get("rule-a"),
+            Some(&RealmTrafficTotals {
+                inbound: 133,
+                outbound: 476,
+            }),
+            "结转基线必须加到新表计数上"
+        );
+        assert_eq!(
+            totals.get("rule-b"),
+            Some(&RealmTrafficTotals {
+                inbound: 999,
+                outbound: 0,
+            })
+        );
+    }
+
+    /// 旧版按端口计数的表只用于升级迁移；解析口径保持不变。
+    #[test]
+    fn parses_legacy_port_counters_for_migration() {
+        let entries = vec![
+            fake_legacy_counter("input", "tcp", 30001, 100),
+            fake_legacy_counter("input", "udp", 30001, 23),
+            fake_legacy_counter("output", "tcp", 30001, 400),
+            fake_legacy_counter("output", "udp", 30001, 56),
+            fake_legacy_counter("input", "tcp", 30002, 999),
+        ];
+        let counters = parse_realm_counters(&fake_table_json(&entries)).unwrap();
+        assert_eq!(
+            counters.get(&(30001, "tcp", RealmTrafficDirection::In)),
+            Some(&100)
+        );
+        assert_eq!(
+            counters.get(&(30001, "udp", RealmTrafficDirection::In)),
+            Some(&23)
+        );
+        assert_eq!(
+            counters.get(&(30001, "tcp", RealmTrafficDirection::Out)),
+            Some(&400)
+        );
+        assert_eq!(
+            counters.get(&(30001, "udp", RealmTrafficDirection::Out)),
+            Some(&56)
+        );
+        assert!(parse_realm_counters("not json").is_err());
+        assert!(parse_realm_counters("{}").is_err());
+
+        let rules = [realm_rule("r1", 30001, &[("10.0.0.2", 443)])];
+        let totals = realm_legacy_traffic_totals(&rules, &counters);
+        assert_eq!(
+            totals.get("r1"),
+            Some(&RealmTrafficTotals {
+                inbound: 123,
+                outbound: 456,
+            })
+        );
+    }
+
+    /// 假 realm + 假 nft：状态里的 traffic_in/out 来自按 rule id 标签的计数器。
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn nft_counters_feed_realm_traffic_status() {
+        let dir = TempDir::new();
+        let port = free_port();
+        let closed_port = free_port();
+        let nft = fake_nft(dir.path());
+        let realm = fake_realm(dir.path(), "2.9.6", None);
+        let rule = realm_rule("r1", port, &[("127.0.0.1", closed_port)]);
+        let mut supervisor = RealmSupervisor::new(&realm, dir.path(), "127.0.0.1");
+        supervisor.set_nft_bin(&nft);
+        supervisor.apply(&[rule]).await;
+        wait_for_realm_ready(dir.path(), 1).await;
+
+        let table = supervisor
+            .nft_traffic
+            .active_table
+            .clone()
+            .expect("计数表必须已建立");
+        assert!(table.starts_with(crate::nftables::REALM_TABLE_PREFIX));
+        write_fake_table(
+            dir.path(),
+            &table,
+            &fake_table_json(&[
+                fake_rule_counter("r1", "input", "tcp", port, 100),
+                fake_rule_counter("r1", "input", "udp", port, 23),
+                fake_rule_counter("r1", "output", "tcp", port, 400),
+                fake_rule_counter("r1", "output", "udp", port, 56),
+            ]),
+        );
+        supervisor.ensure_running().await;
+        let status = &supervisor.status_handle().snapshot()[0];
+        assert_eq!(status.traffic_in, Some(123), "{status:?}");
+        assert_eq!(status.traffic_out, Some(456), "{status:?}");
+        let script = std::fs::read_to_string(dir.path().join(TRAFFIC_SCRIPT_FILE_NAME)).unwrap();
+        assert!(
+            script.contains(&format!(
+                "tcp dport {port} counter comment \"{}\"",
+                realm_rule_tag("r1")
+            )),
+            "{script}"
+        );
+        assert!(
+            script.contains(&format!(
+                "tcp sport {port} counter comment \"{}\"",
+                realm_rule_tag("r1")
+            )),
+            "{script}"
+        );
+
+        // 期望态清空：状态与计数表都要清理。
+        supervisor.apply(&[]).await;
+        assert!(supervisor.status_handle().snapshot().is_empty());
+        assert!(
+            !table_path(dir.path(), &table).exists(),
+            "清空期望态后计数表必须删除"
+        );
+    }
+
+    /// 规则变化（同一 rule id 换端口）时：删旧表前先读旧 counters，并按 rule id
+    /// 结转；旧表删除与新表创建在同一批 nft 事务里。
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn realm_traffic_reads_old_counters_before_rebuilding() {
+        let dir = TempDir::new();
+        let nft = fake_nft(dir.path());
+        let realm = fake_realm(dir.path(), "2.9.6", None);
+        let target_port = free_port();
+        let old_port = free_port();
+        let mut new_port = free_port();
+        while new_port == old_port {
+            new_port = free_port();
+        }
+        let mut supervisor = RealmSupervisor::new(&realm, dir.path(), "127.0.0.1");
+        supervisor.set_nft_bin(&nft);
+        supervisor
+            .apply(&[realm_rule("r1", old_port, &[("127.0.0.1", target_port)])])
+            .await;
+        wait_for_realm_ready(dir.path(), 1).await;
+        let old_table = supervisor
+            .nft_traffic
+            .active_table
+            .clone()
+            .expect("旧表必须已建立");
+        write_fake_table(
+            dir.path(),
+            &old_table,
+            &fake_table_json(&[
+                fake_rule_counter("r1", "input", "tcp", old_port, 100),
+                fake_rule_counter("r1", "output", "tcp", old_port, 50),
+            ]),
+        );
+        let log_path = nft_state(dir.path()).join("log");
+        std::fs::write(&log_path, "").unwrap();
+
+        supervisor
+            .apply(&[realm_rule("r1", new_port, &[("127.0.0.1", target_port)])])
+            .await;
+
+        let status = supervisor
+            .status_handle()
+            .snapshot()
+            .into_iter()
+            .find(|status| status.id == "r1")
+            .expect("规则状态必须存在");
+        assert_eq!(status.traffic_in, Some(100), "{status:?}");
+        assert_eq!(status.traffic_out, Some(50), "{status:?}");
+
+        let new_table = supervisor
+            .nft_traffic
+            .active_table
+            .clone()
+            .expect("新表必须已建立");
+        assert_ne!(new_table, old_table, "重建必须使用新的 generation 表名");
+        assert!(!table_path(dir.path(), &old_table).exists(), "旧表必须删除");
+        assert!(table_path(dir.path(), &new_table).exists(), "新表必须存在");
+
+        let log = std::fs::read_to_string(&log_path).unwrap();
+        let read_at = log
+            .find(&format!("-j list table inet {old_table}"))
+            .unwrap_or_else(|| panic!("删表前必须读取旧 counters：{log}"));
+        let rebuild_at = log
+            .find("-f ")
+            .unwrap_or_else(|| panic!("必须执行重建脚本：{log}"));
+        assert!(read_at < rebuild_at, "读取旧 counters 必须先于重建：{log}");
+        let script = std::fs::read_to_string(dir.path().join(TRAFFIC_SCRIPT_FILE_NAME)).unwrap();
+        assert!(
+            script.contains(&format!("delete table inet {old_table}")),
+            "重建脚本必须删除旧表：{script}"
+        );
+
+        supervisor.apply(&[]).await;
+    }
+
+    /// 同端口删 A、建 B：B 不能继承 A 的累计值。
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn same_port_rule_replacement_does_not_inherit_counters() {
+        let dir = TempDir::new();
+        let nft = fake_nft(dir.path());
+        let realm = fake_realm(dir.path(), "2.9.6", None);
+        let port = free_port();
+        let target_port = free_port();
+        let mut supervisor = RealmSupervisor::new(&realm, dir.path(), "127.0.0.1");
+        supervisor.set_nft_bin(&nft);
+        supervisor
+            .apply(&[realm_rule("rule-a", port, &[("127.0.0.1", target_port)])])
+            .await;
+        wait_for_realm_ready(dir.path(), 1).await;
+        let table_a = supervisor
+            .nft_traffic
+            .active_table
+            .clone()
+            .expect("旧表必须已建立");
+        write_fake_table(
+            dir.path(),
+            &table_a,
+            &fake_table_json(&[
+                fake_rule_counter("rule-a", "input", "tcp", port, 500),
+                fake_rule_counter("rule-a", "output", "tcp", port, 200),
+            ]),
+        );
+
+        supervisor
+            .apply(&[realm_rule("rule-b", port, &[("127.0.0.1", target_port)])])
+            .await;
+
+        let statuses = supervisor.status_handle().snapshot();
+        assert_eq!(statuses.len(), 1, "只剩新的 B 规则：{statuses:?}");
+        let status = &statuses[0];
+        assert_eq!(status.id, "rule-b");
+        assert_eq!(
+            status.traffic_in,
+            Some(0),
+            "同端口的新规则不能继承 A 的累计值：{status:?}"
+        );
+        assert_eq!(status.traffic_out, Some(0), "{status:?}");
+        let script = std::fs::read_to_string(dir.path().join(TRAFFIC_SCRIPT_FILE_NAME)).unwrap();
+        assert!(
+            !script.contains(&realm_rule_tag("rule-a")),
+            "新表不能保留 A 的计数规则：{script}"
+        );
+        assert!(script.contains(&realm_rule_tag("rule-b")), "{script}");
+        assert!(!table_path(dir.path(), &table_a).exists());
+        supervisor.apply(&[]).await;
+    }
+
+    /// 重复 reconcile 只读 counters，不重建/追加规则；即使 `list tables`
+    /// 漏报旧表并虚报幽灵表，也按唯一新表名原子替换，不丢计数、不翻倍。
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn repeated_reconcile_does_not_double_realm_traffic() {
+        let dir = TempDir::new();
+        let nft = fake_nft(dir.path());
+        let realm = fake_realm(dir.path(), "2.9.6", None);
+        let port = free_port();
+        let mut new_port = free_port();
+        while new_port == port {
+            new_port = free_port();
+        }
+        let target_port = free_port();
+        let mut supervisor = RealmSupervisor::new(&realm, dir.path(), "127.0.0.1");
+        supervisor.set_nft_bin(&nft);
+        let rule = realm_rule("r1", port, &[("127.0.0.1", target_port)]);
+        supervisor.apply(std::slice::from_ref(&rule)).await;
+        wait_for_realm_ready(dir.path(), 1).await;
+        let old_table = supervisor
+            .nft_traffic
+            .active_table
+            .clone()
+            .expect("计数表必须已建立");
+        write_fake_table(
+            dir.path(),
+            &old_table,
+            &fake_table_json(&[
+                fake_rule_counter("r1", "input", "tcp", port, 100),
+                fake_rule_counter("r1", "output", "tcp", port, 50),
+            ]),
+        );
+        supervisor.apply(std::slice::from_ref(&rule)).await;
+        supervisor.ensure_running().await;
+        let status = &supervisor.status_handle().snapshot()[0];
+        assert_eq!(status.traffic_in, Some(100), "{status:?}");
+        assert_eq!(status.traffic_out, Some(50), "{status:?}");
+        assert!(
+            !nft_state(dir.path()).join("duplicates").exists(),
+            "重复 reconcile 不能向已有表追加规则"
+        );
+
+        // 模拟 table_exists 误判：list tables 漏掉真实表并虚报一张幽灵表。
+        std::fs::write(
+            nft_state(dir.path()).join("list_override"),
+            "table inet pierwave_realm_gghost\n",
+        )
+        .unwrap();
+        let log_path = nft_state(dir.path()).join("log");
+        let log_before_replace = std::fs::read_to_string(&log_path).unwrap();
+        let rebuilds_before = log_before_replace.matches("-f ").count();
+
+        let moved = realm_rule("r1", new_port, &[("127.0.0.1", target_port)]);
+        supervisor.apply(std::slice::from_ref(&moved)).await;
+        let status = &supervisor.status_handle().snapshot()[0];
+        assert_eq!(
+            status.traffic_in,
+            Some(100),
+            "误判时也不能丢旧计数：{status:?}"
+        );
+        assert_eq!(status.traffic_out, Some(50), "{status:?}");
+        let new_table = supervisor.nft_traffic.active_table.clone().unwrap();
+        assert_ne!(new_table, old_table);
+        assert!(!table_path(dir.path(), &old_table).exists());
+        assert!(table_path(dir.path(), &new_table).exists());
+        let script = std::fs::read_to_string(dir.path().join(TRAFFIC_SCRIPT_FILE_NAME)).unwrap();
+        assert!(
+            !script.contains("delete table inet pierwave_realm_gghost"),
+            "不能删 list 误报的幽灵表：{script}"
+        );
+        let log = std::fs::read_to_string(&log_path).unwrap();
+        assert_eq!(
+            log.matches("-f ").count(),
+            rebuilds_before + 1,
+            "规则变化只重建一次：{log}"
+        );
+        let rebuilds_after_replace = log.matches("-f ").count();
+
+        // 同一份规则反复 reconcile：只刷新 counters，不再 spawn nft -f。
+        supervisor.apply(std::slice::from_ref(&moved)).await;
+        supervisor.ensure_running().await;
+        supervisor.apply(&[moved]).await;
+        let log = std::fs::read_to_string(&log_path).unwrap();
+        assert_eq!(
+            log.matches("-f ").count(),
+            rebuilds_after_replace,
+            "重复 reconcile 不能再次重建/追加：{log}"
+        );
+        let status = &supervisor.status_handle().snapshot()[0];
+        assert_eq!(status.traffic_in, Some(100), "计数不能翻倍：{status:?}");
+        assert_eq!(status.traffic_out, Some(50), "{status:?}");
+        assert!(
+            !nft_state(dir.path()).join("duplicates").exists(),
+            "不能出现重复追加"
+        );
+        supervisor.apply(&[]).await;
+    }
+
+    /// Agent 重启（状态目录 + 内核表还在）继续沿用累计值；表丢了也能用最后一次
+    /// 上报值续上，不把计数器回退成 0。
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn realm_traffic_survives_agent_restart() {
+        let dir = TempDir::new();
+        let nft = fake_nft(dir.path());
+        let realm = fake_realm(dir.path(), "2.9.6", None);
+        let port = free_port();
+        let target_port = free_port();
+        let rule = realm_rule("r1", port, &[("127.0.0.1", target_port)]);
+        let mut supervisor = RealmSupervisor::new(&realm, dir.path(), "127.0.0.1");
+        supervisor.set_nft_bin(&nft);
+        supervisor.apply(std::slice::from_ref(&rule)).await;
+        wait_for_realm_ready(dir.path(), 1).await;
+        let table = supervisor.nft_traffic.active_table.clone().unwrap();
+        write_fake_table(
+            dir.path(),
+            &table,
+            &fake_table_json(&[
+                fake_rule_counter("r1", "input", "tcp", port, 100),
+                fake_rule_counter("r1", "output", "tcp", port, 50),
+            ]),
+        );
+        supervisor.ensure_running().await;
+        let status = &supervisor.status_handle().snapshot()[0];
+        assert_eq!(status.traffic_in, Some(100), "{status:?}");
+        assert_eq!(status.traffic_out, Some(50), "{status:?}");
+
+        // 模拟进程重启：停掉子进程但保留 state_dir 与内核计数表。
+        supervisor.stop("测试模拟重启").await;
+        drop(supervisor);
+
+        let mut restarted = RealmSupervisor::new(&realm, dir.path(), "127.0.0.1");
+        restarted.set_nft_bin(&nft);
+        restarted.apply(&[rule]).await;
+        wait_for_realm_ready(dir.path(), 2).await;
+        let status = &restarted.status_handle().snapshot()[0];
+        assert_eq!(
+            status.traffic_in,
+            Some(100),
+            "重启后不能丢累计值：{status:?}"
+        );
+        assert_eq!(status.traffic_out, Some(50), "{status:?}");
+        assert_eq!(
+            restarted.nft_traffic.active_table.as_deref(),
+            Some(table.as_str()),
+            "同一份规则重启后沿用原表"
+        );
+
+        write_fake_table(
+            dir.path(),
+            &table,
+            &fake_table_json(&[
+                fake_rule_counter("r1", "input", "tcp", port, 150),
+                fake_rule_counter("r1", "output", "tcp", port, 70),
+            ]),
+        );
+        restarted.ensure_running().await;
+        let status = &restarted.status_handle().snapshot()[0];
+        assert_eq!(status.traffic_in, Some(150), "{status:?}");
+        assert_eq!(status.traffic_out, Some(70), "{status:?}");
+
+        // 表被外部删掉（例如重启前清理）：用最后一次上报值结转重建，不回退为 0。
+        std::fs::remove_file(table_path(dir.path(), &table)).unwrap();
+        restarted.ensure_running().await;
+        let status = &restarted.status_handle().snapshot()[0];
+        assert_eq!(status.traffic_in, Some(150), "表丢失后仍保留：{status:?}");
+        assert_eq!(status.traffic_out, Some(70), "{status:?}");
+        let rebuilt = restarted.nft_traffic.active_table.clone().unwrap();
+        assert_ne!(rebuilt, table, "表丢失后必须用新的 generation 表名重建");
+        assert!(table_path(dir.path(), &rebuilt).exists());
+        restarted.apply(&[]).await;
+    }
+
+    /// 升级迁移：旧版按端口的固定表先读后删，累计值转进按 rule id 的新表。
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn legacy_port_table_is_read_before_migration() {
+        let dir = TempDir::new();
+        let nft = fake_nft(dir.path());
+        let realm = fake_realm(dir.path(), "2.9.6", None);
+        let port = free_port();
+        let target_port = free_port();
+        write_fake_table(
+            dir.path(),
+            crate::nftables::REALM_TABLE,
+            &fake_table_json(&[
+                fake_legacy_counter("input", "tcp", port, 80),
+                fake_legacy_counter("output", "tcp", port, 40),
+            ]),
+        );
+        let mut supervisor = RealmSupervisor::new(&realm, dir.path(), "127.0.0.1");
+        supervisor.set_nft_bin(&nft);
+        supervisor
+            .apply(&[realm_rule("r1", port, &[("127.0.0.1", target_port)])])
+            .await;
+        wait_for_realm_ready(dir.path(), 1).await;
+        let status = &supervisor.status_handle().snapshot()[0];
+        assert_eq!(status.traffic_in, Some(80), "{status:?}");
+        assert_eq!(status.traffic_out, Some(40), "{status:?}");
+        assert!(
+            !table_path(dir.path(), crate::nftables::REALM_TABLE).exists(),
+            "迁移后旧固定表必须删除"
+        );
+        let table = supervisor.nft_traffic.active_table.clone().unwrap();
+        assert!(table.starts_with(crate::nftables::REALM_TABLE_PREFIX));
+        assert!(table_path(dir.path(), &table).exists());
+        supervisor.apply(&[]).await;
+    }
+
+    /// nft 不可用时不能假装有流量：realm 正常跑着，traffic 仍必须是 null。
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn missing_nft_keeps_realm_traffic_null() {
+        let dir = TempDir::new();
+        let realm = fake_realm(dir.path(), "2.9.6", None);
+        let port = {
+            let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            i64::from(listener.local_addr().unwrap().port())
+        };
+        let closed_port = {
+            let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            i64::from(listener.local_addr().unwrap().port())
+        };
+        let mut supervisor = RealmSupervisor::new(&realm, dir.path(), "127.0.0.1");
+        supervisor.set_nft_bin(dir.path().join("no-such-nft"));
+        supervisor
+            .apply(&[realm_rule("r1", port, &[("127.0.0.1", closed_port)])])
+            .await;
+        wait_for_realm_ready(dir.path(), 1).await;
+
+        let status = &supervisor.status_handle().snapshot()[0];
+        assert!(supervisor.process_alive(), "realm 数据面本身必须不受影响");
+        assert_eq!(status.traffic_in, None, "没有 nft 不能编造流量：{status:?}");
+        assert_eq!(status.traffic_out, None, "{status:?}");
+
+        supervisor.apply(&[]).await;
     }
 }
