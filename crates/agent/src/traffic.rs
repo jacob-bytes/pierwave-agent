@@ -25,8 +25,15 @@
 //! 未确认期间**不再采样**：否则新快照会混进同一个 `seq`，而主控可能已经
 //! 记录过这个 `seq`，多出来的字节会被去重键静默丢掉。代价是积压的报告要等
 //! 确认/下一次发送成功后才继续推进基线，但流量计数是累计值，慢一轮不会少算。
+//!
+//! 但「不再采样」不能覆盖重启前的冻结：Agent 在 apply（可能重启 xray）或
+//! 升级退出前，如果上一份报告还在等 ack，就要用 [`TrafficSampler::freeze`]
+//! 把当前累计计数另存进冻结队列。pending 本身绝不覆盖；等它被 ack 后，冻结的
+//! 快照再按顺序生成后续 `seq` 的报告。这样即使 xray 在确认前被重启、计数器
+//! 归零，这段增量也不会丢。冻结队列只在进程内存里，升级退出仍可能丢掉尚未
+//! 送出的队列（见 docs/AGENT-STATE.md 的剩余窗口说明）。
 
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 
 use anyhow::{Context, Result};
 use pierwave_proto::TrafficDelta;
@@ -70,6 +77,11 @@ pub struct TrafficSampler {
     baseline_established: bool,
     /// 已发送、尚未确认（或尚未发送成功）的报告。
     staged: Option<Staged>,
+    /// 等当前 pending 被确认后才能分配 `seq` 的冻结快照，按时间先后排队。
+    ///
+    /// 只用于重启/升级前的 [`TrafficSampler::freeze`]：绝不能把新快照混进
+    /// 已发出的 `seq`，也不能在未 ack 时覆盖 `staged`。
+    frozen: VecDeque<Snapshot>,
     /// 已分配的最大报告序号；只在 `ack` 之后继续递增。
     seq: u64,
 }
@@ -91,9 +103,43 @@ impl TrafficSampler {
         if let Some(staged) = &self.staged {
             return Ok(Some(staged.report.clone()));
         }
+        if let Some(report) = self.stage_next_frozen() {
+            return Ok(Some(report));
+        }
         let snapshot = query_stats(command)?;
         self.stage(snapshot);
         Ok(self.staged.as_ref().map(|staged| staged.report.clone()))
+    }
+
+    /// 在 apply（可能重启 xray）或升级退出前冻结当前累计计数。
+    ///
+    /// * 没有 pending / 冻结队列：与 [`Self::next_report`] 一样采样并暂存；
+    /// * 已有待确认报告：把新快照追加到 `frozen` 队列，**不改** pending 的
+    ///   `seq` 与增量；等 pending 被 ack 后，下一次 `next_report` 按顺序把
+    ///   冻结快照变成新的报告；
+    /// * 采样失败不改任何状态，错误交给调用方 warn。
+    ///
+    /// 没有新字节（与最近一次快照相同）时不入队，避免重复空快照。
+    pub fn freeze(&mut self, command: &str) -> Result<()> {
+        let snapshot = query_stats(command)?;
+        let latest = self
+            .frozen
+            .back()
+            .or_else(|| self.staged.as_ref().map(|staged| &staged.snapshot));
+        if latest == Some(&snapshot) {
+            return Ok(());
+        }
+        if self.staged.is_none() && self.frozen.is_empty() {
+            self.stage(snapshot);
+        } else {
+            self.frozen.push_back(snapshot);
+        }
+        Ok(())
+    }
+
+    /// 是否还有已冻结、等 pending ack 后待转成报告的计数快照。
+    pub fn has_frozen(&self) -> bool {
+        !self.frozen.is_empty()
     }
 
     /// 发送成功后提交基线：只有主控能看到的增量才推进 `last`。
@@ -177,6 +223,17 @@ impl TrafficSampler {
             },
         });
         sample
+    }
+
+    /// 把最早的冻结快照按已确认基线转成报告；空增量直接对齐基线并继续。
+    fn stage_next_frozen(&mut self) -> Option<PendingReport> {
+        while let Some(snapshot) = self.frozen.pop_front() {
+            self.stage(snapshot);
+            if let Some(staged) = &self.staged {
+                return Some(staged.report.clone());
+            }
+        }
+        None
     }
 
     /// 对照**已确认**基线计算增量；不修改任何状态。
@@ -721,6 +778,125 @@ mod tests {
         assert!(sampler.baseline().get(EMAIL) == Some(&(1000, 500)));
         sampler.ack();
         assert_eq!(sampler.baseline().get(EMAIL), Some(&(3000, 1500)));
+    }
+
+    /// 已有 pending 等 ack 时，重启前仍要冻结新计数，但绝不能覆盖 pending。
+    /// ack 后冻结快照按原顺序生成后续 seq，xray 重启/计数归零也不丢这段增量。
+    #[cfg(unix)]
+    #[test]
+    fn freeze_while_pending_queues_snapshots_without_overwriting_the_pending_report() {
+        let dir = TempDir::new();
+        let script = dir.script();
+        let command = script.to_str().unwrap().to_string();
+        let mut sampler = TrafficSampler::new();
+
+        write_script(
+            &script,
+            &format!("#!/bin/sh\ncat <<'JSON'\n{}\nJSON\n", json(1000, 500)),
+        );
+        assert!(sampler.next_report(&command).unwrap().is_none());
+
+        write_script(
+            &script,
+            &format!("#!/bin/sh\ncat <<'JSON'\n{}\nJSON\n", json(1500, 700)),
+        );
+        let first = sampler.next_report(&command).unwrap().unwrap();
+        assert_eq!(first.seq, 1);
+        assert_eq!(sampler.sent(true), Some(1));
+
+        // 第一份报告还在等 ack 时执行 apply：冻结 4500/4500，不改 pending。
+        write_script(
+            &script,
+            &format!("#!/bin/sh\ncat <<'JSON'\n{}\nJSON\n", json(4500, 4500)),
+        );
+        sampler.freeze(&command).unwrap();
+        assert_eq!(sampler.pending_seq(), Some(1), "未 ack 时不得覆盖 pending");
+        assert_eq!(
+            pending_delta_of(sampler.pending().unwrap(), EMAIL),
+            (500, 200),
+            "pending 必须原样保留同一份增量"
+        );
+        assert!(sampler.has_frozen());
+        assert_eq!(sampler.baseline().get(EMAIL), Some(&(1000, 500)));
+
+        // 同一快照重复冻结不重复入队。
+        sampler.freeze(&command).unwrap();
+        assert_eq!(sampler.frozen.len(), 1);
+
+        // 再来一次重启前的增量：继续排在队列后面。
+        write_script(
+            &script,
+            &format!("#!/bin/sh\ncat <<'JSON'\n{}\nJSON\n", json(5000, 4600)),
+        );
+        sampler.freeze(&command).unwrap();
+        assert_eq!(sampler.frozen.len(), 2);
+        assert_eq!(sampler.pending_seq(), Some(1));
+
+        // 采样命令坏掉也不能丢掉已冻结快照。
+        write_script(&script, "#!/bin/sh\necho not-json\n");
+        assert!(sampler.freeze(&command).is_err());
+        assert_eq!(sampler.frozen.len(), 2);
+        assert_eq!(sampler.pending_seq(), Some(1));
+
+        // ack 后不再查询当前（可能已重启归零的）计数，先用冻结快照生成 seq=2。
+        assert!(sampler.confirm(1));
+        assert!(!sampler.has_pending());
+        assert!(sampler.has_frozen());
+        assert_eq!(
+            sampler.baseline().get(EMAIL),
+            Some(&(1500, 700)),
+            "确认后基线推进到第一份报告的 snapshot"
+        );
+        let second = sampler
+            .next_report("   ")
+            .expect("有冻结快照时不应执行采样命令")
+            .expect("ack 后必须把冻结快照变成下一份报告");
+        assert_eq!(second.seq, 2);
+        assert_eq!(pending_delta_of(&second, EMAIL), (3000, 3800));
+        assert!(!second.reset);
+
+        assert!(sampler.confirm(2));
+        let third = sampler
+            .next_report("   ")
+            .unwrap()
+            .expect("第二份冻结快照也要按顺序上报");
+        assert_eq!(third.seq, 3);
+        assert_eq!(pending_delta_of(&third, EMAIL), (500, 100));
+        assert!(!sampler.has_frozen());
+        assert!(sampler.confirm(3));
+        assert_eq!(sampler.baseline().get(EMAIL), Some(&(5000, 4600)));
+    }
+
+    /// 没有 pending 时 freeze 等价于采样暂存，供 apply/升级前立刻发送。
+    #[cfg(unix)]
+    #[test]
+    fn freeze_without_pending_stages_a_report_for_immediate_send() {
+        let dir = TempDir::new();
+        let script = dir.script();
+        let command = script.to_str().unwrap().to_string();
+        let mut sampler = TrafficSampler::new();
+
+        write_script(
+            &script,
+            &format!("#!/bin/sh\ncat <<'JSON'\n{}\nJSON\n", json(1000, 500)),
+        );
+        sampler.freeze(&command).unwrap();
+        assert!(!sampler.has_pending(), "首轮 freeze 只建立基线");
+
+        write_script(
+            &script,
+            &format!("#!/bin/sh\ncat <<'JSON'\n{}\nJSON\n", json(1800, 900)),
+        );
+        sampler.freeze(&command).unwrap();
+        assert_eq!(sampler.pending_seq(), Some(1));
+        assert_eq!(
+            pending_delta_of(sampler.pending().unwrap(), EMAIL),
+            (800, 400)
+        );
+        // 发送路径取到的就是刚冻结的报告，不会再采一次。
+        let replay = sampler.next_report("   ").unwrap().unwrap();
+        assert_eq!(replay.seq, 1);
+        assert_eq!(pending_delta_of(&replay, EMAIL), (800, 400));
     }
 
     #[cfg(unix)]

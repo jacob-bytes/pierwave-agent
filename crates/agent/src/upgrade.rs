@@ -20,6 +20,8 @@ use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::pin::Pin;
 use std::process::Stdio;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use anyhow::{anyhow, bail, Context, Result};
@@ -174,6 +176,10 @@ pub struct UpgradeContext {
     pub public_key: String,
     /// `None` = 显式关闭（容器/测试）；`Some` 但系统没有 systemd 时也会跳过。
     pub watchdog: Option<WatchdogConfig>,
+    /// 撤销 / 停服的共享停止标志。下载 await 点由外层取消；验证通过后的
+    /// 同步落盘、注册看门狗、替换与重启阶段也在检查点读取它，尽量在写盘前
+    /// 或重启前退出。`None` = 测试/无外部停止控制。
+    pub stop: Option<Arc<AtomicBool>>,
 }
 
 /// 纯逻辑：目标版本比当前新才升级。
@@ -362,6 +368,17 @@ pub async fn run<D: Downloader + ?Sized>(
         "agent upgrade package verified"
     );
 
+    // 下载 await 点被 stop 取消之外，校验通过后的同步落盘阶段也要在检查点
+    // 看停止标志：stop 可能在两次 await 之间、或下载刚结束时置位。
+    if stop_requested(ctx) {
+        tracing::warn!(
+            "升级在落盘前被撤销/停服停止，放弃本次升级 / upgrade stopped before writing to disk"
+        );
+        return Err(anyhow!(
+            "升级已停止（撤销/停服），尚未落盘 / upgrade stopped before writing to disk"
+        ));
+    }
+
     // —— 从这里开始才落盘。先写 pending，重启后的新进程才知道要确认。——
     std::fs::write(&pending_marker, plan.version.as_bytes())
         .with_context(|| format!("写入升级进行中标记失败: {}", pending_marker.display()))?;
@@ -371,15 +388,30 @@ pub async fn run<D: Downloader + ?Sized>(
         cleanup_staging(&new_path, &pending_marker, &helper_path);
         return Err(e);
     }
+    if stop_requested(ctx) {
+        cleanup_staging(&new_path, &pending_marker, &helper_path);
+        tracing::warn!("升级在暂存阶段被撤销/停服停止，已清理暂存文件 / upgrade stopped after staging; staging cleaned up");
+        return Err(anyhow!(
+            "升级已停止（撤销/停服），已清理暂存文件 / upgrade stopped after staging; staging cleaned up"
+        ));
+    }
 
     let backup_path = with_suffix(&ctx.current_exe, BACKUP_SUFFIX);
     if let Err(e) = publish_backup(&ctx.current_exe, &backup_path) {
         cleanup_staging(&new_path, &pending_marker, &helper_path);
         return Err(e);
     }
+    if stop_requested(ctx) {
+        cleanup_staging(&new_path, &pending_marker, &helper_path);
+        tracing::warn!("升级在备份后、替换前被撤销/停服停止，未替换 Agent 二进制 / upgrade stopped before replacing the agent binary");
+        return Err(anyhow!(
+            "升级已停止（撤销/停服），未替换 Agent 二进制 / upgrade stopped before replacing the agent binary"
+        ));
+    }
 
     // 看门狗：没有 systemd 就跳过并 warn；systemd 在但注册失败则**拒绝升级**
     // （例如同名 timer 还活着），避免在没有回滚保护的情况下替换二进制。
+    let mut registered_watchdog: Option<String> = None;
     match &ctx.watchdog {
         Some(wd) if systemd_is_available() => {
             let watchdog = (|| -> Result<()> {
@@ -405,6 +437,7 @@ pub async fn run<D: Downloader + ?Sized>(
                 unit = %wd.unit,
                 "rollback watchdog registered"
             );
+            registered_watchdog = Some(wd.unit.clone());
         }
         Some(wd) => {
             tracing::warn!(
@@ -415,6 +448,19 @@ pub async fn run<D: Downloader + ?Sized>(
         None => {
             tracing::warn!("回滚看门狗已关闭；本次升级失败不会自动回滚");
         }
+    }
+
+    // 注册看门狗后、rename 前再检查一次：停止时要先取消刚注册的 timer，
+    // 否则它会在稍后把还没升级成功/已取消的旧版本当成升级失败来「回滚」。
+    if stop_requested(ctx) {
+        if let Some(unit) = &registered_watchdog {
+            stop_watchdog(unit);
+        }
+        cleanup_staging(&new_path, &pending_marker, &helper_path);
+        tracing::warn!("升级在替换前被撤销/停服停止，已取消看门狗 / upgrade stopped before replace; rollback watchdog cancelled");
+        return Err(anyhow!(
+            "升级已停止（撤销/停服），已取消看门狗 / upgrade stopped before replace; rollback watchdog cancelled"
+        ));
     }
 
     if let Err(e) = std::fs::rename(&new_path, &ctx.current_exe) {
@@ -429,6 +475,25 @@ pub async fn run<D: Downloader + ?Sized>(
             Err(re) => Err(anyhow!(
                 "替换 Agent 二进制失败（{}），且还原失败（{re}）：{e}",
                 ctx.current_exe.display()
+            )),
+        };
+    }
+
+    // rename 后、重启命令前还要检查：同步阶段若这时收到停止，先把旧二进制
+    // 换回去并取消看门狗，不能继续触发重启、让新版本覆盖撤销后的安全态。
+    if stop_requested(ctx) {
+        if let Some(unit) = &registered_watchdog {
+            stop_watchdog(unit);
+        }
+        let rollback = rollback_installed(&ctx.current_exe, &backup_path, &ctx.state_dir);
+        cleanup_staging(&new_path, &pending_marker, &helper_path);
+        tracing::warn!("升级在重启前被撤销/停服停止，已还原旧二进制 / upgrade stopped before restart; previous binary restored");
+        return match rollback {
+            Ok(()) => Err(anyhow!(
+                "升级已停止（撤销/停服），未重启且已还原旧二进制 / upgrade stopped before restart; previous binary restored"
+            )),
+            Err(re) => Err(anyhow!(
+                "升级已停止（撤销/停服），未重启，且还原旧二进制失败（{re}）/ upgrade stopped before restart and restoring the previous binary failed ({re})"
             )),
         };
     }
@@ -868,6 +933,13 @@ fn watchdog_window_secs(ctx: &UpgradeContext) -> u64 {
     ctx.watchdog.as_ref().map_or(0, |wd| wd.delay_secs)
 }
 
+/// 撤销/停服的停止标志是否已置位。`None` = 没有外部停止控制。
+fn stop_requested(ctx: &UpgradeContext) -> bool {
+    ctx.stop
+        .as_ref()
+        .is_some_and(|stop| stop.load(Ordering::SeqCst))
+}
+
 fn marker_age_secs(marker: &Path) -> Option<u64> {
     std::fs::metadata(marker)
         .ok()?
@@ -952,6 +1024,7 @@ mod tests {
     struct FakeDownloader {
         responses: HashMap<String, Vec<u8>>,
         calls: Mutex<Vec<String>>,
+        stop_on_download: Option<Arc<AtomicBool>>,
     }
 
     impl FakeDownloader {
@@ -959,6 +1032,7 @@ mod tests {
             Self {
                 responses: HashMap::new(),
                 calls: Mutex::new(Vec::new()),
+                stop_on_download: None,
             }
         }
 
@@ -970,11 +1044,20 @@ mod tests {
         fn calls(&self) -> Vec<String> {
             self.calls.lock().unwrap().clone()
         }
+
+        /// 模拟下载期间收到撤销/停服：只要开始下载就把共享停止标志置位。
+        fn stop_after_starting(mut self, stop: Arc<AtomicBool>) -> Self {
+            self.stop_on_download = Some(stop);
+            self
+        }
     }
 
     impl Downloader for FakeDownloader {
         fn download<'a>(&'a self, url: &'a str) -> DownloadFuture<'a> {
             self.calls.lock().unwrap().push(url.to_string());
+            if let Some(stop) = &self.stop_on_download {
+                stop.store(true, Ordering::SeqCst);
+            }
             let body = self.responses.get(url).cloned();
             Box::pin(
                 async move { body.ok_or_else(|| anyhow!("fake downloader: unexpected url {url}")) },
@@ -1005,6 +1088,7 @@ mod tests {
             restart_command: "true".into(),
             public_key: public.into(),
             watchdog: None,
+            stop: None,
         }
     }
 
@@ -1084,6 +1168,46 @@ mod tests {
         assert!(!with_suffix(&live, NEW_SUFFIX).exists());
         assert!(!with_suffix(&live, BACKUP_SUFFIX).exists());
         assert!(!state.join(PENDING_MARKER_FILE).exists());
+    }
+
+    /// 校验通过后、落盘前收到撤销/停服的 stop：必须停在检查点，不写 pending，
+    /// 不碰线上二进制与备份。覆盖「stop 只响应下载 await」的同步窗口。
+    #[tokio::test]
+    async fn stop_during_download_is_checked_before_disk_write() {
+        let dir = TempDir::new();
+        let live = live_binary(&dir);
+        let state = dir.path().join("state");
+        let (secret, public) = keypair();
+        let asset = b"new-agent";
+        let (manifest, sig) = signed_manifest(&secret, ASSET, asset);
+        let target = plan("0.6.0");
+        let stop = Arc::new(AtomicBool::new(false));
+        let downloader = FakeDownloader::new()
+            .with(&target.sums_url, manifest)
+            .with(&target.sig_url, sig)
+            .with(&target.asset_url, asset)
+            .stop_after_starting(stop.clone());
+        let mut ctx = context(&live, &state, "0.5.0", &public);
+        ctx.stop = Some(stop);
+
+        let err = run(&target, &ctx, &downloader).await.unwrap_err();
+        assert!(
+            format!("{err:#}").contains("停止"),
+            "应返回明确的停止原因：{err:#}"
+        );
+        assert_eq!(read(&live), b"old-agent", "stop 后不能落盘替换二进制");
+        assert!(
+            !with_suffix(&live, NEW_SUFFIX).exists(),
+            "不能留下升级暂存 .new"
+        );
+        assert!(
+            !with_suffix(&live, BACKUP_SUFFIX).exists(),
+            "落盘前停止不应创建备份"
+        );
+        assert!(
+            !state.join(PENDING_MARKER_FILE).exists(),
+            "落盘前停止不能写升级中标记"
+        );
     }
 
     #[tokio::test]

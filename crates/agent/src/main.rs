@@ -408,11 +408,14 @@ trait UpgradeExecutor {
     fn attempt<'a>(&'a self, plan: &'a AgentUpgradePlan, cfg: &'a Config) -> UpgradeFuture<'a>;
 }
 
-struct RealUpgradeExecutor;
+struct RealUpgradeExecutor {
+    stop: Arc<AtomicBool>,
+}
 
 impl UpgradeExecutor for RealUpgradeExecutor {
     fn attempt<'a>(&'a self, plan: &'a AgentUpgradePlan, cfg: &'a Config) -> UpgradeFuture<'a> {
-        Box::pin(async move { run_agent_upgrade(plan, cfg).await })
+        let stop = self.stop.clone();
+        Box::pin(async move { run_agent_upgrade(plan, cfg, stop).await })
     }
 }
 
@@ -431,7 +434,7 @@ struct UpgradeControl {
     wake: tokio::sync::Notify,
     /// 撤销 / 停服 / 退出后置 true：后台任务不再发起新尝试，并取消正在等待
     /// 下载的尝试（此时尚未落盘）。
-    stopped: AtomicBool,
+    stopped: Arc<AtomicBool>,
     /// 只由 [`UpgradeControl::stop`] 触发，和 `wake` 分开，避免新期望态误唤醒
     /// 等待停止的 select。
     stop_notify: tokio::sync::Notify,
@@ -447,7 +450,7 @@ impl UpgradeControl {
             retry: Mutex::new(upgrade::UpgradeRetry::new()),
             attempt_lock: tokio::sync::Mutex::new(()),
             wake: tokio::sync::Notify::new(),
-            stopped: AtomicBool::new(false),
+            stopped: Arc::new(AtomicBool::new(false)),
             stop_notify: tokio::sync::Notify::new(),
             done,
         }
@@ -455,6 +458,11 @@ impl UpgradeControl {
 
     fn is_stopped(&self) -> bool {
         self.stopped.load(Ordering::SeqCst)
+    }
+
+    /// 共享给升级执行器的停止标志；同步落盘/替换阶段也在检查点读取它。
+    fn stop_flag(&self) -> Arc<AtomicBool> {
+        self.stopped.clone()
     }
 
     /// 撤销 / 停服 / 退出：不再开始新升级，并唤醒/取消正在等待下载的尝试。
@@ -983,12 +991,22 @@ async fn main() -> Result<()> {
     // 断线重连：指数退避，上限 60s。
     // boot_id / 流量 seq / 采样基线都放在重连循环外：进程级身份不变，
     // 重连后既不会换 id，也不会把已经上报过的累计流量再报一遍。
+    let local = LocalState::load(&cfg);
+    let xray = Arc::new(XrayControl::new());
+    // 进程重启（尤其主控不可达）时不能等首份期望态才启用看门狗：
+    // 本地有效缓存或 Agent 管理路径上的 xray 配置仍在，就说明这台主机已纳管。
+    if xray_watchdog_should_restore_on_startup(&cfg, &local) {
+        xray.enable();
+        tracing::info!(
+            "检测到本地已应用缓存或受管 xray 配置，启动时直接启用看门狗 / found a valid applied cache or managed xray config; watchdog enabled at startup"
+        );
+    }
     let context = AgentContext {
         boot_id: uuid::Uuid::new_v4().to_string(),
         system_info,
         cpu_sampler: Mutex::new(cpu::CpuSampler::new()),
-        local: LocalState::load(&cfg),
-        xray: Arc::new(XrayControl::new()),
+        local,
+        xray,
         upgrade: Arc::new(UpgradeControl::new()),
         started: std::time::Instant::now(),
     };
@@ -997,7 +1015,9 @@ async fn main() -> Result<()> {
     let _upgrade_worker = spawn_upgrade_worker(
         context.upgrade.clone(),
         cfg.clone(),
-        Arc::new(RealUpgradeExecutor),
+        Arc::new(RealUpgradeExecutor {
+            stop: context.upgrade.stop_flag(),
+        }),
     );
     // xray 周期看门狗：不依赖配置变更或 WebSocket 心跳，进程被外部杀掉后
     // 下一个周期就会执行 restart_command 拉起。
@@ -1514,10 +1534,12 @@ where
 }
 
 /// 自升级会结束当前进程（pending 只在内存里）：退出前尽量把未确认流量报告
-/// 发出去并等主控 Ack，避免这一段增量随进程退出丢失。
+/// 发出去并等主控 Ack，避免这一段增量随进程退出丢失。调用方先 `freeze`
+/// 当前计数；这里会把 pending 以及等 ack 后解冻的后续快照都按顺序发送。
 ///
 /// 只处理 `TrafficAck`，其余帧直接忽略；等待有上限，主控不确认时宁可带着
-/// pending 退出也不阻塞升级。
+/// pending 退出也不阻塞升级。总等待窗口 2 秒；超时后仍可能丢掉等确认的
+/// 报告或尚未送出的冻结队列。
 async fn settle_traffic_before_upgrade(
     ws: &mut AgentSocket,
     sampler: &mut TrafficSampler,
@@ -1526,49 +1548,57 @@ async fn settle_traffic_before_upgrade(
     requires_ack: bool,
     awaiting_ack: &mut Option<u64>,
 ) -> bool {
-    if !sampler.has_pending() && awaiting_ack.is_none() {
-        return true;
-    }
-    if awaiting_ack.is_none() {
-        // 还没发出去（例如刚冻结）：先发，失败就放弃。
-        if send_pending_traffic(sampler, ws, boot_id, command, requires_ack, awaiting_ack)
-            .await
-            .is_err()
-        {
-            return false;
-        }
-    }
-    if !requires_ack || awaiting_ack.is_none() {
-        return !sampler.has_pending();
-    }
-    let Some(seq) = sampler.pending_seq() else {
-        return true;
-    };
     let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
     loop {
-        let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
-        if remaining.is_zero() {
-            return false;
+        if awaiting_ack.is_none() {
+            if !sampler.has_pending() && !sampler.has_frozen() {
+                return true;
+            }
+            // 还没发出去（例如刚冻结）或有冻结队列：先发，失败就放弃。
+            if send_pending_traffic(sampler, ws, boot_id, command, requires_ack, awaiting_ack)
+                .await
+                .is_err()
+            {
+                return false;
+            }
+            if awaiting_ack.is_none() {
+                // 旧主控发送成功即 ack，继续排空冻结快照；没有可发的就结束。
+                if sampler.has_pending() || sampler.has_frozen() {
+                    continue;
+                }
+                return true;
+            }
         }
-        match tokio::time::timeout(remaining, ws.next()).await {
-            Err(_) | Ok(None) | Ok(Some(Err(_))) => return false,
-            Ok(Some(Ok(Message::Text(text)))) => {
-                if let Ok(MasterMessage::TrafficAck {
-                    boot_id: ack_boot_id,
-                    seq: ack_seq,
-                }) = serde_json::from_str(&text)
-                {
-                    if ack_boot_id == boot_id && sampler.confirm(ack_seq) {
-                        *awaiting_ack = None;
-                        return true;
+        let Some(seq) = sampler.pending_seq() else {
+            *awaiting_ack = None;
+            continue;
+        };
+        loop {
+            let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+            if remaining.is_zero() {
+                return false;
+            }
+            match tokio::time::timeout(remaining, ws.next()).await {
+                Err(_) | Ok(None) | Ok(Some(Err(_))) => return false,
+                Ok(Some(Ok(Message::Text(text)))) => {
+                    if let Ok(MasterMessage::TrafficAck {
+                        boot_id: ack_boot_id,
+                        seq: ack_seq,
+                    }) = serde_json::from_str(&text)
+                    {
+                        if ack_boot_id == boot_id && sampler.confirm(ack_seq) {
+                            *awaiting_ack = None;
+                            break;
+                        }
                     }
                 }
+                Ok(Some(Ok(Message::Close(_)))) => return false,
+                Ok(Some(Ok(_))) => {}
             }
-            Ok(Some(Ok(Message::Close(_)))) => return false,
-            Ok(Some(Ok(_))) => {}
-        }
-        if sampler.pending_seq() != Some(seq) {
-            return !sampler.has_pending();
+            if sampler.pending_seq() != Some(seq) {
+                *awaiting_ack = None;
+                break;
+            }
         }
     }
 }
@@ -1764,8 +1794,21 @@ async fn run_once(
                             tracing::debug!(seq, "忽略非确认模式下的流量确认");
                         } else if sampler.confirm(seq) {
                             awaiting_ack = None;
-                            // 确认后才会在下一个采样周期继续采样、分配下一个 seq。
                             tracing::debug!(seq, "流量上报已确认，推进采样基线");
+                            // 确认后若还有重启前冻结的快照，立刻生成并发送下一份
+                            // 报告，不等下一个 60s 采样周期；冻结快照可能来自
+                            // xray 重启前，早发出去才能更早缩小退出丢失窗口。
+                            if sampler.has_frozen() {
+                                send_pending_traffic(
+                                    sampler,
+                                    &mut ws,
+                                    boot_id,
+                                    &cfg.stats_query_command,
+                                    traffic_ack_required,
+                                    &mut awaiting_ack,
+                                )
+                                .await?;
+                            }
                         } else {
                             // 错误/过期的 seq：不动 pending，等真正的确认或重连重发。
                             tracing::warn!(
@@ -1778,15 +1821,20 @@ async fn run_once(
                     Ok(MasterMessage::Desired(state)) => {
                         // 版本相同但配置哈希变了（手工改过、或主控用同一版本重发了
                         // 不同的配置）也必须收敛；只靠版本号会永远停在旧配置上。
-                        // 应用配置可能重启 Xray：先把当前累计计数冻结进 pending，
-                        // 重启后计数归零，若不在重启前采样，这段增量会永久丢失。
-                        // 已有未确认报告时不能覆盖它，交给协议 35 的确认/重试路径。
-                        // 正常 Desired 一定在注册 Ack 之后。send_pending_traffic
-                        // 会先采样冻结 pending，然后**立刻** ws.send + flush，再
-                        // 进入 apply/restart，不能等下一个 60s 采样周期：连续两次
-                        // 应用或升级退出前，pending 都可能在等待期间被进程退出
-                        // 清掉。已有 awaiting_ack 时它内部空转，不会覆盖、不会
-                        // 重采样同一个 seq。
+                        // 应用配置可能重启 Xray：先把当前累计计数冻结，重启后
+                        // 计数归零，若不在重启前采样，这段增量会永久丢失。
+                        // `freeze` 在已有 pending 等 ack 时不会覆盖它，而是把快照
+                        // 排到 frozen 队列，等 ack 后按顺序分配下一个 seq；没有
+                        // pending 时则直接暂存成待发送报告。
+                        if let Err(error) = sampler.freeze(&cfg.stats_query_command) {
+                            tracing::warn!(
+                                %error,
+                                "应用配置前冻结流量失败（重启后这段计数可能丢失）"
+                            );
+                        }
+                        // 正常 Desired 一定在注册 Ack 之后。冻结后**立刻**发送并
+                        // flush，再进入 apply/restart，不能等下一个 60s 采样周期；
+                        // 已有 awaiting_ack 时这里只确认 pending 不重复发送。
                         if traffic_registered {
                             send_pending_traffic(
                                 sampler,
@@ -1797,16 +1845,6 @@ async fn run_once(
                                 &mut awaiting_ack,
                             )
                             .await?;
-                        } else if awaiting_ack.is_none() {
-                            // 防御性：万一在 Ack 之前收到 Desired，至少先冻结，
-                            // 等注册后由 Ack 分支补发同一个 seq。
-                            match sampler.next_report(&cfg.stats_query_command) {
-                                Ok(_) => {}
-                                Err(error) => tracing::warn!(
-                                    %error,
-                                    "应用配置前采样流量失败（重启后这段计数可能丢失）"
-                                ),
-                            }
                         }
                         let applied = context.local.applied_version();
                         let outcome = {
@@ -1941,6 +1979,17 @@ async fn run_once(
                 // 后台任务已经替换好二进制并触发重启命令：当前进程必须退场，
                 // 让 systemd 拉起新版本（也避免旧进程和新进程同时在线）。
                 if let Some(version) = context.upgrade.upgraded_version() {
+                    // 升级退场前也冻结当前计数，不能只发上一份已暂存报告；
+                    // 否则上一次采样之后的增量会随进程退出丢失。已有 pending
+                    // 等 ack 时 freeze 只入队，不覆盖 pending。
+                    if traffic_registered {
+                        if let Err(error) = sampler.freeze(&cfg.stats_query_command) {
+                            tracing::warn!(
+                                %error,
+                                "升级退出前冻结流量失败（这段计数可能丢失）"
+                            );
+                        }
+                    }
                     // 进程退出前尽量等未确认的流量报告被主控确认，
                     // 否则 pending 只在内存里、会随进程退出丢失。
                     if traffic_registered
@@ -2175,6 +2224,7 @@ async fn apply_state(
 async fn run_agent_upgrade(
     plan: &AgentUpgradePlan,
     cfg: &Config,
+    stop: Arc<AtomicBool>,
 ) -> Result<upgrade::UpgradeOutcome> {
     let current_exe = std::env::current_exe().context("无法确定 Agent 可执行文件路径")?;
     let watchdog = if cfg.upgrade_watchdog_secs == 0 || cfg.upgrade_systemd_run.trim().is_empty() {
@@ -2193,6 +2243,7 @@ async fn run_agent_upgrade(
         restart_command: cfg.upgrade_restart_command.clone(),
         public_key: pierwave_common::release::embedded_public_key().to_string(),
         watchdog,
+        stop: Some(stop),
     };
     upgrade::run(
         plan,
@@ -3039,6 +3090,22 @@ async fn wait_until_watchdog_disabled(
             return;
         }
     }
+}
+
+/// 启动时是否直接启用看门狗。
+///
+/// 判断只看 Agent 自己的状态：已有有效的已应用缓存，或 Agent 管理路径
+/// `xray_config_path` 上已有非空配置，就认为这台主机已经纳管过、xray 可以按
+/// 磁盘上的受管配置恢复。全新 Agent（没有缓存也没有受管配置）返回 false，
+/// 避免首次成功 apply 前把系统里无关的 xray 拉起来。
+fn xray_watchdog_should_restore_on_startup(cfg: &Config, local: &LocalState) -> bool {
+    if cfg.xray_config_path.trim().is_empty() {
+        return false;
+    }
+    if local.applied_is_intact(Path::new(&cfg.xray_config_path)) {
+        return true;
+    }
+    std::fs::metadata(&cfg.xray_config_path).is_ok_and(|meta| meta.is_file() && meta.len() > 0)
 }
 
 /// 进程级周期看门狗：首次成功应用配置后才开始，每 `xray_watchdog_interval_ms`
@@ -5963,7 +6030,7 @@ mod tests {
             let mut traffic_seen = false;
             let mut apply_failed = false;
             let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
-            while !(heartbeat_seen && traffic_seen) {
+            while !(heartbeat_seen && traffic_seen && apply_failed) {
                 let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
                 let frame = tokio::time::timeout(remaining, ws.next())
                     .await
@@ -7243,6 +7310,229 @@ mod tests {
         std::fs::remove_file(&healthy).unwrap();
         tokio::time::sleep(Duration::from_millis(150)).await;
         assert!(!healthy.exists(), "撤销后看门狗不得再把 xray 拉起来");
+    }
+
+    /// 启动看门狗判定：有效已应用缓存或 Agent 管理路径上的非空配置才恢复；
+    /// 全新 Agent（无缓存、无配置）以及空配置都不能误启用。
+    #[test]
+    fn watchdog_startup_restore_requires_cache_or_managed_config() {
+        let dir = TempDir::new();
+        let xray_config = dir.path().join("config.json");
+        let toml = format!(
+            "master_url = \"http://127.0.0.1:8787\"\n\
+             token = \"t\"\n\
+             xray_config_path = \"{}\"\n\
+             state_dir = \"{}\"\n",
+            xray_config.display(),
+            dir.path().display()
+        );
+        let cfg: Config = toml::from_str(&toml).unwrap();
+
+        let fresh = LocalState::load(&cfg);
+        assert!(!xray_watchdog_should_restore_on_startup(&cfg, &fresh));
+
+        // 磁盘上已有 Agent 管理路径的配置文件：即使没有缓存也直接启用。
+        std::fs::write(&xray_config, b"{\"inbounds\":[]}").unwrap();
+        let disk_only = LocalState::load(&cfg);
+        assert!(disk_only.applied_fingerprint().is_none());
+        assert!(xray_watchdog_should_restore_on_startup(&cfg, &disk_only));
+
+        // 有效的已应用缓存同样满足启动恢复条件。
+        let content = std::fs::read(&xray_config).unwrap();
+        state::save_applied(
+            dir.path(),
+            &state::AppliedConfig {
+                version: 1,
+                config_sha256: state::sha256_hex(&content),
+                fingerprint: "f".into(),
+                files: Vec::new(),
+                server_id: "srv-a".into(),
+                token_fingerprint: state::token_fingerprint("t"),
+                restart_pending: false,
+            },
+        )
+        .unwrap();
+        let cached = LocalState::load(&cfg);
+        assert!(cached.applied_fingerprint().is_some());
+        assert!(xray_watchdog_should_restore_on_startup(&cfg, &cached));
+
+        // 空文件不是「已有受管配置」；缓存也被清掉后保持关闭。
+        std::fs::remove_file(state::applied_path(dir.path())).unwrap();
+        std::fs::write(&xray_config, b"").unwrap();
+        let empty = LocalState::load(&cfg);
+        assert!(empty.applied_fingerprint().is_none());
+        assert!(!xray_watchdog_should_restore_on_startup(&cfg, &empty));
+    }
+
+    /// 启动时按受管路径上的配置直接启用看门狗：xray 被杀后会被拉起；
+    /// 主控撤销走真实停服流程后看门狗退出，不再拉起。
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn startup_watchdog_restores_managed_config_and_stops_after_revocation() {
+        let dir = TempDir::new();
+        let healthy = dir.path().join("xray-alive");
+        let counter = dir.path().join("watchdog-restarts");
+        let restart = dir.path().join("restart.sh");
+        write_exec_script(
+            &restart,
+            &format!(
+                "#!/bin/sh\necho x >> \"{}\"\ntouch \"{}\"\nexit 0\n",
+                counter.display(),
+                healthy.display()
+            ),
+        );
+        let health = dir.path().join("health.sh");
+        write_exec_script(
+            &health,
+            &format!(
+                "#!/bin/sh\n[ -f \"{}\" ] && exit 0\nexit 1\n",
+                healthy.display()
+            ),
+        );
+        let stop_script = dir.path().join("stop-xray.sh");
+        write_exec_script(
+            &stop_script,
+            &format!("#!/bin/sh\nrm -f \"{}\"\n", healthy.display()),
+        );
+        let xray_config = dir.path().join("config.json");
+        std::fs::write(&xray_config, "{}").unwrap();
+        let toml = format!(
+            "master_url = \"http://127.0.0.1:8787\"\n\
+             token = \"t\"\n\
+             xray_config_path = \"{}\"\n\
+             restart_command = \"{}\"\n\
+             xray_stop_command = \"{}\"\n\
+             stats_query_command = \"{}\"\n\
+             restart_timeout_secs = 30\n\
+             health_check_attempts = 1\n\
+             health_check_interval_ms = 1\n\
+             health_check_timeout_ms = 10000\n\
+             xray_watchdog_interval_ms = 200\n\
+             state_dir = \"{}\"\n",
+            xray_config.display(),
+            restart.display(),
+            stop_script.display(),
+            health.display(),
+            dir.path().display(),
+        );
+        let cfg: Config = toml::from_str(&toml).unwrap();
+        let local = test_local(dir.path());
+        assert!(
+            xray_watchdog_should_restore_on_startup(&cfg, &local),
+            "磁盘上已有受管配置，启动时必须启用看门狗"
+        );
+        let control = Arc::new(XrayControl::new());
+        control.enable();
+        let watchdog = tokio::spawn(run_xray_watchdog(cfg.clone(), control.clone()));
+
+        // 并行跑全量测试时进程负载较高，给子进程探活/重启留更宽的窗口；
+        // 首次恢复失败的 5 秒退避也必须覆盖。
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(20);
+        while !healthy.is_file() {
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "启动看门狗必须在期限内拉起 xray"
+            );
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        let restarts = || {
+            std::fs::read_to_string(&counter)
+                .unwrap_or_default()
+                .lines()
+                .count()
+        };
+        assert_eq!(restarts(), 1, "启动后看门狗必须把不存在的 xray 拉起一次");
+
+        // 真实撤销流程：disable → 等锁 → 停 xray → 删受管配置并清缓存。
+        let mut engines = test_engines(dir.path());
+        let tc_manager = Arc::new(Mutex::new(tc::TcManager::new(
+            None,
+            dir.path().join("tc-originals.json"),
+        )));
+        let nft_cleanup = engines.nftables_cleanup();
+        stop_managed_services_for_revocation(
+            &cfg,
+            &mut engines,
+            &tc_manager,
+            &nft_cleanup,
+            &local,
+            &control,
+        )
+        .await;
+        assert!(!control.is_active());
+        tokio::time::timeout(Duration::from_secs(10), watchdog)
+            .await
+            .expect("撤销停用后看门狗任务必须退出")
+            .unwrap();
+        let restarts_after_revocation = restarts();
+        tokio::time::sleep(Duration::from_millis(400)).await;
+        assert!(!healthy.exists(), "撤销后看门狗不得再把 xray 拉起来");
+        assert_eq!(
+            restarts(),
+            restarts_after_revocation,
+            "撤销后不得再执行 restart_command"
+        );
+    }
+
+    /// 全新 Agent 没有缓存也没有受管配置：即使 xray 不可用也不得启动看门狗。
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn fresh_agent_does_not_enable_watchdog_without_cache_or_config() {
+        let dir = TempDir::new();
+        let healthy = dir.path().join("xray-alive");
+        let counter = dir.path().join("watchdog-restarts");
+        let restart = dir.path().join("restart.sh");
+        write_exec_script(
+            &restart,
+            &format!(
+                "#!/bin/sh\necho x >> \"{}\"\ntouch \"{}\"\nexit 0\n",
+                counter.display(),
+                healthy.display()
+            ),
+        );
+        let health = dir.path().join("health.sh");
+        write_exec_script(
+            &health,
+            &format!(
+                "#!/bin/sh\n[ -f \"{}\" ] && exit 0\nexit 1\n",
+                healthy.display()
+            ),
+        );
+        let toml = format!(
+            "master_url = \"http://127.0.0.1:8787\"\n\
+             token = \"t\"\n\
+             xray_config_path = \"{}\"\n\
+             restart_command = \"{}\"\n\
+             stats_query_command = \"{}\"\n\
+             restart_timeout_secs = 30\n\
+             health_check_attempts = 1\n\
+             health_check_interval_ms = 1\n\
+             health_check_timeout_ms = 10000\n\
+             xray_watchdog_interval_ms = 100\n\
+             state_dir = \"{}\"\n",
+            dir.path().join("config.json").display(),
+            restart.display(),
+            health.display(),
+            dir.path().display(),
+        );
+        let cfg: Config = toml::from_str(&toml).unwrap();
+        let local = test_local(dir.path());
+        assert!(!xray_watchdog_should_restore_on_startup(&cfg, &local));
+        let control = Arc::new(XrayControl::new());
+        let watchdog = tokio::spawn(run_xray_watchdog(cfg.clone(), control.clone()));
+
+        tokio::time::sleep(Duration::from_millis(400)).await;
+        assert!(!healthy.exists(), "无配置的全新 Agent 不得拉起 xray");
+        assert_eq!(
+            std::fs::read_to_string(&counter)
+                .unwrap_or_default()
+                .lines()
+                .count(),
+            0,
+            "未启用时不得执行 restart_command"
+        );
+        watchdog.abort();
+        let _ = watchdog.await;
     }
 
     /// 卡住的 restart_command 必须在超时后被杀掉，并回滚旧配置。
