@@ -424,6 +424,7 @@ mod tests {
             listen_port: 8443,
             target_host: "10.0.0.2".into(),
             target_port: 443,
+            resolved_ip: None,
             targets: Vec::new(),
             strategy: Default::default(),
             engine: Default::default(),

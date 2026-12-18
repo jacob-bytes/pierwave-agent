@@ -923,12 +923,26 @@ pub async fn resolve_targets(rule: &DesiredForward) -> Result<Vec<ResolvedEndpoi
     if multi && !supports_strategy(rule.strategy) {
         return Err(unsupported_strategy_reason(rule.strategy).to_string());
     }
-    let entries: Vec<(&str, i64, u32)> = if rule.targets.is_empty() {
-        vec![(rule.target_host.as_str(), rule.target_port, 1)]
+    // (原始 host 用于日志/报错, 实际连接 host, port, weight)。合法 pin 优先
+    // 连接 pin IP；非法/空 pin 由 dns_pin 统一回退原 host。
+    let entries: Vec<(&str, &str, i64, u32)> = if rule.targets.is_empty() {
+        vec![(
+            rule.target_host.as_str(),
+            crate::dns_pin::single_target_connect_host(rule),
+            rule.target_port,
+            1,
+        )]
     } else {
         rule.targets
             .iter()
-            .map(|target| (target.host.as_str(), target.port, target.weight))
+            .map(|target| {
+                (
+                    target.host.as_str(),
+                    crate::dns_pin::target_connect_host(target),
+                    target.port,
+                    target.weight,
+                )
+            })
             .collect()
     };
     if entries.is_empty() {
@@ -939,12 +953,12 @@ pub async fn resolve_targets(rule: &DesiredForward) -> Result<Vec<ResolvedEndpoi
     }
 
     let mut resolved: Vec<ResolvedEndpoint> = Vec::with_capacity(entries.len());
-    for (host, port, weight) in entries {
+    for (host, connect_host, port, weight) in entries {
         let port = u16::try_from(port).map_err(|_| format!("目标端口不合法：{port}"))?;
-        let addr = if let Ok(ip) = host.parse::<IpAddr>() {
+        let addr = if let Ok(ip) = connect_host.parse::<IpAddr>() {
             SocketAddr::new(ip, port)
         } else {
-            let mut addrs = tokio::net::lookup_host((host, port))
+            let mut addrs = tokio::net::lookup_host((connect_host, port))
                 .await
                 .map_err(|error| format!("解析目标 {host}:{port} 失败：{error}"))?;
             addrs
@@ -1246,6 +1260,7 @@ mod tests {
             listen_port: port,
             target_host: host.into(),
             target_port,
+            resolved_ip: None,
             targets: Vec::new(),
             strategy: ForwardStrategy::RoundRobin,
             engine: ForwardEngine::Nftables,
@@ -1270,12 +1285,14 @@ mod tests {
                 host: "1.1.1.1".into(),
                 port: 80,
                 server_id: "a".into(),
+                resolved_ip: None,
                 weight: 1,
             },
             ForwardTarget {
                 host: "2.2.2.2".into(),
                 port: 8080,
                 server_id: "b".into(),
+                resolved_ip: None,
                 weight: 1,
             },
         ]
@@ -1863,6 +1880,61 @@ table inet pierwave {
             vec![
                 "1.1.1.1:80".parse().unwrap(),
                 "2.2.2.2:8080".parse().unwrap()
+            ]
+        );
+    }
+
+    /// DNAT 目标地址用 pin IP；原 host 只留在日志/报错里。用 `.invalid`
+    /// 域名证明没有走本地 DNS。
+    #[tokio::test]
+    async fn dnat_target_uses_pinned_ip_without_dns() {
+        let mut spec = rule("f1", 8080, "dnat-pin.invalid", 80);
+        spec.resolved_ip = Some("203.0.113.10".into());
+        let targets = resolve_targets(&spec).await.unwrap();
+        assert_eq!(targets.len(), 1);
+        assert_eq!(targets[0].addr, "203.0.113.10:80".parse().unwrap());
+
+        let mut invalid = rule("f2", 8080, "127.0.0.1", 80);
+        invalid.resolved_ip = Some("not-an-ip".into());
+        assert_eq!(
+            resolve_targets(&invalid).await.unwrap()[0].addr,
+            "127.0.0.1:80".parse().unwrap(),
+            "非法 pin 必须回退原 host"
+        );
+        invalid.resolved_ip = Some(String::new());
+        assert_eq!(
+            resolve_targets(&invalid).await.unwrap()[0].addr,
+            "127.0.0.1:80".parse().unwrap(),
+            "空 pin 必须回退原 host"
+        );
+    }
+
+    /// 多目标逐目标 pin：每个候选 DNS 都不去查，DNAT 列表保留各自固定 IP。
+    #[tokio::test]
+    async fn multi_target_dnat_resolves_each_pinned_ip() {
+        let mut spec = rule("f1", 8080, "first.pin.invalid", 80);
+        spec.targets = vec![
+            ForwardTarget {
+                host: "first.pin.invalid".into(),
+                port: 80,
+                server_id: "a".into(),
+                resolved_ip: Some("203.0.113.11".into()),
+                weight: 1,
+            },
+            ForwardTarget {
+                host: "second.pin.invalid".into(),
+                port: 8080,
+                server_id: "b".into(),
+                resolved_ip: Some("2001:db8::12".into()),
+                weight: 1,
+            },
+        ];
+        let targets = resolve_targets(&spec).await.unwrap();
+        assert_eq!(
+            targets.iter().map(|t| t.addr).collect::<Vec<_>>(),
+            vec![
+                "203.0.113.11:80".parse().unwrap(),
+                "[2001:db8::12]:8080".parse().unwrap()
             ]
         );
     }

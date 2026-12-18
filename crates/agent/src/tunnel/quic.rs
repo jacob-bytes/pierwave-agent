@@ -110,7 +110,7 @@ use tokio::time::timeout;
 use super::handshake::{self, ClientHello, HandshakeError, ServerHello};
 use super::pinned;
 use super::whitelist::{self, TargetRule};
-use super::{Metrics, TargetAddr, HANDSHAKE_TIMEOUT};
+use super::{Metrics, TargetAddr, TargetPin, HANDSHAKE_TIMEOUT};
 
 /// QUIC 的 ALPN。两端必须一致；写进 rustls 配置后，QUIC 握手会协商它。
 ///
@@ -485,6 +485,8 @@ struct QuicUdpCtx {
     /// 与 TCP 路径共用的连接槽计数 / 超限 warn。
     tcp_metrics: Arc<Metrics>,
     max_connections: usize,
+    /// 首帧目标匹配时使用的 DNS pin（口径见 [`TargetPin`]）。
+    target_pin: Option<TargetPin>,
 }
 
 /// QUIC 服务端的身份来源。两者都走 TLS 1.3，区别只在证书从哪里来。
@@ -522,6 +524,8 @@ pub(super) struct QuicUdpServerConfig {
     /// 与 TCP 路径共用连接上限。
     pub(super) tcp_metrics: Arc<Metrics>,
     pub(super) max_connections: usize,
+    /// 首帧目标匹配时使用的 DNS pin；`None` = 按原 host 解析。
+    pub(super) target_pin: Option<TargetPin>,
 }
 
 /// UDP 中继的 QUIC 服务端。
@@ -589,6 +593,7 @@ impl QuicUdpServer {
                 metrics: Arc::new(QuicUdpMetrics::default()),
                 tcp_metrics: config.tcp_metrics,
                 max_connections: config.max_connections,
+                target_pin: config.target_pin,
             }),
         })
     }
@@ -925,7 +930,13 @@ impl QuicUdpCtx {
             }
         }
 
-        let upstream = match timeout(CONNECT_TIMEOUT, connect_upstream(target)).await {
+        let pinned = self.target_pin.as_ref().and_then(|pin| pin.apply(target));
+        let upstream = match timeout(
+            CONNECT_TIMEOUT,
+            connect_upstream(pinned.as_ref().unwrap_or(target)),
+        )
+        .await
+        {
             Ok(Ok(socket)) => Arc::new(socket),
             Ok(Err(error)) => {
                 tracing::warn!(%peer, ?target, %error, "UDP 中继会话建连失败，丢弃数据报 / UDP relay session connect failed, dropping the datagram");

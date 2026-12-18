@@ -871,7 +871,10 @@ impl ProbeMode {
 /// 一个下一跳成员：地址 + 用于回报给主控的 server_id。
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct ProbeTarget {
+    /// 原 host（日志与白名单语义用，绝不换成 pin IP）。
     host: String,
+    /// 实际探测/连接用的 host：合法 pin 优先，否则回退 `host`。
+    connect_host: String,
     port: i64,
     server_id: String,
 }
@@ -1551,8 +1554,10 @@ async fn probe_rule(spec: &ProbeSpec) -> (tls_probe::ProbeError, Vec<TargetProbe
 /// 按规则类型选探针：明文只做 TCP 握手，加密做完整 TLS 握手。
 async fn probe_target(mode: &ProbeMode, target: &ProbeTarget) -> tls_probe::TimedProbe {
     match mode {
-        ProbeMode::Tcp => probe_tcp_timed(&target.host, target.port).await,
-        ProbeMode::Tls { sni } => tls_probe::probe_timed(&target.host, target.port, sni).await,
+        ProbeMode::Tcp => probe_tcp_timed(&target.connect_host, target.port).await,
+        ProbeMode::Tls { sni } => {
+            tls_probe::probe_timed(&target.connect_host, target.port, sni).await
+        }
     }
 }
 
@@ -1990,6 +1995,7 @@ fn probe_targets(rule: &DesiredForward) -> Vec<ProbeTarget> {
     if rule.targets.is_empty() {
         vec![ProbeTarget {
             host: rule.target_host.clone(),
+            connect_host: crate::dns_pin::single_target_connect_host(rule).to_string(),
             port: rule.target_port,
             server_id: String::new(),
         }]
@@ -1998,6 +2004,7 @@ fn probe_targets(rule: &DesiredForward) -> Vec<ProbeTarget> {
             .iter()
             .map(|target| ProbeTarget {
                 host: target.host.clone(),
+                connect_host: crate::dns_pin::target_connect_host(target).to_string(),
                 port: target.port,
                 server_id: target.server_id.clone(),
             })
@@ -2008,11 +2015,14 @@ fn probe_targets(rule: &DesiredForward) -> Vec<ProbeTarget> {
 /// 规则的目标列表：`targets` 为空时退回旧主控的单目标字段。
 fn rule_targets(rule: &DesiredForward) -> Vec<(&str, i64)> {
     if rule.targets.is_empty() {
-        vec![(rule.target_host.as_str(), rule.target_port)]
+        vec![(
+            crate::dns_pin::single_target_connect_host(rule),
+            rule.target_port,
+        )]
     } else {
         rule.targets
             .iter()
-            .map(|target| (target.host.as_str(), target.port))
+            .map(|target| (crate::dns_pin::target_connect_host(target), target.port))
             .collect()
     }
 }
@@ -2487,6 +2497,7 @@ mod tests {
             listen_port,
             target_host: String::new(),
             target_port: 0,
+            resolved_ip: None,
             targets: Vec::new(),
             strategy: Default::default(),
             engine: ForwardEngine::Realm,
@@ -2504,6 +2515,7 @@ mod tests {
                 host: (*host).into(),
                 port: *port,
                 server_id: String::new(),
+                resolved_ip: None,
                 weight: pierwave_proto::default_target_weight(),
             });
         }
@@ -2528,6 +2540,7 @@ mod tests {
                 host: (*host).into(),
                 port: *port,
                 server_id: String::new(),
+                resolved_ip: None,
                 weight: *weight,
             });
         }
@@ -2577,6 +2590,56 @@ mod tests {
         assert!(!toml.contains("balance"), "单目标不写 balance");
         assert!(toml.contains("no_tcp = false"), "{toml}");
         assert!(toml.contains("use_udp = true"), "{toml}");
+    }
+
+    /// realm 的 remote 用 pin IP，但 remote_transport 的 SNI 仍必须是原域名；
+    /// 单目标兼容字段与多目标逐目标两套 pin 都要生效。
+    #[test]
+    fn realm_config_pins_remote_but_keeps_domain_sni() {
+        let mut single = realm_rule("r-single", 30001, &[("hop.example.com", 443)]);
+        single.targets.clear();
+        single.target_host = "hop.example.com".into();
+        single.target_port = 443;
+        single.resolved_ip = Some("203.0.113.10".into());
+        single.remote_transport = Some("tls;sni=hop.example.com".into());
+        single.disable_udp = true;
+        let toml = render(&[single]);
+        assert!(
+            toml.contains("remote = \"203.0.113.10:443\""),
+            "单目标 remote 必须用 pin IP：{toml}"
+        );
+        assert!(
+            toml.contains("remote_transport = \"tls;sni=hop.example.com\""),
+            "SNI 必须保持原域名：{toml}"
+        );
+
+        let mut multi = realm_rule(
+            "r-multi",
+            30002,
+            &[("a.hop.example.com", 443), ("b.hop.example.com", 8443)],
+        );
+        multi.targets[0].resolved_ip = Some("203.0.113.11".into());
+        multi.targets[1].resolved_ip = Some("2001:db8::12".into());
+        multi.remote_transport = Some("tls;sni=hop.example.com".into());
+        multi.disable_udp = true;
+        let toml = render(&[multi]);
+        assert!(toml.contains("remote = \"203.0.113.11:443\""), "{toml}");
+        assert!(
+            toml.contains("extra_remotes = [\"[2001:db8::12]:8443\"]"),
+            "逐目标 pin（含 IPv6 方括号）必须写进 extra_remotes：{toml}"
+        );
+        assert!(
+            toml.contains("remote_transport = \"tls;sni=hop.example.com\""),
+            "SNI 不因 pin IPv6 被替换：{toml}"
+        );
+
+        let mut fallback = realm_rule("r-fallback", 30003, &[("10.0.0.2", 443)]);
+        fallback.targets[0].resolved_ip = Some("not-an-ip".into());
+        let toml = render(&[fallback]);
+        assert!(
+            toml.contains("remote = \"10.0.0.2:443\""),
+            "非法 pin 必须回退原 host：{toml}"
+        );
     }
 
     #[test]
@@ -2847,6 +2910,7 @@ mod tests {
             plaintext_spec.targets,
             vec![ProbeTarget {
                 host: "10.0.0.4".into(),
+                connect_host: "10.0.0.4".into(),
                 port: 443,
                 server_id: String::new(),
             }]
@@ -2868,17 +2932,56 @@ mod tests {
             vec![
                 ProbeTarget {
                     host: "10.0.0.2".into(),
+                    connect_host: "10.0.0.2".into(),
                     port: 443,
                     server_id: "srv-g1-a".into(),
                 },
                 ProbeTarget {
                     host: "10.0.0.3".into(),
+                    connect_host: "10.0.0.3".into(),
                     port: 443,
                     server_id: "srv-g1-b".into(),
                 },
             ],
             "组内每个成员都要探测，并带上 server_id 供主控聚合"
         );
+    }
+
+    /// 探针连接用 pin IP，但结构和日志里的 host 仍是原域名；TLS 的 SNI
+    /// 也仍取 remote_transport 的原域名，不能被 pin 改掉。
+    #[test]
+    fn probe_specs_use_pinned_connect_host_without_changing_host_or_sni() {
+        let mut rule = realm_rule("r-pin", 30001, &[("hop.pin.invalid", 443)]);
+        rule.targets[0].resolved_ip = Some("203.0.113.20".into());
+        rule.targets[0].server_id = "srv-pin".into();
+        rule.remote_transport = Some("tls;sni=Hop.Example.com".into());
+        rule.disable_udp = true;
+        let specs = probe_specs(&[rule]);
+        let spec = &specs[0];
+        assert_eq!(
+            spec.mode,
+            ProbeMode::Tls {
+                sni: "Hop.Example.com".into()
+            },
+            "SNI 必须保持原域名"
+        );
+        assert_eq!(spec.targets[0].host, "hop.pin.invalid");
+        assert_eq!(spec.targets[0].connect_host, "203.0.113.20");
+        assert_eq!(spec.targets[0].server_id, "srv-pin");
+
+        let mut single = realm_rule("r-single-pin", 30002, &[("single.pin.invalid", 443)]);
+        single.targets.clear();
+        single.target_host = "single.pin.invalid".into();
+        single.target_port = 443;
+        single.resolved_ip = Some("2001:db8::21".into());
+        let targets = probe_targets(&single);
+        assert_eq!(targets[0].host, "single.pin.invalid");
+        assert_eq!(targets[0].connect_host, "2001:db8::21");
+
+        let mut invalid = realm_rule("r-invalid", 30003, &[("fallback.example", 443)]);
+        invalid.targets[0].resolved_ip = Some("bad-ip".into());
+        let targets = probe_targets(&invalid);
+        assert_eq!(targets[0].connect_host, "fallback.example");
     }
 
     #[test]
@@ -2996,6 +3099,7 @@ mod tests {
             mode: ProbeMode::Tcp,
             targets: vec![ProbeTarget {
                 host: host.into(),
+                connect_host: host.into(),
                 port,
                 server_id: String::new(),
             }],
@@ -3021,6 +3125,31 @@ mod tests {
             (1..=5000).contains(&latency),
             "本机回环 RTT 必须在 1..5000ms：{latency}"
         );
+        drop(listener);
+    }
+
+    /// 带 pin 的 `ProbeTarget` 真正连接 pin IP；host 用 `.invalid` 域名，
+    /// 若探针仍按原 host 解析 DNS 必然失败。
+    #[tokio::test]
+    async fn pinned_probe_connects_pin_ip_without_dns() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = i64::from(listener.local_addr().unwrap().port());
+        let spec = ProbeSpec {
+            id: "chain-pin".into(),
+            mode: ProbeMode::Tcp,
+            targets: vec![ProbeTarget {
+                host: "probe.pin.invalid".into(),
+                connect_host: "127.0.0.1".into(),
+                port,
+                server_id: "srv-probe".into(),
+            }],
+        };
+        let (error, probes) = probe_rule(&spec).await;
+        assert_eq!(error, None, "pin IP 的本地监听必须探测成功");
+        assert_eq!(probes.len(), 1);
+        assert!(probes[0].ok);
+        assert_eq!(probes[0].server_id, "srv-probe");
+        assert!(probes[0].latency_ms.is_some());
         drop(listener);
     }
 

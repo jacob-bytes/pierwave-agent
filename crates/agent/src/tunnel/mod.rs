@@ -62,6 +62,7 @@ mod whitelist;
 use std::collections::HashMap;
 use std::fmt;
 use std::io;
+use std::net::IpAddr;
 use std::path::{Path, PathBuf};
 use std::pin::Pin;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
@@ -95,6 +96,70 @@ pub use self::modes::{
 };
 pub use self::supervisor::TunnelSupervisor;
 pub use self::whitelist::TargetRule;
+
+/// Agent 侧的隧道目标 DNS pin：把一个「原域名 + 端口」固定到主控解析的 IP。
+///
+/// 只在 `(host, port)` 与 `DesiredForward.target_host/target_port` 完全匹配时
+/// 生效。白名单、日志、状态回报始终使用原域名/原 host；pin 只替换真正发起
+/// 连接时的地址，TLS 的 ServerName 仍由原域名派生。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct TargetPin {
+    host: String,
+    port: u16,
+    ip: IpAddr,
+}
+
+impl TargetPin {
+    /// 从期望态的单目标兼容字段构造 pin（`resolved_ip` 非法/空 → `None`）。
+    pub(crate) fn from_forward(spec: &pierwave_proto::DesiredForward) -> Option<Self> {
+        let ip = crate::dns_pin::pinned_ip(spec.resolved_ip.as_deref())?;
+        let port = u16::try_from(spec.target_port)
+            .ok()
+            .filter(|port| *port != 0)?;
+        let host = normalize_pin_host(&spec.target_host);
+        if host.is_empty() {
+            return None;
+        }
+        Some(Self { host, port, ip })
+    }
+
+    /// 仅用于测试/内部构造。
+    #[cfg(test)]
+    pub(crate) fn new(host: &str, port: u16, ip: IpAddr) -> Self {
+        Self {
+            host: normalize_pin_host(host),
+            port,
+            ip,
+        }
+    }
+
+    pub(crate) fn ip(&self) -> IpAddr {
+        self.ip
+    }
+
+    /// 该 pin 是否恰好对应这个原始 host:port。
+    pub(crate) fn covers(&self, host: &str, port: u16) -> bool {
+        port == self.port && normalize_pin_host(host) == self.host
+    }
+
+    /// 若目标是本 pin 的原域名，返回固定 IP 的 socket 地址。
+    pub(crate) fn socket_for(&self, target: &TargetAddr) -> Option<std::net::SocketAddr> {
+        let TargetAddr::Domain { host, port } = target else {
+            return None;
+        };
+        self.covers(host, *port)
+            .then(|| std::net::SocketAddr::new(self.ip, *port))
+    }
+
+    /// 若目标是本 pin 的原域名，返回替换后的 IP 目标。
+    pub(crate) fn apply(&self, target: &TargetAddr) -> Option<TargetAddr> {
+        self.socket_for(target).map(TargetAddr::Ip)
+    }
+}
+
+fn normalize_pin_host(raw: &str) -> String {
+    raw.trim().trim_end_matches('.').to_ascii_lowercase()
+}
 
 /// 默认最大并发连接数。10k 并发 × 单连接 ~100KB 会吃掉 1GB，
 /// 所以必须有硬上限兜住（P16 设计目标见 docs/PLAN.md §5）。
@@ -151,6 +216,9 @@ pub struct TunnelServerConfig {
     /// 有值时 Listener 收到首帧、通过白名单后**不** `connect_target`，而是先用
     /// 这个 dialer 向下一跳建一条新的加密隧道，再帧层到帧层双向搬运。
     pub downstream: Option<DownstreamDialer>,
+    /// 出口 Listener 连接首帧目标时的 DNS pin（匹配 `target_host:target_port`
+    /// 才生效）；`None` = 按原 host 解析（旧主控 / 无 pin）。
+    pub target_pin: Option<TargetPin>,
 }
 
 /// 中间跳的内嵌 dialer：一个已经解析好地址、加载好信任根的 [`TunnelClient`]，
@@ -194,6 +262,7 @@ impl TunnelServerConfig {
             max_connections: DEFAULT_MAX_CONNECTIONS,
             allowed_targets: Vec::new(),
             downstream: None,
+            target_pin: None,
         }
     }
 
@@ -211,6 +280,7 @@ impl TunnelServerConfig {
             max_connections: DEFAULT_MAX_CONNECTIONS,
             allowed_targets: Vec::new(),
             downstream: None,
+            target_pin: None,
         }
     }
 }
@@ -227,6 +297,7 @@ impl fmt::Debug for TunnelServerConfig {
             .field("max_connections", &self.max_connections)
             .field("allowed_targets", &self.allowed_targets)
             .field("downstream", &self.downstream)
+            .field("target_pin", &self.target_pin)
             .finish()
     }
 }
@@ -497,6 +568,8 @@ struct ServerInner {
     key_path: PathBuf,
     /// 中间跳的下一跳 dialer；`None` = 出口 Listener（2 跳链）。
     downstream: Option<DownstreamDialer>,
+    /// 首帧目标匹配时使用的 DNS pin（口径见 [`TargetPin`]）。
+    target_pin: Option<TargetPin>,
 }
 
 /// 隧道服务端。`bind` 后由 `serve` 跑 accept 循环；本类型可 clone 进任务。
@@ -556,6 +629,7 @@ impl TunnelServer {
                 cert_path: config.cert_path,
                 key_path: config.key_path,
                 downstream: config.downstream,
+                target_pin: config.target_pin,
             }),
             quic: None,
         };
@@ -638,6 +712,7 @@ impl TunnelServer {
             limits,
             tcp_metrics: Arc::clone(&self.inner.metrics),
             max_connections: self.inner.max_connections,
+            target_pin: self.inner.target_pin.clone(),
         })?;
         self.quic = Some(Arc::new(server));
         Ok(self)
@@ -862,7 +937,7 @@ impl TunnelServer {
             return relay_frames(stream, connection, initial, peer, self.stats_handle()).await;
         }
 
-        let upstream = match connect_target(&target).await {
+        let upstream = match connect_target(&target, self.inner.target_pin.as_ref()).await {
             Ok(upstream) => upstream,
             Err(error) => {
                 // 明确告诉客户端目标不可达，而不是让它等 TLS 超时。
@@ -1153,9 +1228,10 @@ where
     }
 }
 
-async fn connect_target(target: &TargetAddr) -> Result<TcpStream> {
+async fn connect_target(target: &TargetAddr, pin: Option<&TargetPin>) -> Result<TcpStream> {
+    let pinned = pin.and_then(|pin| pin.apply(target));
     let connect = async {
-        match target {
+        match pinned.as_ref().unwrap_or(target) {
             TargetAddr::Ip(addr) => TcpStream::connect(addr).await,
             TargetAddr::Domain { host, port } => TcpStream::connect((host.as_str(), *port)).await,
         }
@@ -2006,6 +2082,28 @@ mod tests {
         ServerName::try_from(TEST_SNI).expect("固定测试 SNI 必须合法")
     }
 
+    /// pin 只在原 host:port 完全匹配时生效；白名单/IP 目标与其它端口都不能
+    /// 被误套 pin。域名比较忽略大小写和末尾点。
+    #[test]
+    fn target_pin_only_matches_the_original_host_and_port() {
+        let pin = super::TargetPin::new("Example.COM.", 443, "203.0.113.9".parse().unwrap());
+        let domain = |host: &str, port: u16| TargetAddr::Domain {
+            host: host.into(),
+            port,
+        };
+        assert_eq!(
+            pin.apply(&domain("example.com", 443)),
+            Some(TargetAddr::Ip("203.0.113.9:443".parse().unwrap()))
+        );
+        assert_eq!(pin.apply(&domain("other.example.com", 443)), None);
+        assert_eq!(pin.apply(&domain("example.com", 444)), None);
+        assert_eq!(
+            pin.apply(&TargetAddr::Ip("203.0.113.9:443".parse().unwrap())),
+            None,
+            "白名单里的 IP 目标本来就不需要 DNS pin"
+        );
+    }
+
     /// 起一个真实监听的回环隧道服务端，返回地址与可读 stats。
     struct Harness {
         addr: SocketAddr,
@@ -2033,6 +2131,7 @@ mod tests {
                 // 单独的用例构造更严格的规则。
                 allowed_targets: vec![TargetRule::new("127.0.0.1", None)],
                 downstream: None,
+                target_pin: None,
             };
             let (server, listener) = TunnelServer::bind(config)
                 .await
@@ -2887,6 +2986,7 @@ mod tests {
             // 只允许一个与 echo 无关的地址：请求 127.0.0.1 必须被拒绝。
             allowed_targets: vec![TargetRule::new("192.0.2.1", Some((1, 65535)))],
             downstream: None,
+            target_pin: None,
         };
         let (server, listener) = TunnelServer::bind(config).await.unwrap();
         let addr = listener.local_addr().unwrap();
@@ -2998,6 +3098,7 @@ mod tests {
             listen_port: i64::from(listener_port),
             target_host: echo_addr.ip().to_string(),
             target_port: i64::from(echo_addr.port()),
+            resolved_ip: None,
             targets: Vec::new(),
             strategy: Default::default(),
             engine: ForwardEngine::Tunnel,
@@ -3023,6 +3124,7 @@ mod tests {
             listen_port: i64::from(dialer_port),
             target_host: echo_addr.ip().to_string(),
             target_port: i64::from(echo_addr.port()),
+            resolved_ip: None,
             targets: Vec::new(),
             strategy: Default::default(),
             engine: ForwardEngine::Tunnel,

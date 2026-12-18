@@ -1,5 +1,6 @@
 mod config;
 mod cpu;
+mod dns_pin;
 mod forward;
 mod install_migrate;
 mod metrics;
@@ -7755,6 +7756,7 @@ mod tests {
             listen_port: 0,
             target_host: "127.0.0.1".into(),
             target_port: 1,
+            resolved_ip: None,
             targets: Vec::new(),
             strategy: Default::default(),
             engine: ForwardEngine::Native,
@@ -7801,6 +7803,7 @@ mod tests {
             listen_port: 0,
             target_host: "127.0.0.1".into(),
             target_port: 1,
+            resolved_ip: None,
             targets: Vec::new(),
             strategy: Default::default(),
             engine: Default::default(),
@@ -7881,6 +7884,7 @@ mod tests {
             listen_port: 0,
             target_host: "127.0.0.1".into(),
             target_port: 1,
+            resolved_ip: None,
             targets: Vec::new(),
             strategy: Default::default(),
             engine: ForwardEngine::Native,
@@ -7898,6 +7902,7 @@ mod tests {
             listen_port: 0,
             target_host: "10.0.0.8".into(),
             target_port: 443,
+            resolved_ip: None,
             targets: Vec::new(),
             strategy: Default::default(),
             engine: ForwardEngine::Realm,
@@ -7994,6 +7999,7 @@ mod tests {
             listen_port: 0,
             target_host: "127.0.0.1".into(),
             target_port: echo_port as i64,
+            resolved_ip: None,
             targets: Vec::new(),
             strategy: Default::default(),
             engine: ForwardEngine::Native,
@@ -8011,6 +8017,7 @@ mod tests {
             listen_port: 0,
             target_host: "10.0.0.8".into(),
             target_port: 443,
+            resolved_ip: None,
             targets: Vec::new(),
             strategy: Default::default(),
             engine: ForwardEngine::Realm,
@@ -8536,6 +8543,7 @@ mod tests {
                 listen_port: 0,
                 target_host: "10.0.0.8".into(),
                 target_port: 443,
+                resolved_ip: None,
                 targets: Vec::new(),
                 strategy: Default::default(),
                 engine: ForwardEngine::Realm,
@@ -8619,6 +8627,7 @@ mod tests {
                 listen_port: 0,
                 target_host: "10.0.0.8".into(),
                 target_port: 443,
+                resolved_ip: None,
                 targets: Vec::new(),
                 strategy: Default::default(),
                 engine: ForwardEngine::Realm,

@@ -48,7 +48,7 @@ use crate::forward::ForwardStatusHandle;
 use crate::tunnel::framing::TargetAddr;
 use crate::tunnel::whitelist::{self, TargetRule};
 use crate::tunnel::{
-    DownstreamDialer, TunnelClient, TunnelServer, TunnelServerConfig, TunnelStatsHandle,
+    DownstreamDialer, TargetPin, TunnelClient, TunnelServer, TunnelServerConfig, TunnelStatsHandle,
 };
 
 /// 与 native / realm 一致的搬运缓冲；TLS record 16 KiB，32 KiB 覆盖两条。
@@ -520,6 +520,10 @@ async fn start_endpoint(spec: &DesiredForward) -> Result<StartedEndpoint> {
                 TunnelSecurity::Noise => TunnelServerConfig::noise(bind, hops),
             };
             config.max_connections = crate::tunnel::DEFAULT_MAX_CONNECTIONS;
+            // 出口 Listener 连接首帧目标时使用 pin；只在原 host:port 完全匹配
+            // 时生效，白名单仍按原域名匹配。
+            let endpoint_pin = TargetPin::from_forward(spec);
+            config.target_pin = endpoint_pin.clone();
             // UDP 中继的白名单**只含链目标**（`dial_target` = 白名单最后一条）。
             // 不能把整份 allowed_targets 传进去：那是 TCP 首帧的语义，可能含
             // 其它条目；UDP 出口只允许把数据报发给链目标。
@@ -536,13 +540,15 @@ async fn start_endpoint(spec: &DesiredForward) -> Result<StartedEndpoint> {
             // 中间跳：构建内嵌 dialer（下一跳地址、独立 hop_secret、CA 信任根）。
             // 任何一步失败都让端点启动失败，绝不退化成「直连链目标」。
             config.downstream = match tunnel.downstream.as_ref() {
-                Some(downstream) => Some(build_downstream(&tunnel, downstream).await.map_err(
-                    |error| {
-                        error.context(
-                            "隧道中间跳的 downstream 启动失败 / failed to start the middle-hop downstream",
-                        )
-                    },
-                )?),
+                Some(downstream) => {
+                    Some(build_downstream(&tunnel, downstream, endpoint_pin.as_ref()).await.map_err(
+                        |error| {
+                            error.context(
+                                "隧道中间跳的 downstream 启动失败 / failed to start the middle-hop downstream",
+                            )
+                        },
+                    )?)
+                }
                 None => None,
             };
             let (server, listener) = TunnelServer::bind(config).await?;
@@ -579,9 +585,13 @@ async fn start_endpoint(spec: &DesiredForward) -> Result<StartedEndpoint> {
             })?;
             // 入口 Dialer 与中间跳的 downstream 共用同一套构建逻辑：
             // 解析 remote、校验白名单、加载 CA、算出每连接请求的目标。
+            let remote_pin = TargetPin::from_forward(spec);
             let built = build_dialer(
                 &tunnel.hop_id,
-                &tunnel.remote,
+                DialerRemote {
+                    remote: &tunnel.remote,
+                    pin: remote_pin.as_ref(),
+                },
                 secret,
                 tunnel.security,
                 &tunnel.ca_pem_path,
@@ -737,9 +747,14 @@ fn validate_downstream(spec: &TunnelSpec, downstream: &TunnelDownstream) -> Resu
 ///
 /// 入口 Dialer（`label = "Dialer"`）与中间跳的 `downstream`（`label =
 /// "downstream"`）共用这一份逻辑，两边的白名单语义必须完全一致。
+struct DialerRemote<'a> {
+    remote: &'a str,
+    pin: Option<&'a TargetPin>,
+}
+
 async fn build_dialer(
     hop_id: &str,
-    remote: &str,
+    remote: DialerRemote<'_>,
     secret: Vec<u8>,
     security: TunnelSecurity,
     ca_pem_path: &str,
@@ -747,10 +762,12 @@ async fn build_dialer(
     label: &str,
 ) -> Result<BuiltDialer> {
     validate_hop_id(hop_id)?;
+    let remote_pin = remote.pin;
+    let remote = remote.remote;
     if remote.trim().is_empty() {
         bail!("{label} 缺少 remote / {label} is missing the remote address");
     }
-    let (addr, server_name) = resolve_remote(remote).await?;
+    let (addr, server_name) = resolve_remote(remote, remote_pin).await?;
     // Dialer 只允许连「本链下一跳」：remote 必须命中 allowed_targets。
     // 最后一条规则是每连接请求的目标（链目标），前面的规则用于约束 remote。
     let allowed = target_rules_from(allowed_targets);
@@ -794,6 +811,7 @@ struct BuiltDialer {
 async fn build_downstream(
     spec: &TunnelSpec,
     downstream: &TunnelDownstream,
+    remote_pin: Option<&TargetPin>,
 ) -> Result<DownstreamDialer> {
     let secret = base64::engine::general_purpose::STANDARD
         .decode(&downstream.hop_secret)
@@ -809,7 +827,10 @@ async fn build_downstream(
     }
     let built = build_dialer(
         &downstream.hop_id,
-        &downstream.remote,
+        DialerRemote {
+            remote: &downstream.remote,
+            pin: remote_pin,
+        },
         secret,
         spec.security,
         &downstream.ca_pem_path,
@@ -898,7 +919,14 @@ fn remote_as_target(remote: &str) -> Result<TargetAddr> {
 }
 
 /// 解析 `remote`（`host:port`），并给出 TLS 校验用的 ServerName。
-async fn resolve_remote(remote: &str) -> Result<(SocketAddr, ServerName<'static>)> {
+///
+/// 合法 DNS pin 且匹配原 host:port 时直接用 pin IP，不走本地 DNS；
+/// `ServerName` 始终按原 host 计算（域名→DnsName，IP 字面量→IpAddress），
+/// pin IP 绝不能改掉 TLS SNI / 证书校验目标。
+async fn resolve_remote(
+    remote: &str,
+    pin: Option<&TargetPin>,
+) -> Result<(SocketAddr, ServerName<'static>)> {
     let trimmed = remote.trim();
     if let Ok(addr) = trimmed.parse::<SocketAddr>() {
         return Ok((addr, server_name_for(addr.ip())?));
@@ -916,6 +944,16 @@ async fn resolve_remote(remote: &str) -> Result<(SocketAddr, ServerName<'static>
         bail!("remote 主机名为空 / remote host is empty");
     }
 
+    // 无方括号的 IPv6 字面量会走到这里（lookup_host 能解析），SNI 仍必须是
+    // IP，而不是一个永远匹配不上 IP SAN 的 DnsName。
+    let server_name = match host.parse::<IpAddr>() {
+        Ok(ip) => server_name_for(ip)?,
+        Err(_) => ServerName::try_from(host.to_string())?,
+    };
+    if let Some(pin) = pin.filter(|pin| pin.covers(host, port)) {
+        return Ok((SocketAddr::new(pin.ip(), port), server_name));
+    }
+
     let addrs: Vec<SocketAddr> = timeout(RESOLVE_TIMEOUT, lookup_host((host, port)))
         .await
         .context("解析 remote 超时 / resolving remote timed out")?
@@ -925,12 +963,6 @@ async fn resolve_remote(remote: &str) -> Result<(SocketAddr, ServerName<'static>
         .into_iter()
         .next()
         .ok_or_else(|| anyhow!("remote 解析不到地址 / remote did not resolve: {host}"))?;
-    // 无方括号的 IPv6 字面量会走到这里（lookup_host 能解析），SNI 仍必须是
-    // IP，而不是一个永远匹配不上 IP SAN 的 DnsName。
-    let server_name = match host.parse::<IpAddr>() {
-        Ok(ip) => server_name_for(ip)?,
-        Err(_) => ServerName::try_from(host.to_string())?,
-    };
     Ok((addr, server_name))
 }
 
@@ -1050,6 +1082,22 @@ mod tests {
         }
     }
 
+    /// pin 只替换拨号地址：remote 仍是原域名，TLS ServerName（SNI/证书
+    /// 校验目标）也必须保持原域名，不能被 pin IP 替换。
+    #[tokio::test]
+    async fn resolve_remote_uses_pin_ip_but_keeps_domain_server_name() {
+        let pin = TargetPin::new("tunnel.test", 443, "127.0.0.1".parse().unwrap());
+        let (addr, server_name) = resolve_remote("tunnel.test:443", Some(&pin))
+            .await
+            .expect("匹配的 pin 应直接给出地址，不解析 DNS");
+        assert_eq!(addr, "127.0.0.1:443".parse::<SocketAddr>().unwrap());
+        assert_eq!(
+            server_name.to_str().as_ref(),
+            "tunnel.test",
+            "TLS SNI 必须是原域名"
+        );
+    }
+
     fn free_port() -> u16 {
         // 隧道会**同时**在这个端口上绑 TCP 和 UDP。只探测 TCP 的话，并行用例
         // 频繁建/拆端口的窗口里可能撞上别人的 UDP socket：端口检查通过，真正
@@ -1093,6 +1141,7 @@ mod tests {
             listen_port: i64::from(listen_port),
             target_host: String::new(),
             target_port: 0,
+            resolved_ip: None,
             targets: Vec::new(),
             strategy: Default::default(),
             engine: ForwardEngine::Tunnel,
@@ -1591,6 +1640,92 @@ mod tests {
         // v1 回退路径仍保留跨秒重试，这里不再需要手动 sleep 1.1s。
         // 端口仍可连，且数据仍能穿过重建后的隧道。
         assert_eq!(roundtrip(dialer_port, b"after").await, b"after");
+
+        supervisor.apply(&[]).await;
+        echo_task.abort();
+    }
+
+    /// Tunnel 引擎的 DNS pin：Dialer 拨下一跳 remote 用
+    /// `DesiredForward.resolved_ip`，出口 Listener 连首帧目标也用 pin；
+    /// `TunnelSpec.remote` / `allowed_targets` 仍保留原域名，白名单按原域名
+    /// 匹配，TLS SNI 仍为原域名。两处 host 都用 `.invalid`/`.test` 域名，
+    /// 只要错误地走本地 DNS 就会失败。
+    #[tokio::test]
+    async fn tunnel_dial_and_listener_target_use_pins_without_dns() {
+        let (echo_addr, echo_task) = spawn_echo().await;
+        let (_dir, cert, key, ca) = certs();
+        let listener_port = free_port();
+        let dialer_port = free_port();
+        let cert_str = cert.display().to_string();
+        let key_str = key.display().to_string();
+        let ca_str = ca.display().to_string();
+
+        let final_rule = TunnelTargetRule {
+            host: "final.pin.invalid".into(),
+            ports: Some((echo_addr.port(), echo_addr.port())),
+        };
+        let next_rule = TunnelTargetRule {
+            host: "tunnel.test".into(),
+            ports: Some((listener_port, listener_port)),
+        };
+
+        let mut listener = forward_with_paths(
+            "pinned-listener",
+            TunnelRole::Listener,
+            listener_port,
+            "",
+            SpecPaths {
+                cert: &cert_str,
+                key: &key_str,
+                ca: "",
+            },
+            &[],
+        );
+        listener.target_host = "final.pin.invalid".into();
+        listener.target_port = i64::from(echo_addr.port());
+        listener.resolved_ip = Some("127.0.0.1".into());
+        listener
+            .tunnel
+            .as_mut()
+            .expect("listener 必须带 tunnel 段")
+            .allowed_targets = vec![final_rule.clone()];
+
+        let mut dialer = forward_with_paths(
+            "pinned-dialer",
+            TunnelRole::Dialer,
+            dialer_port,
+            &format!("tunnel.test:{listener_port}"),
+            SpecPaths {
+                cert: "",
+                key: "",
+                ca: &ca_str,
+            },
+            &[],
+        );
+        dialer.target_host = "tunnel.test".into();
+        dialer.target_port = i64::from(listener_port);
+        dialer.resolved_ip = Some("127.0.0.1".into());
+        dialer
+            .tunnel
+            .as_mut()
+            .expect("dialer 必须带 tunnel 段")
+            .allowed_targets = vec![next_rule, final_rule];
+
+        let mut supervisor = TunnelSupervisor::new();
+        supervisor.apply(&[listener, dialer]).await;
+        let listener_status = status_of(&supervisor, "pinned-listener");
+        let dialer_status = status_of(&supervisor, "pinned-dialer");
+        assert!(listener_status.listening, "{listener_status:?}");
+        assert!(dialer_status.listening, "{dialer_status:?}");
+        assert!(
+            listener_status.error.is_empty() && dialer_status.error.is_empty(),
+            "{listener_status:?} {dialer_status:?}"
+        );
+        assert_eq!(
+            roundtrip(dialer_port, b"pinned-tunnel").await,
+            b"pinned-tunnel",
+            "Dialer remote 与 Listener 目标都必须按 pin IP 实际连通"
+        );
 
         supervisor.apply(&[]).await;
         echo_task.abort();
@@ -2463,6 +2598,7 @@ mod tests {
             listen_port: i64::from(listen_port),
             target_host: String::new(),
             target_port: 0,
+            resolved_ip: None,
             targets: Vec::new(),
             strategy: Default::default(),
             engine: ForwardEngine::Tunnel,

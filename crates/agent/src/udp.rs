@@ -523,7 +523,8 @@ async fn connect_upstream(target: &ForwardTarget) -> io::Result<UdpSocket> {
             format!("目标端口非法: {}", target.port),
         )
     })?;
-    let remote = resolve_target(&target.host, port).await?;
+    // pin 优先连接固定 IP；非法/空 pin 由 helpers 统一回退原 host。
+    let remote = resolve_target(crate::dns_pin::target_connect_host(target), port).await?;
     // 本地通配地址必须与目标同族，否则 connect 直接 EAFNOSUPPORT。
     let local = if remote.is_ipv4() {
         SocketAddr::from(([0, 0, 0, 0], 0))
@@ -620,6 +621,7 @@ mod tests {
                 host: addr.ip().to_string(),
                 port: i64::from(addr.port()),
                 server_id: format!("srv-{}", addr.port()),
+                resolved_ip: None,
                 weight: 1,
             })
             .collect::<Vec<_>>()
@@ -1009,6 +1011,56 @@ mod tests {
 
     // ---- 目标解析与 fd 释放 ----
 
+    /// UDP 上游解析用 pin IP：每个候选 `.invalid` host 都按自己的 pin 建连，
+    /// 不触发本地 DNS；非法/空 pin 回退原 host。
+    #[tokio::test]
+    async fn udp_targets_dial_pinned_ip_without_dns() {
+        let echo_a = spawn_udp_echo(Some(b'A')).await;
+        let echo_b = spawn_udp_echo(Some(b'B')).await;
+        for (tag, addr) in [(b'A', echo_a), (b'B', echo_b)] {
+            let target = ForwardTarget {
+                host: "udp-pin.invalid".into(),
+                port: i64::from(addr.port()),
+                server_id: format!("srv-{}", addr.port()),
+                resolved_ip: Some(addr.ip().to_string()),
+                weight: 1,
+            };
+            let socket = timeout(Duration::from_secs(2), connect_upstream(&target))
+                .await
+                .expect("连接 pin IP 超时")
+                .expect("pin IP 必须能建连");
+            socket.send(b"pin").await.unwrap();
+            let mut buf = [0u8; 32];
+            let size = timeout(Duration::from_secs(2), socket.recv(&mut buf))
+                .await
+                .expect("pin 上游回包超时")
+                .unwrap();
+            assert_eq!(&buf[..size], &[tag, b'p', b'i', b'n']);
+        }
+
+        let fallback_echo = spawn_udp_echo(Some(b'F')).await;
+        for pin in [None, Some("not-an-ip"), Some("")] {
+            let target = ForwardTarget {
+                host: "127.0.0.1".into(),
+                port: i64::from(fallback_echo.port()),
+                server_id: "srv-fallback".into(),
+                resolved_ip: pin.map(str::to_string),
+                weight: 1,
+            };
+            let socket = connect_upstream(&target)
+                .await
+                .expect("None/非法/空 pin 必须回退 host 建连");
+            socket.send(b"x").await.unwrap();
+            let mut buf = [0u8; 16];
+            let size = timeout(Duration::from_secs(2), socket.recv(&mut buf))
+                .await
+                .expect("回退回包超时")
+                .unwrap();
+            assert_eq!(buf[0], b'F', "pin={pin:?} 应回退到原 host");
+            assert_eq!(size, 2);
+        }
+    }
+
     /// IPv6 字面量目标不需要调用方写方括号，也不该走 DNS。
     #[tokio::test]
     async fn ipv6_literal_targets_resolve_without_brackets() {
@@ -1031,6 +1083,7 @@ mod tests {
             host: "127.0.0.1".into(),
             port: 70_000,
             server_id: "srv".into(),
+            resolved_ip: None,
             weight: 1,
         };
         assert_eq!(

@@ -999,10 +999,16 @@ fn resolve_targets(spec: &DesiredForward) -> Vec<ForwardTarget> {
             host: spec.target_host.clone(),
             port: spec.target_port,
             server_id: String::new(),
+            resolved_ip: crate::dns_pin::pinned_ip(spec.resolved_ip.as_deref())
+                .map(|ip| ip.to_string()),
             weight: pierwave_proto::default_target_weight(),
         }]
     } else {
-        spec.targets.clone()
+        let mut targets = spec.targets.clone();
+        for target in &mut targets {
+            crate::dns_pin::normalize_target(target);
+        }
+        targets
     }
 }
 
@@ -1026,7 +1032,7 @@ async fn probe_targets(id: &str, targets: &[ForwardTarget], status: &ForwardStat
     let measured = futures_util::future::join_all(
         targets
             .iter()
-            .map(|target| probe_target(&target.host, target.port)),
+            .map(|target| probe_target(target.connect_host(), target.port)),
     )
     .await;
     let healthy = measured.iter().filter(|latency| latency.is_some()).count();
@@ -1069,7 +1075,7 @@ async fn target_health_loop(
             _ = interval.tick() => probe_targets(&id, &targets, &status).await,
             Some(index) = probe_requests.recv() => {
                 let Some(target) = targets.get(index) else { continue };
-                let latency = probe_target(&target.host, target.port).await;
+                let latency = probe_target(target.connect_host(), target.port).await;
                 // 连接失败后的补测同样计入探测窗口：它是一次真实探测。
                 status.record_probe(&id, 1, u64::from(latency.is_none()));
                 status.set_target_health(
@@ -1167,7 +1173,14 @@ async fn handle_connection(runtime: ForwardRuntime, client: TcpStream, peer: Soc
         return;
     };
     let target_label = format!("{}:{}", target.host, target.port);
-    match proxy(client, &target.host, target.port, runtime.proxy_protocol).await {
+    match proxy(
+        client,
+        target.connect_host(),
+        target.port,
+        runtime.proxy_protocol,
+    )
+    .await
+    {
         Ok((up, down)) => {
             // 累计字节：up = 客户端 → 目标（入方向），down = 目标 → 客户端。
             // 心跳只读原子量，不阻塞连接收尾。
@@ -1312,6 +1325,7 @@ mod tests {
             listen_port: i64::from(listen_port),
             target_host: target.ip().to_string(),
             target_port: i64::from(target.port()),
+            resolved_ip: None,
             targets: Vec::new(),
             strategy: Default::default(),
             engine: Default::default(),
@@ -1331,6 +1345,7 @@ mod tests {
             host: addr.ip().to_string(),
             port: i64::from(addr.port()),
             server_id: format!("srv-{}", addr.port()),
+            resolved_ip: None,
             weight: 1,
         }
     }
@@ -1348,6 +1363,7 @@ mod tests {
             listen_port: i64::from(listen_port),
             target_host: "127.0.0.1".into(),
             target_port: 0,
+            resolved_ip: None,
             targets: targets.into_iter().map(forward_target).collect(),
             strategy,
             engine: Default::default(),
@@ -1554,6 +1570,184 @@ mod tests {
             status.traffic_out.unwrap() > b"hello forward".len() as u64,
             "出方向至少包含 tag + 回显"
         );
+    }
+
+    /// pin 进入运行时目标时逐目标规范化：单目标用 `DesiredForward.resolved_ip`，
+    /// 多目标用各自的 `ForwardTarget.resolved_ip`；空/非法 IP 一律清成 None
+    /// 回退原 host，状态里的 host/server_id 不因 pin 改变。
+    #[test]
+    fn resolve_targets_applies_and_validates_pins_per_target() {
+        let mut single = rule("single", 0, SocketAddr::from(([127, 0, 0, 1], 443)));
+        single.target_host = "single.example".into();
+        single.resolved_ip = Some("203.0.113.10".into());
+        let targets = resolve_targets(&single);
+        assert_eq!(targets.len(), 1);
+        assert_eq!(targets[0].host, "single.example");
+        assert_eq!(targets[0].resolved_ip.as_deref(), Some("203.0.113.10"));
+        assert_eq!(targets[0].connect_host(), "203.0.113.10");
+
+        for bad in [None, Some(""), Some("not-an-ip"), Some("[2001:db8::1]")] {
+            let mut spec = single.clone();
+            spec.resolved_ip = bad.map(str::to_string);
+            let targets = resolve_targets(&spec);
+            assert_eq!(
+                targets[0].resolved_ip, None,
+                "非法/空 pin ({bad:?}) 必须按 None 回退"
+            );
+            assert_eq!(targets[0].connect_host(), "single.example");
+        }
+
+        let mut grouped = grouped_rule(
+            "group",
+            0,
+            vec![
+                SocketAddr::from(([127, 0, 0, 1], 443)),
+                SocketAddr::from(([127, 0, 0, 1], 8443)),
+            ],
+            ForwardStrategy::RoundRobin,
+        );
+        grouped.targets[0].host = "a.example".into();
+        grouped.targets[0].resolved_ip = Some("203.0.113.11".into());
+        grouped.targets[1].host = "b.example".into();
+        grouped.targets[1].resolved_ip = Some("bad-ip".into());
+        let targets = resolve_targets(&grouped);
+        assert_eq!(targets[0].host, "a.example");
+        assert_eq!(targets[0].connect_host(), "203.0.113.11");
+        assert_eq!(targets[1].host, "b.example");
+        assert_eq!(targets[1].resolved_ip, None);
+        assert_eq!(targets[1].connect_host(), "b.example");
+        assert_eq!(targets[0].server_id, "srv-443");
+        assert_eq!(targets[1].server_id, "srv-8443");
+    }
+
+    /// 协议 35 的旧期望态 JSON 没有 `resolved_ip` 字段：必须反序列化为 None，
+    /// 运行时目标继续按原 host 回退，不能因为缺字段拒绝整份期望态。
+    #[test]
+    fn old_protocol_forward_json_without_resolved_ip_falls_back_to_host() {
+        let old = r#"{
+            "id": "legacy",
+            "listen_port": 8443,
+            "target_host": "legacy.example",
+            "target_port": 443,
+            "targets": [{"host":"legacy-b.example","port":9002,"server_id":"srv-b"}]
+        }"#;
+        let single: DesiredForward = serde_json::from_str(old).unwrap();
+        assert_eq!(single.resolved_ip, None);
+        assert_eq!(single.targets[0].resolved_ip, None);
+        let targets = resolve_targets(&single);
+        assert_eq!(targets.len(), 1, "有 targets 时兼容字段不参与运行时列表");
+        assert_eq!(targets[0].resolved_ip, None);
+        assert_eq!(targets[0].connect_host(), "legacy-b.example");
+        assert_eq!(targets[0].server_id, "srv-b");
+
+        let old_single = r#"{
+            "id": "legacy-single",
+            "listen_port": 8443,
+            "target_host": "legacy-single.example",
+            "target_port": 443
+        }"#;
+        let single: DesiredForward = serde_json::from_str(old_single).unwrap();
+        assert_eq!(single.resolved_ip, None);
+        let targets = resolve_targets(&single);
+        assert_eq!(targets[0].resolved_ip, None);
+        assert_eq!(targets[0].connect_host(), "legacy-single.example");
+    }
+
+    /// 单目标 pin 生效时，健康探测与真实连接都用 pin IP；host 用保留的
+    /// `.invalid` 域名，一旦错误地本地解析 DNS 就会失败。
+    #[tokio::test]
+    async fn pinned_single_target_probes_and_connects_without_local_dns() {
+        let target = spawn_tagged_echo(b'P').await;
+        let mut spec = rule("pinned", 0, target);
+        spec.target_host = "single-pin.invalid".into();
+        spec.resolved_ip = Some("127.0.0.1".into());
+        let mut supervisor = ForwardSupervisor::new("127.0.0.1");
+        supervisor.apply(&[spec]).await;
+        let listen_port = supervisor.bound_port("pinned").unwrap();
+
+        assert_eq!(
+            wait_for_target_ok(&supervisor, "pinned").await,
+            Some(true),
+            "健康探测必须走 pin IP，不能解析 .invalid 域名"
+        );
+        let (tag, echoed) = roundtrip(listen_port, b"pinned").await;
+        assert_eq!(tag, b'P');
+        assert_eq!(echoed, b"pinned");
+        let status = supervisor.status_handle().snapshot();
+        assert_eq!(status[0].id, "pinned", "状态回报仍是规则 id，不是 pin IP");
+    }
+
+    /// 没有 pin / pin 非法时回退原 host 本地解析；空 pin 同样回退。
+    #[tokio::test]
+    async fn missing_or_invalid_pin_falls_back_to_host_resolution() {
+        let target = spawn_tagged_echo(b'F').await;
+        let mut none = rule("none", 0, target);
+        none.target_host = "localhost".into();
+        let mut invalid = rule("invalid", 0, target);
+        invalid.resolved_ip = Some("not-an-ip".into());
+        let mut empty = rule("empty", 0, target);
+        empty.resolved_ip = Some(String::new());
+        let mut supervisor = ForwardSupervisor::new("127.0.0.1");
+        supervisor.apply(&[none, invalid, empty]).await;
+
+        for id in ["none", "invalid", "empty"] {
+            assert_eq!(
+                wait_for_target_ok(&supervisor, id).await,
+                Some(true),
+                "{id}: 回退 host 后应能探测成功"
+            );
+            let listen_port = supervisor.bound_port(id).unwrap();
+            let (tag, echoed) = roundtrip(listen_port, b"fallback").await;
+            assert_eq!(tag, b'F', "{id}: 回退 host 后应能真实转发");
+            assert_eq!(echoed, b"fallback");
+        }
+    }
+
+    /// 多目标逐目标使用自己的 pin：两个 `.invalid` host 分别固定到不同端口，
+    /// 轮询能命中各自目标，健康探测也逐目标成功。
+    #[tokio::test]
+    async fn pinned_multi_targets_probe_and_connect_each_pinned_ip() {
+        let (echo_a, _handle_a) = spawn_tagged_echo_with_handle(b'A').await;
+        let (echo_b, _handle_b) = spawn_tagged_echo_with_handle(b'B').await;
+        let mut spec = grouped_rule(
+            "pinned-group",
+            0,
+            vec![echo_a, echo_b],
+            ForwardStrategy::RoundRobin,
+        );
+        for target in &mut spec.targets {
+            target.host = format!("target-{}.pin.invalid", target.port);
+            target.resolved_ip = Some("127.0.0.1".into());
+        }
+        let mut supervisor = ForwardSupervisor::new("127.0.0.1");
+        supervisor.apply(&[spec]).await;
+        let listen_port = supervisor.bound_port("pinned-group").unwrap();
+
+        let health = wait_for_all_targets_probed(&supervisor, "pinned-group").await;
+        assert!(
+            health.iter().all(|entry| entry.unwrap().healthy),
+            "每个候选目标都必须用自己的 pin 探测成功：{health:?}"
+        );
+        let (first_tag, _) = roundtrip(listen_port, b"first").await;
+        let (second_tag, _) = roundtrip(listen_port, b"second").await;
+        assert_eq!((first_tag, second_tag), (b'A', b'B'));
+
+        let status = supervisor.status_handle().snapshot();
+        assert_eq!(status[0].targets.len(), 2);
+        for (index, probe) in status[0].targets.iter().enumerate() {
+            assert_eq!(
+                probe.server_id,
+                format!(
+                    "srv-{}",
+                    if index == 0 {
+                        echo_a.port()
+                    } else {
+                        echo_b.port()
+                    }
+                ),
+                "状态回报保留原 server_id，不写回 pin IP"
+            );
+        }
     }
 
     /// 监听成功 ≠ 目标可达：目标不可达时 listening 仍为 true，但 target_ok=false。
@@ -2943,6 +3137,7 @@ mod tests {
                 host: "127.0.0.1".into(),
                 port: 9,
                 server_id: (*server_id).to_string(),
+                resolved_ip: None,
                 weight: 1,
             })
             .collect()

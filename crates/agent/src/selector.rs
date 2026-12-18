@@ -855,12 +855,14 @@ mod tests {
                 host: "10.0.0.1".into(),
                 port: 1,
                 server_id: "a".into(),
+                resolved_ip: None,
                 weight: 0,
             },
             ForwardTarget {
                 host: "10.0.0.2".into(),
                 port: 2,
                 server_id: "b".into(),
+                resolved_ip: None,
                 weight: 500,
             },
         ]);
