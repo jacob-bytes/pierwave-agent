@@ -173,6 +173,9 @@ pub struct UpgradeContext {
     pub current_exe: PathBuf,
     pub state_dir: PathBuf,
     pub restart_command: String,
+    /// 升级重启命令的硬超时；超时/停止都会杀掉子进程，避免 worker 卡在
+    /// `systemctl restart` 上、撤销后仍继续触发重启。
+    pub restart_timeout: Duration,
     pub public_key: String,
     /// `None` = 显式关闭（容器/测试）；`Some` 但系统没有 systemd 时也会跳过。
     pub watchdog: Option<WatchdogConfig>,
@@ -499,12 +502,28 @@ pub async fn run<D: Downloader + ?Sized>(
     }
 
     tracing::info!(version = %plan.version, "agent binary replaced, restarting");
-    // 注意：这里**不能**根据重启命令的退出码回滚。
+    // 注意：这里**不能**根据重启命令的非 0 退出码回滚。
     // `systemctl restart` 会停掉当前 service 的 cgroup，命令自己也可能被一起杀掉，
     // 于是「重启成功」也会返回非 0；此时把 .bak 换回去等于把刚升级好的版本又降级。
     // 重启是否真的成功交给看门狗判断：新进程 120 秒内没有 Ack 写 upgrade-ok
     // 才会回滚。命令失败只记日志，进程照常退出，systemd 的 Restart=always 会拉起。
-    match run_restart(&ctx.restart_command) {
+    //
+    // 但**共享 stop 置位**（撤销/停服）不是普通的命令失败：worker 必须杀掉
+    // 命令、取消看门狗并把旧二进制换回去，不能让撤销后的进程继续触发重启。
+    // 重启命令本身现在受 `restart_timeout` 约束，并由 `run_program_until_stopped`
+    // 每 10ms 检查 stop；不再和旧实现一样阻塞到 systemctl 自己退出。
+    let restart = run_restart_controlled(ctx);
+    if stop_requested(ctx) {
+        return rollback_stopped_restart(
+            ctx,
+            &new_path,
+            &pending_marker,
+            &helper_path,
+            &backup_path,
+            registered_watchdog.as_deref(),
+        );
+    }
+    match restart {
         Ok(()) => tracing::info!(
             version = %plan.version,
             "agent upgrade installed successfully"
@@ -512,12 +531,43 @@ pub async fn run<D: Downloader + ?Sized>(
         Err(e) => tracing::warn!(
             version = %plan.version,
             error = %e,
-            "重启命令返回失败（可能只是 systemctl 被自身 cgroup 终止）；交给看门狗与 systemd Restart=always"
+            "重启命令返回失败或超时（可能只是 systemctl 被自身 cgroup 终止）；交给看门狗与 systemd Restart=always"
         ),
     }
     Ok(UpgradeOutcome::Upgraded {
         version: plan.version.clone(),
     })
+}
+
+/// 重启命令执行期间 / 之后发现 stop：取消看门狗、还原旧二进制并清理暂存。
+///
+/// 只能尽力恢复：若 systemd 已经把重启任务派发出去，杀掉 `systemctl` 客户端
+/// 不能撤回 PID1 上已入队的 job；但把旧二进制换回去后，即便服务被拉起也
+/// 不会运行刚替换的新版本（详见 docs/AGENT-STATE.md 的剩余窗口）。
+fn rollback_stopped_restart(
+    ctx: &UpgradeContext,
+    new_path: &Path,
+    pending_marker: &Path,
+    helper_path: &Path,
+    backup_path: &Path,
+    registered_watchdog: Option<&str>,
+) -> Result<UpgradeOutcome> {
+    if let Some(unit) = registered_watchdog {
+        stop_watchdog(unit);
+    }
+    let rollback = rollback_installed(&ctx.current_exe, backup_path, &ctx.state_dir);
+    cleanup_staging(new_path, pending_marker, helper_path);
+    tracing::warn!(
+        "升级在重启命令执行中被撤销/停服停止，已终止重启并还原旧二进制 / upgrade stopped while the restart command was running; restart killed and previous binary restored"
+    );
+    match rollback {
+        Ok(()) => Err(anyhow!(
+            "升级已停止（撤销/停服），已终止重启并还原旧二进制 / upgrade stopped (revoked/shutdown); restart killed and previous binary restored"
+        )),
+        Err(re) => Err(anyhow!(
+            "升级已停止（撤销/停服），已终止重启，但还原旧二进制失败（{re}）/ upgrade stopped (revoked/shutdown); restart killed but restoring the previous binary failed ({re})"
+        )),
+    }
 }
 
 async fn download_utf8<D: Downloader + ?Sized>(
@@ -894,6 +944,29 @@ fn run_restart(command: &str) -> Result<()> {
     bail!("`{command}` 执行失败（{}）：{detail}", out.status)
 }
 
+/// 升级 worker 的 restart：受 stop 与 `restart_timeout` 双重约束。
+///
+/// 与看门狗回滚路径的 [`run_restart`] 不同，这里命令可以被 stop 立即杀掉
+/// （`run_program_until_stopped` 轮询共享标志并 kill 子进程）。
+fn run_restart_controlled(ctx: &UpgradeContext) -> Result<()> {
+    let command = &ctx.restart_command;
+    if command.trim().is_empty() {
+        bail!("升级重启命令为空");
+    }
+    let out = match ctx.stop.as_deref() {
+        Some(stop) => crate::run_program_until_stopped(command, stop, ctx.restart_timeout)?,
+        None => crate::run_program_bounded(command, None, ctx.restart_timeout)?,
+    };
+    if out.status.success() {
+        return Ok(());
+    }
+    let detail = crate::command_output(&out);
+    if detail.is_empty() {
+        bail!("`{command}` 执行失败（{}）", out.status);
+    }
+    bail!("`{command}` 执行失败（{}）：{detail}", out.status)
+}
+
 fn cleanup_staging(new_path: &Path, pending: &Path, helper: &Path) {
     let _ = std::fs::remove_file(new_path);
     let _ = std::fs::remove_file(pending);
@@ -1086,6 +1159,7 @@ mod tests {
             current_exe: live.to_path_buf(),
             state_dir: state.to_path_buf(),
             restart_command: "true".into(),
+            restart_timeout: Duration::from_secs(5),
             public_key: public.into(),
             watchdog: None,
             stop: None,
@@ -1207,6 +1281,123 @@ mod tests {
         assert!(
             !state.join(PENDING_MARKER_FILE).exists(),
             "落盘前停止不能写升级中标记"
+        );
+    }
+
+    /// 升级 worker 的 restart 命令受超时约束：卡住的 `systemctl restart`
+    /// 会被杀掉并返回超时错误，不能无限阻塞 worker。
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn restart_command_times_out_and_is_killed() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = TempDir::new();
+        let script = dir.path().join("hang-restart.sh");
+        std::fs::write(&script, "#!/bin/sh\nexec sleep 30\n").unwrap();
+        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let mut ctx = context(
+            &dir.path().join("agent"),
+            &dir.path().join("state"),
+            "0.5.0",
+            "public-key",
+        );
+        ctx.restart_command = script.display().to_string();
+        ctx.restart_timeout = Duration::from_millis(300);
+
+        let started = Instant::now();
+        let err = run_restart_controlled(&ctx).unwrap_err();
+        assert!(err.to_string().contains("超时"), "{err}");
+        assert!(
+            started.elapsed() < Duration::from_secs(3),
+            "restart 超时后必须尽快返回，实际 {:?}",
+            started.elapsed()
+        );
+    }
+
+    /// 重启命令执行中收到撤销/停服 stop：必须杀掉命令、取消看门狗并还原
+    /// 旧二进制，不能把新版本留在磁盘上让撤销后重启继续生效。
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn stop_during_restart_kills_command_and_restores_previous_binary() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = TempDir::new();
+        let live = live_binary(&dir);
+        let state = dir.path().join("state");
+        let (secret, public) = keypair();
+        let asset = b"new-agent";
+        let (manifest, sig) = signed_manifest(&secret, ASSET, asset);
+        let target = plan("0.6.0");
+        let downloader = FakeDownloader::new()
+            .with(&target.sums_url, manifest)
+            .with(&target.sig_url, sig)
+            .with(&target.asset_url, asset);
+
+        let marker = dir.path().join("restart-started");
+        let script = dir.path().join("hang-restart.sh");
+        std::fs::write(
+            &script,
+            format!(
+                "#!/bin/sh\necho started > {}\nexec sleep 30\n",
+                marker.display()
+            ),
+        )
+        .unwrap();
+        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let stop = Arc::new(AtomicBool::new(false));
+        let mut ctx = context(&live, &state, "0.5.0", &public);
+        ctx.stop = Some(stop.clone());
+        ctx.restart_command = script.display().to_string();
+        ctx.restart_timeout = Duration::from_secs(10);
+
+        let marker_seen = Arc::new(Mutex::new(None::<Instant>));
+        let stopper = {
+            let stop = Arc::clone(&stop);
+            let marker = marker.clone();
+            let marker_seen = Arc::clone(&marker_seen);
+            std::thread::spawn(move || {
+                let deadline = Instant::now() + Duration::from_secs(15);
+                while !marker.exists() {
+                    assert!(Instant::now() < deadline, "restart 命令从未启动");
+                    std::thread::sleep(Duration::from_millis(10));
+                }
+                *marker_seen.lock().unwrap() = Some(Instant::now());
+                stop.store(true, Ordering::SeqCst);
+            })
+        };
+
+        let started = Instant::now();
+        let err = run(&target, &ctx, &downloader).await.unwrap_err();
+        stopper.join().unwrap();
+
+        assert!(
+            format!("{err:#}").contains("停止"),
+            "应返回明确的停止原因：{err:#}"
+        );
+        let marker_time = marker_seen.lock().unwrap().expect("restart 命令已启动");
+        assert!(
+            marker_time.elapsed() < Duration::from_secs(5),
+            "stop 后必须终止卡住的 restart 命令，实际 {:?}（总耗时 {:?}）",
+            marker_time.elapsed(),
+            started.elapsed()
+        );
+        assert_eq!(
+            read(&live),
+            b"old-agent",
+            "撤销后必须把新二进制还原成旧版本"
+        );
+        assert!(
+            !with_suffix(&live, BACKUP_SUFFIX).exists(),
+            "回滚后备份应已消费"
+        );
+        assert!(
+            !state.join(PENDING_MARKER_FILE).exists(),
+            "回滚后不能残留升级进行中标记"
+        );
+        assert!(
+            !with_suffix(&live, NEW_SUFFIX).exists(),
+            "回滚后不能残留 .new"
         );
     }
 

@@ -88,6 +88,13 @@ const REALM_RULE_TAG_PREFIX: &str = "realm-";
 /// nft 失败后的重试间隔：不要每个 15s 心跳都 spawn 失败一次。
 const TRAFFIC_RETRY_INTERVAL: Duration = Duration::from_secs(60);
 
+/// 一次 realm 计数同步（读旧表 / 探测候选 / 重建 / 再读）的总预算。
+///
+/// 单次 `nft` 调用由 [`crate::nftables::run_nft_capture`] 的 5s 超时约束，
+/// 但一轮同步可能顺序调用多次；这里再套总预算，保证心跳不会被拖到 tc
+/// 安全阀的 30s。超时保留上一次计数，并按 60s 退避重试。
+const TRAFFIC_SYNC_TIMEOUT: Duration = Duration::from_secs(8);
+
 /// `realm --version` 的探测超时。
 ///
 /// 版本输出正常是毫秒级；这个值只是**防御性上限**，不是预期耗时。
@@ -383,6 +390,11 @@ struct RealmTrafficNft {
     retry_after: Option<Instant>,
     /// 上一次尝试的规则哈希：规则没变时遵守 retry_after，规则变了立刻重试。
     last_attempt_hash: Option<u64>,
+    /// 读取计数失败（含超时）后的退避：`(规则哈希, 截止时刻)`。窗口内不再
+    /// spawn nft，只保留最后一次成功的计数；规则变化可立即重试。
+    read_retry_after: Option<(u64, Instant)>,
+    /// 整个计数同步的总预算；生产固定 [`TRAFFIC_SYNC_TIMEOUT`]，测试可缩短。
+    sync_budget: Duration,
     last_error: Option<String>,
     /// 启动后是否已经尝试清理过遗留表（无规则时也只清一次，避免空转）。
     cleanup_attempted: bool,
@@ -403,6 +415,8 @@ impl RealmTrafficNft {
             reported: persisted.totals,
             retry_after: None,
             last_attempt_hash: None,
+            read_retry_after: None,
+            sync_budget: TRAFFIC_SYNC_TIMEOUT,
             last_error: None,
             cleanup_attempted: false,
         }
@@ -414,6 +428,7 @@ impl RealmTrafficNft {
         // reconcile 会先验证/读取它，读不到再用唯一新表重建。
         self.retry_after = None;
         self.last_attempt_hash = None;
+        self.read_retry_after = None;
         self.last_error = None;
         self.cleanup_attempted = false;
     }
@@ -433,6 +448,17 @@ impl RealmTrafficNft {
         self.retry_after = Some(Instant::now() + TRAFFIC_RETRY_INTERVAL);
         self.last_attempt_hash = Some(hash);
         self.log_failure_once(reason);
+    }
+
+    /// nft 搬运超时：保留最后一次计数，读取与重建都退避 60s。
+    fn note_timeout(&mut self, reason: String, hash: u64) {
+        self.mark_failure(reason, hash);
+        self.read_retry_after = Some((hash, Instant::now() + TRAFFIC_RETRY_INTERVAL));
+    }
+
+    fn read_backoff(&self, hash: u64) -> bool {
+        self.read_retry_after
+            .is_some_and(|(saved_hash, until)| saved_hash == hash && Instant::now() < until)
     }
 
     fn persist(&self) {
@@ -486,6 +512,7 @@ impl RealmTrafficNft {
         if changed {
             self.persist();
         }
+        self.read_retry_after = None;
         status.store_traffic(traffic_status_map(&totals));
         Ok(())
     }
@@ -503,6 +530,12 @@ impl RealmTrafficNft {
         let body = render_realm_traffic_body(rules, bind_host);
         let hash = config_hash(&body);
 
+        // 读取退避窗口内不再 spawn nft（心跳 15s 一轮，不能让卡住的读取
+        // 每轮都耗满预算）；保留上一次成功计数。
+        if self.read_backoff(hash) && self.table_ready && self.installed_hash == Some(hash) {
+            return;
+        }
+
         // 快路径：同一份规则、表已就绪，只读 counters。
         if self.table_ready && self.installed_hash == Some(hash) {
             if let Some(active) = self.active_table.clone() {
@@ -510,9 +543,18 @@ impl RealmTrafficNft {
                     Ok(()) => return,
                     Err(error) => {
                         tracing::debug!(bin = %bin.display(), %error, "读取 realm 流量计数器失败");
+                        if crate::nftables::is_timeout_error(&error) {
+                            self.note_timeout(
+                                format!("读取 realm 流量计数器超时（{error}），保留上次计数并 60s 后重试"),
+                                hash,
+                            );
+                            return;
+                        }
                         // 表还能读出 JSON 说明只是解析/瞬时问题，不要为此
                         // 每轮重建；读不到才进入重建路径（唯一表名 + 先读后删）。
                         if probe_realm_table(&bin, &active).await.is_some() {
+                            self.read_retry_after =
+                                Some((hash, Instant::now() + TRAFFIC_RETRY_INTERVAL));
                             return;
                         }
                         self.table_ready = false;
@@ -535,10 +577,14 @@ impl RealmTrafficNft {
         if self.retry_after.is_some_and(|until| now < until) && self.last_attempt_hash == Some(hash)
         {
             // 新规则还没下发成功时旧表仍在计数：继续读旧表上报，别让退避
-            // 窗口里的流量停在旧快照上。
-            if self.table_ready {
+            // 窗口里的流量停在旧快照上。读取本身失败（超时）同样退避 60s。
+            if self.table_ready && !self.read_backoff(hash) {
                 if let Some(active) = self.active_table.clone() {
-                    let _ = self.refresh(&bin, &active, rules, status).await;
+                    if let Err(error) = self.refresh(&bin, &active, rules, status).await {
+                        tracing::debug!(bin = %bin.display(), %error, "读取 realm 旧流量计数器失败");
+                        self.read_retry_after =
+                            Some((hash, Instant::now() + TRAFFIC_RETRY_INTERVAL));
+                    }
                 }
             }
             return;
@@ -653,6 +699,7 @@ impl RealmTrafficNft {
                 self.table_ready = true;
                 self.retry_after = None;
                 self.last_attempt_hash = Some(hash);
+                self.read_retry_after = None;
                 self.last_error = None;
                 self.persist();
                 tracing::info!(
@@ -689,6 +736,7 @@ impl RealmTrafficNft {
         self.reported.clear();
         self.retry_after = None;
         self.last_attempt_hash = None;
+        self.read_retry_after = None;
         self.last_error = None;
         self.clear_persisted();
         let Some(bin) = self.bin.clone() else {
@@ -969,12 +1017,36 @@ impl RealmSupervisor {
     /// 累计值清空（没有数据面就不能继续显示上一轮的计数）。
     async fn sync_realm_traffic(&mut self) {
         if self.rules.is_empty() || !self.process_alive() {
-            self.nft_traffic.deactivate(&self.status).await;
+            let budget = self.nft_traffic.sync_budget;
+            if tokio::time::timeout(budget, self.nft_traffic.deactivate(&self.status))
+                .await
+                .is_err()
+            {
+                // 状态已在 deactivate 开头清掉；下一轮心跳重新尝试清表。
+                self.nft_traffic.cleanup_attempted = false;
+                tracing::warn!(
+                    "realm 流量计数表清理超时（总预算 {budget:?}），下轮心跳重试 / realm traffic counter cleanup timed out; retrying on the next heartbeat"
+                );
+            }
             return;
         }
-        self.nft_traffic
-            .sync(&self.rules, &self.bind_host, &self.status)
-            .await;
+        let hash = config_hash(&render_realm_traffic_body(&self.rules, &self.bind_host));
+        let budget = self.nft_traffic.sync_budget;
+        if tokio::time::timeout(
+            budget,
+            self.nft_traffic
+                .sync(&self.rules, &self.bind_host, &self.status),
+        )
+        .await
+        .is_err()
+        {
+            self.nft_traffic.note_timeout(
+                format!(
+                    "realm 流量统计 nft 同步超时（总预算 {budget:?}），保留上次计数并 60s 后重试"
+                ),
+                hash,
+            );
+        }
     }
 
     /// 收敛到期望列表。非 realm 规则会被忽略（分流在调用方做，这里防御一次）。
@@ -2039,6 +2111,13 @@ fn realm_rule_tag(id: &str) -> String {
 /// 渲染计数表的两条链（不含外层 `table inet ... { }`）。
 ///
 /// 只做计数，不做任何 DNAT / drop；每条规则末尾的 comment 是 rule id 标签。
+///
+/// 边界：nft 仍然只能按「本机地址 + 端口 + 协议」匹配，无法识别进程/socket。
+/// 规则显式 `listen_host` 时 input/output 都只匹配该地址；未指定（通配
+/// `0.0.0.0`/`::`）时 input 匹配所有本机地址，output 只按本地源端口匹配，
+/// 同端口其它进程（SO_REUSEPORT / 其它本机地址 / 恰好同源端口的本地出站）
+/// 仍可能串账。完整按 socket 归属需要内部端口代理或 eBPF/conntrack，会改
+/// realm 数据面，当前不做；详见 docs/METERING.md 的 same-port boundary。
 fn render_realm_traffic_body(rules: &[DesiredForward], bind_host: &str) -> String {
     let mut ordered: Vec<&DesiredForward> = rules
         .iter()
@@ -4756,6 +4835,79 @@ esac
         let table = supervisor.nft_traffic.active_table.clone().unwrap();
         assert!(table.starts_with(crate::nftables::REALM_TABLE_PREFIX));
         assert!(table_path(dir.path(), &table).exists());
+        supervisor.apply(&[]).await;
+    }
+
+    /// nft 卡住时：整轮同步在预算内返回、保留最后一次计数，并在 60s 窗口内
+    /// 不再 spawn nft（心跳不被拖到 tc 安全阀的 30s）。
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn nft_timeout_keeps_last_counters_and_backs_off() {
+        let dir = TempDir::new();
+        let nft = fake_nft(dir.path());
+        let realm = fake_realm(dir.path(), "2.9.6", None);
+        let port = free_port();
+        let target_port = free_port();
+        let rule = realm_rule("r1", port, &[("127.0.0.1", target_port)]);
+        let mut supervisor = RealmSupervisor::new(&realm, dir.path(), "127.0.0.1");
+        supervisor.set_nft_bin(&nft);
+        supervisor.apply(std::slice::from_ref(&rule)).await;
+        wait_for_realm_ready(dir.path(), 1).await;
+        let table = supervisor.nft_traffic.active_table.clone().unwrap();
+        write_fake_table(
+            dir.path(),
+            &table,
+            &fake_table_json(&[
+                fake_rule_counter("r1", "input", "tcp", port, 100),
+                fake_rule_counter("r1", "output", "tcp", port, 50),
+            ]),
+        );
+        supervisor.ensure_running().await;
+        let status = &supervisor.status_handle().snapshot()[0];
+        assert_eq!(status.traffic_in, Some(100), "{status:?}");
+        assert_eq!(status.traffic_out, Some(50), "{status:?}");
+
+        // 假 nft 卡住；用短预算快速模拟生产里 5s/8s 超时后的行为。
+        let original = std::fs::read(&nft).unwrap();
+        std::fs::write(&nft, "#!/bin/sh\nexec sleep 30\n").unwrap();
+        supervisor.nft_traffic.sync_budget = Duration::from_millis(200);
+        let log_path = nft_state(dir.path()).join("log");
+        let started = Instant::now();
+        supervisor.ensure_running().await;
+        assert!(
+            started.elapsed() < Duration::from_secs(3),
+            "nft 超时必须按预算返回，实际 {:?}",
+            started.elapsed()
+        );
+        let status = &supervisor.status_handle().snapshot()[0];
+        assert_eq!(
+            status.traffic_in,
+            Some(100),
+            "超时后必须保留最后一次计数：{status:?}"
+        );
+        assert_eq!(status.traffic_out, Some(50), "{status:?}");
+        assert!(
+            supervisor.nft_traffic.retry_after.is_some(),
+            "超时必须进入 60s 退避"
+        );
+        assert!(
+            supervisor.nft_traffic.read_retry_after.is_some(),
+            "读取也要退避，不能下个心跳继续卡 8s"
+        );
+
+        // 退避窗口内再次心跳：不再 spawn nft，计数保持。
+        let log_before = std::fs::read_to_string(&log_path).unwrap();
+        supervisor.ensure_running().await;
+        assert_eq!(
+            std::fs::read_to_string(&log_path).unwrap(),
+            log_before,
+            "60s 退避窗口内不能再次调用 nft"
+        );
+        let status = &supervisor.status_handle().snapshot()[0];
+        assert_eq!(status.traffic_in, Some(100), "{status:?}");
+        assert_eq!(status.traffic_out, Some(50), "{status:?}");
+
+        std::fs::write(&nft, original).unwrap();
         supervisor.apply(&[]).await;
     }
 

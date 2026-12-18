@@ -116,6 +116,10 @@ pub(crate) struct Stats {
     pub(crate) connect_errors: u64,
     /// 在 QUIC 连接上发送失败 / 写回本地客户端失败的次数。
     pub(crate) send_errors: u64,
+    /// 客户端 → 目标方向的成功转发字节（UDP payload）。
+    pub(crate) uplink: u64,
+    /// 目标 → 客户端方向的成功回包字节（UDP payload）。
+    pub(crate) downlink: u64,
 }
 
 /// 读 [`Stats`] 的句柄（生命周期不绑在 `serve` 任务上）。
@@ -133,6 +137,8 @@ impl StatsHandle {
             sessions_rejected: self.metrics.sessions_rejected.load(Ordering::Relaxed),
             connect_errors: self.metrics.connect_errors.load(Ordering::Relaxed),
             send_errors: self.metrics.send_errors.load(Ordering::Relaxed),
+            uplink: self.metrics.uplink.load(Ordering::Relaxed),
+            downlink: self.metrics.downlink.load(Ordering::Relaxed),
         }
     }
 }
@@ -201,6 +207,9 @@ struct Metrics {
     sessions_rejected: AtomicU64,
     connect_errors: AtomicU64,
     send_errors: AtomicU64,
+    /// 成功转发的 UDP payload 字节：uplink = 客户端 → 目标，downlink = 目标 → 客户端。
+    uplink: AtomicU64,
+    downlink: AtomicU64,
     state: Mutex<State>,
     /// 上次「会话超限」warn 的时间；30s 内只打一次。
     last_capacity_warn: Mutex<Option<Instant>>,
@@ -218,6 +227,8 @@ impl Default for Metrics {
             sessions_rejected: AtomicU64::new(0),
             connect_errors: AtomicU64::new(0),
             send_errors: AtomicU64::new(0),
+            uplink: AtomicU64::new(0),
+            downlink: AtomicU64::new(0),
             state: Mutex::new(State::default()),
             last_capacity_warn: Mutex::new(None),
             last_connect_warn: Mutex::new(None),
@@ -397,12 +408,20 @@ impl Inner {
 
         match action {
             Action::Send(connection) => {
-                if let Err(error) = connection.send_from(client, payload) {
-                    // 连接可能刚断（回包任务还没感知到）：丢掉这个包并清掉会话，
-                    // 下一个包重新建连；绝不 panic、也不关整个监听。
-                    self.metrics.send_errors.fetch_add(1, Ordering::Relaxed);
-                    tracing::debug!(%client, %error, "隧道 UDP 发送失败，会话将被清理 / tunnel UDP send failed, dropping the session");
-                    self.drop_session(client).await;
+                match connection.send_from(client, payload) {
+                    Ok(_) => {
+                        // 只计成功写入 QUIC 的 payload 字节。
+                        self.metrics
+                            .uplink
+                            .fetch_add(payload.len() as u64, Ordering::Relaxed);
+                    }
+                    Err(error) => {
+                        // 连接可能刚断（回包任务还没感知到）：丢掉这个包并清掉会话，
+                        // 下一个包重新建连；绝不 panic、也不关整个监听。
+                        self.metrics.send_errors.fetch_add(1, Ordering::Relaxed);
+                        tracing::debug!(%client, %error, "隧道 UDP 发送失败，会话将被清理 / tunnel UDP send failed, dropping the session");
+                        self.drop_session(client).await;
+                    }
                 }
             }
             Action::Buffered => {}
@@ -477,11 +496,18 @@ impl Inner {
         };
         // 建连期间攒下的数据报按到达顺序补发。单个包失败不影响会话。
         for payload in buffered {
-            if let Err(error) = connection.send_from(client, &payload) {
-                self.metrics.send_errors.fetch_add(1, Ordering::Relaxed);
-                tracing::debug!(%client, %error, "隧道 UDP 补发失败，会话将被清理 / tunnel UDP buffered send failed, dropping the session");
-                self.drop_session(client).await;
-                return;
+            match connection.send_from(client, &payload) {
+                Ok(_) => {
+                    self.metrics
+                        .uplink
+                        .fetch_add(payload.len() as u64, Ordering::Relaxed);
+                }
+                Err(error) => {
+                    self.metrics.send_errors.fetch_add(1, Ordering::Relaxed);
+                    tracing::debug!(%client, %error, "隧道 UDP 补发失败，会话将被清理 / tunnel UDP buffered send failed, dropping the session");
+                    self.drop_session(client).await;
+                    return;
+                }
             }
         }
         tracing::debug!(
@@ -519,6 +545,10 @@ fn spawn_reader(
                     match inner.listener.send_to(&datagram.payload, client).await {
                         Ok(_) => {
                             inner.metrics.datagrams_out.fetch_add(1, Ordering::Relaxed);
+                            inner
+                                .metrics
+                                .downlink
+                                .fetch_add(datagram.payload.len() as u64, Ordering::Relaxed);
                         }
                         Err(error) => {
                             inner.metrics.send_errors.fetch_add(1, Ordering::Relaxed);

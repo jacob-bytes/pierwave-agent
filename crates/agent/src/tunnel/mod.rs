@@ -245,13 +245,15 @@ pub struct TunnelStats {
     pub rejected: u64,
     /// 累计因目标不在白名单被拒绝的连接数。
     pub denied: u64,
-    /// 累计上行字节（客户端 → 目标），只统计 TCP 数据面 payload。
+    /// TCP 数据面累计上行字节（客户端 → 目标）。
     ///
     /// 每跳端点各计各的：入口 Dialer 在客户端 TCP 侧计数，出口/中间跳
-    /// Listener 在到目标（或下一跳）的搬运侧计数。UDP/QUIC 中继的数据报
-    /// 不走 TCP 搬运路径，因此**不计入**这里（仍由 QUIC 自己的计数器观测）。
+    /// Listener 在到目标（或下一跳）的搬运侧计数。UDP/QUIC 中继的 payload
+    /// 由各自的 `QuicUdpStats` / `udp_dialer::Stats` 计数（`uplink`/`downlink`），
+    /// `tunnel::supervisor` 在发布 `ForwardStatus` 时与这里的 TCP 字节同方向
+    /// 相加，所以心跳的 `traffic_in/out` 现在同时包含 TCP 与 UDP payload。
     pub uplink: u64,
-    /// 累计下行字节（目标 → 客户端），只统计 TCP 数据面 payload。
+    /// TCP 数据面累计下行字节（目标 → 客户端）。
     pub downlink: u64,
 }
 

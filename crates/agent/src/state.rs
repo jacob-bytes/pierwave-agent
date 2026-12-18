@@ -252,7 +252,7 @@ where
 
 /// 先写同目录临时文件、`fsync` 后再 rename：崩溃时最多丢掉这份缓存，
 /// 不会留下半截 JSON 被下一次启动当成有效状态。
-fn write_atomic(path: &Path, content: &[u8]) -> Result<()> {
+pub(crate) fn write_atomic(path: &Path, content: &[u8]) -> Result<()> {
     let parent = path
         .parent()
         .filter(|parent| !parent.as_os_str().is_empty())

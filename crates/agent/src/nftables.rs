@@ -1070,23 +1070,48 @@ pub(crate) async fn run_nft(bin: &Path, args: &[&str]) -> Result<(), String> {
     run_nft_capture(bin, args).await.map(|_| ())
 }
 
+/// 错误文本是否来自 nft 命令超时（调用方据此决定「保留上次计数 + 60s 重试」）。
+pub(crate) fn is_timeout_error(error: &str) -> bool {
+    error.contains("超时") || error.contains("timed out")
+}
+
 /// 执行 nft 并返回 stdout（解析 `-j list table` 的计数器用）。
 ///
 /// 先 `spawn` 再 `wait_with_output`，而不是一步 `output()`：只有 spawn 阶段
 /// 的 EAGAIN/EINTR 值得重试，子进程已经起来之后再失败重试反而会重复执行。
 pub(crate) async fn run_nft_capture(bin: &Path, args: &[&str]) -> Result<String, String> {
+    run_nft_capture_with_timeout(bin, args, COMMAND_TIMEOUT).await
+}
+
+/// 同 [`run_nft_capture`]，但允许调用方/单测注入超时预算。
+///
+/// `kill_on_drop(true)` 是必须的：`tokio::time::timeout` 超时只会 drop
+/// `wait_with_output` 的 future，没有它子进程（nft）不会收到 SIGKILL，
+/// 会继续占着内核锁/管道，下一次调用照样被拖死。
+pub(crate) async fn run_nft_capture_with_timeout(
+    bin: &Path,
+    args: &[&str],
+    timeout: Duration,
+) -> Result<String, String> {
     let mut command = tokio::process::Command::new(bin);
     command
         .args(args)
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
-        .stderr(Stdio::piped());
-    let output = tokio::time::timeout(COMMAND_TIMEOUT, async move {
+        .stderr(Stdio::piped())
+        .kill_on_drop(true);
+    let output = tokio::time::timeout(timeout, async move {
         let child = spawn_with_retry_async(command).await?;
         child.wait_with_output().await
     })
     .await
-    .map_err(|_| format!("nft {} 超时", args.join(" ")))?
+    .map_err(|_| {
+        format!(
+            "nft {} 超时（上限 {}ms，已终止子进程）",
+            args.join(" "),
+            timeout.as_millis()
+        )
+    })?
     .map_err(|error| format!("执行 nft 失败：{error}"))?;
     if output.status.success() {
         return Ok(String::from_utf8_lossy(&output.stdout).into_owned());
@@ -2199,6 +2224,55 @@ exit 0"#,
             first, second,
             "60s 缓存内不能重复 spawn nft（首轮 {first} 次，第二轮 {second} 次）"
         );
+    }
+
+    /// nft 读取/同步超时必须按时返回，并且真的杀掉子进程（不能留下 sleep 30
+    /// 的 nft 抢着内核锁）。调用方据此保留上次计数、60s 后再试。
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn capture_times_out_and_kills_the_child() {
+        let _permit = nft_permit().await;
+        let dir = TempDir::new();
+        let pid_file = dir.path().join("pid");
+        let bin = fake_nft(
+            dir.path(),
+            &format!("echo $$ > {}\nexec sleep 30", pid_file.display()),
+        );
+        let started = Instant::now();
+        let error = run_nft_capture_with_timeout(
+            &bin,
+            &["-j", "list", "table", "inet", "pierwave"],
+            Duration::from_secs(3),
+        )
+        .await
+        .expect_err("挂住的 nft 必须超时");
+        assert!(is_timeout_error(&error), "错误必须标记超时：{error}");
+        assert!(
+            started.elapsed() < Duration::from_secs(5),
+            "超时后必须尽快返回，实际 {:?}",
+            started.elapsed()
+        );
+        let pid: i32 = std::fs::read_to_string(&pid_file)
+            .unwrap()
+            .trim()
+            .parse()
+            .unwrap();
+        // 等一小会确认 kill 真的送达（kill_on_drop 发 SIGKILL，异步回收）。
+        let mut dead = false;
+        for _ in 0..40 {
+            let status = std::process::Command::new("kill")
+                .args(["-0", &pid.to_string()])
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .status()
+                .unwrap();
+            if !status.success() {
+                dead = true;
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        assert!(dead, "超时后 nft 子进程必须被杀掉（pid {pid} 仍存活）");
     }
 
     /// 规则自带 listen_host 时，DNAT 只匹配该网卡地址，而不是所有本机地址。

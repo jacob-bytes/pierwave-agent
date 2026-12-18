@@ -30,13 +30,25 @@
 //! 升级退出前，如果上一份报告还在等 ack，就要用 [`TrafficSampler::freeze`]
 //! 把当前累计计数另存进冻结队列。pending 本身绝不覆盖；等它被 ack 后，冻结的
 //! 快照再按顺序生成后续 `seq` 的报告。这样即使 xray 在确认前被重启、计数器
-//! 归零，这段增量也不会丢。冻结队列只在进程内存里，升级退出仍可能丢掉尚未
-//! 送出的队列（见 docs/AGENT-STATE.md 的剩余窗口说明）。
+//! 归零，这段增量也不会丢。
+//!
+//! # 持久化（state_dir 0600 JSON）
+//!
+//! pending、冻结队列与**已确认基线**都保存在 `state_dir/traffic-state.json`：
+//! 记录 `boot_id`、`seq`、`deltas`、`reset`、对应快照与基线。文件绑定 token
+//! 指纹（以及注册 Ack 后的 `server_id`），换 token / 换服务器时丢弃，不把旧
+//! 服务器的未确认增量报给新服务器。进程重启后用**同一个 `boot_id` / `seq`**
+//! 重发未确认报告，主控按 `(server_id, boot_id, seq)` 幂等去重；ack 后 pending
+//! 从文件里清掉并推进基线，所以重启后不会重复计费。文件损坏、版本不认识或
+//! 身份不匹配时按降级处理：丢弃状态、重新生成 `boot_id`，下一轮采样只建立
+//! 基线、不上报历史累计值。
 
 use std::collections::{HashMap, VecDeque};
+use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result};
 use pierwave_proto::TrafficDelta;
+use serde::{Deserialize, Serialize};
 
 use crate::{command_output, run_program};
 
@@ -69,8 +81,68 @@ struct Staged {
     report: PendingReport,
 }
 
-/// 跨重连保留的采样器：内存里保存已确认基线 + 一份未确认报告。
-#[derive(Debug, Default)]
+/// 流量待确认状态在 state_dir 下的文件名。
+pub const TRAFFIC_STATE_FILE: &str = "traffic-state.json";
+const TRAFFIC_STATE_VERSION: u32 = 1;
+
+/// 落盘的未确认报告（`PendingReport` + 报告对应的累计快照）。
+#[derive(Debug, Serialize, Deserialize)]
+struct PersistedStaged {
+    seq: u64,
+    deltas: Vec<TrafficDelta>,
+    reset: bool,
+    snapshot: Snapshot,
+}
+
+/// `traffic-state.json` 的完整内容。
+#[derive(Debug, Serialize, Deserialize)]
+struct PersistedTraffic {
+    #[serde(default)]
+    version: u32,
+    #[serde(default)]
+    boot_id: String,
+    #[serde(default)]
+    token_fingerprint: String,
+    #[serde(default)]
+    server_id: String,
+    #[serde(default)]
+    seq: u64,
+    #[serde(default)]
+    baseline_established: bool,
+    #[serde(default)]
+    last: Snapshot,
+    #[serde(default)]
+    staged: Option<PersistedStaged>,
+    #[serde(default)]
+    frozen: Vec<Snapshot>,
+}
+
+impl PersistedTraffic {
+    /// 结构/语义校验：损坏或自相矛盾的文件整份丢弃，绝不带着半截状态计费。
+    fn is_consistent(&self) -> bool {
+        if self.version != TRAFFIC_STATE_VERSION || self.boot_id.is_empty() {
+            return false;
+        }
+        if !self.baseline_established {
+            return self.staged.is_none()
+                && self.frozen.is_empty()
+                && self.last.is_empty()
+                && self.seq == 0;
+        }
+        match &self.staged {
+            Some(staged) => staged.seq > 0 && staged.seq <= self.seq,
+            None => true,
+        }
+    }
+}
+
+/// 流量状态文件的完整路径（`state_dir/traffic-state.json`）。
+pub fn state_path(state_dir: &Path) -> PathBuf {
+    state_dir.join(TRAFFIC_STATE_FILE)
+}
+
+/// 跨重连、跨进程保留的采样器：已确认基线 + 一份未确认报告 + 冻结队列。
+#[derive(Debug)]
 pub struct TrafficSampler {
     last: Snapshot,
     /// 是否已经成功建立过基线。空快照也算建立，所以不能用 `last.is_empty()` 代替。
@@ -84,11 +156,196 @@ pub struct TrafficSampler {
     frozen: VecDeque<Snapshot>,
     /// 已分配的最大报告序号；只在 `ack` 之后继续递增。
     seq: u64,
+    /// 进程/持久身份；主控用 `(server_id, boot_id, seq)` 去重。
+    boot_id: String,
+    /// `None` = 纯内存（单测默认），不读写 state_dir。
+    state_path: Option<PathBuf>,
+    token_fingerprint: String,
+    /// 注册 Ack 后的服务器 id；空 = 还没绑定（或旧文件没有该字段）。
+    server_id: String,
+}
+
+impl Default for TrafficSampler {
+    fn default() -> Self {
+        Self::new()
+    }
 }
 
 impl TrafficSampler {
+    /// 只在内存里的采样器（单测 / 无 state_dir 的调用方）。
     pub fn new() -> Self {
-        Self::default()
+        Self {
+            last: Snapshot::new(),
+            baseline_established: false,
+            staged: None,
+            frozen: VecDeque::new(),
+            seq: 0,
+            boot_id: uuid::Uuid::new_v4().to_string(),
+            state_path: None,
+            token_fingerprint: String::new(),
+            server_id: String::new(),
+        }
+    }
+
+    /// 从 `state_dir/traffic-state.json` 恢复待确认报告、冻结队列、基线与
+    /// `boot_id`。文件不存在、损坏、版本不兼容或 token 不匹配都按「没有状态」
+    /// 降级（只 warn），不会阻止 Agent 启动。
+    pub fn load(state_dir: &Path, token_fingerprint: &str) -> Self {
+        let path = state_path(state_dir);
+        let mut sampler = Self {
+            state_path: Some(path.clone()),
+            token_fingerprint: token_fingerprint.to_string(),
+            ..Self::new()
+        };
+        let raw = match std::fs::read_to_string(&path) {
+            Ok(raw) => raw,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return sampler,
+            Err(error) => {
+                tracing::warn!(
+                    path = %path.display(),
+                    %error,
+                    "读取流量待确认状态失败，按没有缓存处理 / failed to read the traffic pending state; treating it as absent"
+                );
+                return sampler;
+            }
+        };
+        let persisted: PersistedTraffic = match serde_json::from_str(&raw) {
+            Ok(value) => value,
+            Err(error) => {
+                tracing::warn!(
+                    path = %path.display(),
+                    %error,
+                    "流量待确认状态损坏，按没有缓存处理 / traffic pending state is corrupt; treating it as absent"
+                );
+                return sampler;
+            }
+        };
+        if persisted.token_fingerprint.is_empty()
+            || persisted.token_fingerprint != token_fingerprint
+        {
+            tracing::warn!(
+                path = %path.display(),
+                "流量待确认状态不属于当前 token，丢弃 / traffic pending state belongs to another token; discarding it"
+            );
+            return sampler;
+        }
+        if !persisted.is_consistent() {
+            tracing::warn!(
+                path = %path.display(),
+                "流量待确认状态不一致，丢弃 / traffic pending state is inconsistent; discarding it"
+            );
+            return sampler;
+        }
+        sampler.boot_id = persisted.boot_id;
+        sampler.server_id = persisted.server_id;
+        sampler.seq = persisted.seq;
+        sampler.baseline_established = persisted.baseline_established;
+        sampler.last = persisted.last;
+        sampler.staged = persisted.staged.map(|staged| Staged {
+            snapshot: staged.snapshot,
+            report: PendingReport {
+                seq: staged.seq,
+                deltas: staged.deltas,
+                reset: staged.reset,
+            },
+        });
+        sampler.frozen = persisted.frozen.into();
+        if sampler.has_pending() || sampler.has_frozen() || sampler.baseline_established {
+            tracing::info!(
+                seq = sampler.seq,
+                pending = ?sampler.pending_seq(),
+                frozen = sampler.frozen.len(),
+                "已恢复流量待确认状态 / restored the pending traffic state"
+            );
+        }
+        sampler
+    }
+
+    /// 本进程/持久身份使用的 boot_id（持久化恢复后与上次相同）。
+    pub fn boot_id(&self) -> &str {
+        &self.boot_id
+    }
+
+    /// 注册 Ack 拿到服务器身份后绑定；持久化状态属于另一台服务器时丢弃。
+    ///
+    /// 返回 `false` 表示丢弃了旧服务器的未确认状态（调用方只记日志）。
+    pub fn bind_server(&mut self, server_id: &str) -> bool {
+        if self.server_id == server_id {
+            return true;
+        }
+        if self.server_id.is_empty() {
+            self.server_id = server_id.to_string();
+            self.persist();
+            return true;
+        }
+        tracing::warn!(
+            saved = %self.server_id,
+            current = server_id,
+            "流量待确认状态属于其它服务器，丢弃 / pending traffic state belongs to another server; discarding it"
+        );
+        self.reset();
+        self.server_id = server_id.to_string();
+        self.persist();
+        false
+    }
+
+    /// 清空内存状态与磁盘文件（换服务器 / 撤销）。`boot_id` 保持当前值不变。
+    pub fn reset(&mut self) {
+        self.last.clear();
+        self.baseline_established = false;
+        self.staged = None;
+        self.frozen.clear();
+        self.seq = 0;
+        self.server_id.clear();
+        if let Some(path) = &self.state_path {
+            match std::fs::remove_file(path) {
+                Ok(()) => {}
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+                Err(error) => tracing::warn!(
+                    path = %path.display(),
+                    %error,
+                    "删除流量待确认状态失败 / failed to remove the traffic pending state"
+                ),
+            }
+        }
+    }
+
+    /// 把当前内存状态原子写回 `traffic-state.json`（0600）。失败只 warn：
+    /// 采样与上报仍继续，不能因为 state_dir 只读把计费卡死。
+    fn persist(&self) {
+        let Some(path) = &self.state_path else {
+            return;
+        };
+        let persisted = PersistedTraffic {
+            version: TRAFFIC_STATE_VERSION,
+            boot_id: self.boot_id.clone(),
+            token_fingerprint: self.token_fingerprint.clone(),
+            server_id: self.server_id.clone(),
+            seq: self.seq,
+            baseline_established: self.baseline_established,
+            last: self.last.clone(),
+            staged: self.staged.as_ref().map(|staged| PersistedStaged {
+                seq: staged.report.seq,
+                deltas: staged.report.deltas.clone(),
+                reset: staged.report.reset,
+                snapshot: staged.snapshot.clone(),
+            }),
+            frozen: self.frozen.iter().cloned().collect(),
+        };
+        let bytes = match serde_json::to_vec_pretty(&persisted) {
+            Ok(bytes) => bytes,
+            Err(error) => {
+                tracing::warn!(%error, "序列化流量待确认状态失败 / failed to serialize the traffic pending state");
+                return;
+            }
+        };
+        if let Err(error) = crate::state::write_atomic(path, &bytes) {
+            tracing::warn!(
+                path = %path.display(),
+                %error,
+                "写入流量待确认状态失败（继续运行）/ failed to persist the traffic pending state; continuing"
+            );
+        }
     }
 
     /// 取下一份要发送的报告。
@@ -133,6 +390,7 @@ impl TrafficSampler {
             self.stage(snapshot);
         } else {
             self.frozen.push_back(snapshot);
+            self.persist();
         }
         Ok(())
     }
@@ -149,6 +407,7 @@ impl TrafficSampler {
     pub fn ack(&mut self) {
         if let Some(staged) = self.staged.take() {
             self.commit(staged.snapshot);
+            self.persist();
         }
     }
 
@@ -203,6 +462,7 @@ impl TrafficSampler {
         if !self.baseline_established {
             self.baseline_established = true;
             self.last = now;
+            self.persist();
             return Sample::default();
         }
 
@@ -210,6 +470,7 @@ impl TrafficSampler {
         if sample.deltas.is_empty() {
             // 没有要上报的字节：不需要占用 seq，直接对齐基线。
             self.commit(now);
+            self.persist();
             return sample;
         }
 
@@ -222,6 +483,7 @@ impl TrafficSampler {
                 reset: sample.reset,
             },
         });
+        self.persist();
         sample
     }
 
@@ -905,5 +1167,198 @@ mod tests {
         let mut sampler = TrafficSampler::new();
         assert!(sampler.next_report("   ").is_err());
         assert!(sampler.baseline().is_empty());
+    }
+
+    /// P0：进程重启后必须用**同一个 boot_id / seq / 增量**重发 pending；
+    /// ack 后 pending 从磁盘清掉、基线推进，重启也不会重复计费。
+    #[test]
+    fn persisted_pending_replays_same_boot_id_and_seq_after_restart() {
+        let dir = TempDir::new();
+        let token = "token-a";
+        let mut first = TrafficSampler::load(&dir.0, token);
+        first.stage(snap(&[("a@n", (1000, 500))]));
+        let report = first
+            .stage_report(snap(&[("a@n", (1500, 700))]))
+            .expect("有增量必须产生待发送报告");
+        let boot_id = first.boot_id().to_string();
+        assert!(!boot_id.is_empty());
+        drop(first);
+
+        // 重启：同 token 读取 state_dir，pending 与 boot_id 原样恢复。
+        let mut restarted = TrafficSampler::load(&dir.0, token);
+        assert_eq!(restarted.boot_id(), boot_id, "重启后必须沿用同一个 boot_id");
+        assert_eq!(restarted.pending_seq(), Some(report.seq));
+        assert_eq!(
+            pending_delta_of(restarted.pending().unwrap(), "a@n"),
+            (500, 200)
+        );
+        // pending 存在时重发不执行采样，seq/增量都不变。
+        let replay = restarted
+            .next_report("   ")
+            .expect("pending 存在时不应执行采样命令")
+            .expect("持久化的未确认报告必须重发");
+        assert_eq!(replay.seq, report.seq);
+        assert_eq!(pending_delta_of(&replay, "a@n"), (500, 200));
+
+        // ack 后 pending 清理并持久化基线；再次「重启」不能重发旧报告。
+        assert!(restarted.confirm(report.seq));
+        assert!(!restarted.has_pending());
+        let after_ack: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(state_path(&dir.0)).unwrap()).unwrap();
+        assert!(
+            after_ack["staged"].is_null(),
+            "ack 后文件里不能还有 pending"
+        );
+        drop(restarted);
+
+        let mut third = TrafficSampler::load(&dir.0, token);
+        assert_eq!(third.boot_id(), boot_id);
+        assert!(!third.has_pending(), "ack 成功后磁盘里的 pending 必须清掉");
+        assert_eq!(third.pending_seq(), None);
+        assert_eq!(third.baseline().get("a@n"), Some(&(1500, 700)));
+
+        // 相同计数不再产生报告（不重复计费）；新增量从已确认基线继续。
+        assert!(third.stage_report(snap(&[("a@n", (1500, 700))])).is_none());
+        let next = third
+            .stage_report(snap(&[("a@n", (1800, 800))]))
+            .expect("ack 后的新增量必须生成下一份报告");
+        assert_eq!(next.seq, report.seq + 1);
+        assert_eq!(pending_delta_of(&next, "a@n"), (300, 100));
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = std::fs::metadata(state_path(&dir.0))
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777;
+            assert_eq!(mode, 0o600, "traffic-state.json 必须是 0600");
+        }
+        let raw = std::fs::read_to_string(state_path(&dir.0)).unwrap();
+        let value: serde_json::Value = serde_json::from_str(&raw).unwrap();
+        assert_eq!(value["boot_id"], boot_id);
+        assert_eq!(value["server_id"].as_str(), Some(""));
+        assert_eq!(value["staged"]["seq"], report.seq + 1);
+    }
+
+    /// 损坏 / 语义不一致 / 换 token 的持久化文件都必须降级成「没有基线」：
+    /// 不重发旧 seq，下一轮只建立基线，不会把历史累计值当成增量上报。
+    #[test]
+    fn corrupt_or_foreign_state_degrades_to_a_fresh_baseline() {
+        let dir = TempDir::new();
+        let mut valid = TrafficSampler::load(&dir.0, "token-a");
+        valid.stage(snap(&[("a@n", (1000, 500))]));
+        let report = valid.stage_report(snap(&[("a@n", (1500, 700))])).unwrap();
+        let valid_raw = std::fs::read_to_string(state_path(&dir.0)).unwrap();
+        assert_eq!(report.seq, 1);
+
+        // 1) 根本不是 JSON。
+        std::fs::write(state_path(&dir.0), "not-json").unwrap();
+        let mut corrupt = TrafficSampler::load(&dir.0, "token-a");
+        assert!(!corrupt.has_pending());
+        assert_eq!(corrupt.pending_seq(), None);
+        let first = corrupt.stage(snap(&[("a@n", (9000, 9000))]));
+        assert!(first.deltas.is_empty(), "损坏后首轮只能建立基线");
+        assert!(corrupt.pending().is_none());
+
+        // 2) 合法 JSON 但语义不一致：baseline_established=false 却带 staged。
+        let bad = serde_json::json!({
+            "version": 1,
+            "boot_id": "old-boot",
+            "token_fingerprint": "token-a",
+            "server_id": "",
+            "seq": 9,
+            "baseline_established": false,
+            "last": {"a@n": [1000, 500]},
+            "staged": {
+                "seq": 9,
+                "deltas": [{"email": "a@n", "uplink": 500, "downlink": 200}],
+                "reset": false,
+                "snapshot": {"a@n": [1500, 700]}
+            },
+            "frozen": []
+        });
+        std::fs::write(state_path(&dir.0), bad.to_string()).unwrap();
+        let mut inconsistent = TrafficSampler::load(&dir.0, "token-a");
+        assert!(!inconsistent.has_pending());
+        assert_eq!(inconsistent.pending_seq(), None);
+        let first = inconsistent.stage(snap(&[("a@n", (200, 100))]));
+        assert!(first.deltas.is_empty());
+        assert!(inconsistent.pending().is_none());
+
+        // 3) 旧 token 的状态：即使文件完好也不能拿来上报。
+        std::fs::write(state_path(&dir.0), &valid_raw).unwrap();
+        let mut foreign = TrafficSampler::load(&dir.0, "token-b");
+        assert!(!foreign.has_pending());
+        assert_eq!(foreign.pending_seq(), None);
+        let first = foreign.stage(snap(&[("a@n", (1000, 500))]));
+        assert!(first.deltas.is_empty(), "换 token 后首轮只能建立基线");
+    }
+
+    /// 另一台服务器留下的 pending 在注册 Ack 绑定时必须丢弃，不能错账。
+    #[test]
+    fn binding_a_different_server_discards_persisted_pending() {
+        let dir = TempDir::new();
+        let mut sampler = TrafficSampler::load(&dir.0, "token-a");
+        sampler.stage(snap(&[("a@n", (1000, 500))]));
+        assert!(sampler.bind_server("srv-a"));
+        let report = sampler.stage_report(snap(&[("a@n", (1500, 700))])).unwrap();
+        drop(sampler);
+
+        let mut rebound = TrafficSampler::load(&dir.0, "token-a");
+        assert_eq!(rebound.pending_seq(), Some(report.seq));
+        assert!(
+            !rebound.bind_server("srv-b"),
+            "服务器不同必须丢弃旧 pending"
+        );
+        assert!(!rebound.has_pending());
+        assert!(rebound.baseline().is_empty());
+        drop(rebound);
+        let reloaded = TrafficSampler::load(&dir.0, "token-a");
+        assert!(!reloaded.has_pending(), "丢弃后磁盘里也不能残留 pending");
+    }
+
+    /// 冻结队列也落盘：重启后先确认旧 seq，再按顺序转成后续 seq。
+    #[cfg(unix)]
+    #[test]
+    fn persisted_frozen_queue_survives_restart_in_order() {
+        let dir = TempDir::new();
+        let script = dir.script();
+        let command = script.to_str().unwrap().to_string();
+        let token = "token-a";
+
+        write_script(
+            &script,
+            &format!("#!/bin/sh\ncat <<'JSON'\n{}\nJSON\n", json(1000, 500)),
+        );
+        let mut first = TrafficSampler::load(&dir.0, token);
+        assert!(first.next_report(&command).unwrap().is_none());
+        write_script(
+            &script,
+            &format!("#!/bin/sh\ncat <<'JSON'\n{}\nJSON\n", json(1500, 700)),
+        );
+        let report = first.next_report(&command).unwrap().unwrap();
+        assert_eq!(first.sent(true), Some(report.seq));
+        write_script(
+            &script,
+            &format!("#!/bin/sh\ncat <<'JSON'\n{}\nJSON\n", json(4500, 4500)),
+        );
+        first.freeze(&command).unwrap();
+        assert!(first.has_frozen());
+        drop(first);
+
+        let mut restarted = TrafficSampler::load(&dir.0, token);
+        assert_eq!(restarted.pending_seq(), Some(report.seq));
+        assert!(restarted.has_frozen(), "冻结队列也必须跨进程恢复");
+        assert!(restarted.confirm(report.seq));
+        let second = restarted
+            .next_report("   ")
+            .expect("有冻结快照时不应执行采样命令")
+            .expect("ack 后必须把冻结快照变成下一份报告");
+        assert_eq!(second.seq, 2);
+        assert_eq!(pending_delta_of(&second, EMAIL), (3000, 3800));
+        assert!(restarted.confirm(2));
+        assert_eq!(restarted.baseline().get(EMAIL), Some(&(4500, 4500)));
     }
 }

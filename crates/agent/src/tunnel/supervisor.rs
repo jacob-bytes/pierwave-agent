@@ -73,6 +73,21 @@ pub(crate) enum UdpStats {
 }
 
 impl UdpStats {
+    /// 成功转发的 UDP payload 字节 `(uplink, downlink)`，与 TCP `TunnelStats`
+    /// 同一方向口径：uplink = 客户端 → 目标，downlink = 目标 → 客户端。
+    fn traffic(&self) -> (u64, u64) {
+        match self {
+            Self::Listener(stats) => {
+                let snapshot = stats.snapshot();
+                (snapshot.uplink, snapshot.downlink)
+            }
+            Self::Dialer(stats) => {
+                let snapshot = stats.snapshot();
+                (snapshot.uplink, snapshot.downlink)
+            }
+        }
+    }
+
     /// 关闭时记录 UDP 中继计数；`datagrams_in == 0` 表示这条链没有跑过 UDP。
     fn log_close(&self, id: &str) {
         match self {
@@ -405,8 +420,20 @@ impl TunnelSupervisor {
             .map(|id| match self.running.get(id) {
                 Some(running) => {
                     // 流量是累计值：端点还活着就一直有数据源，哪怕当前没有
-                    // 连接 / 目标已经断开，累计字节也不能被清掉。
+                    // 连接 / 目标已经断开，累计字节也不能被清掉。UDP/QUIC
+                    // 中继与 TCP 共用同一组 traffic_in/out（方向一致），每跳
+                    // 端点只汇总自己本端的计数，不重复计链上其它跳。
                     let traffic = running.stats.as_ref().map(|stats| stats.snapshot());
+                    let udp = running.udp_stats.as_ref().map(UdpStats::traffic);
+                    let (traffic_in, traffic_out) = match (traffic, udp) {
+                        (None, None) => (None, None),
+                        (Some(tcp), None) => (Some(tcp.uplink), Some(tcp.downlink)),
+                        (None, Some((up, down))) => (Some(up), Some(down)),
+                        (Some(tcp), Some((up, down))) => (
+                            Some(tcp.uplink.saturating_add(up)),
+                            Some(tcp.downlink.saturating_add(down)),
+                        ),
+                    };
                     ForwardStatus {
                         id: id.clone(),
                         listening: true,
@@ -414,8 +441,8 @@ impl TunnelSupervisor {
                         target_ok: None,
                         target_error: None,
                         targets: Vec::new(),
-                        traffic_in: traffic.map(|snapshot| snapshot.uplink),
-                        traffic_out: traffic.map(|snapshot| snapshot.downlink),
+                        traffic_in,
+                        traffic_out,
                         probe_attempts: None,
                         probe_failures: None,
                     }
@@ -2037,19 +2064,141 @@ mod tests {
         assert_eq!(dialer_stats.sessions, 1, "{dialer_stats:?}");
         println!("[udp tunnel] server={server:?} dialer={dialer_stats:?}");
 
-        // UDP/QUIC 数据报不走 TCP 的 copy_bidirectional 计数路径：心跳里的
-        // traffic_in/out 是「TCP 数据面」口径，UDP 中继由 QUIC 自己的计数器观测。
+        // UDP/QUIC 数据报也计入心跳的 traffic_in/out：只计 payload 字节（不含
+        // QUIC/UDP/隧道封装），方向与 TCP 一致（in=客户端→目标，out=目标→客户端）。
+        // 每条端点只汇总本端，一个数据报在同一条链的入口/出口各记一次，
+        // 主控按链入口规则计费，不会重复。
         supervisor.reconcile().await;
+        let minimal: u64 = 5 + 6 + 5;
         for id in ["udp-listener", "udp-dialer"] {
             let status = status_of(&supervisor, id);
-            assert_eq!(
-                (status.traffic_in, status.traffic_out),
-                (Some(0), Some(0)),
-                "{id} 的 UDP 数据报不能被计入 TCP 累计字节：{status:?}"
-            );
+            let inbound = status.traffic_in.expect("UDP 字节必须上报 traffic_in");
+            let outbound = status.traffic_out.expect("UDP 字节必须上报 traffic_out");
+            assert!(inbound >= minimal, "{id} 上行字节不足：{status:?}");
+            assert!(outbound >= minimal, "{id} 下行字节不足：{status:?}");
         }
 
         supervisor.apply(&[]).await;
+        echo.task.abort();
+    }
+
+    /// UDP/QUIC 计费方向：上行 = 客户端 → 目标 payload，下行 = 目标 → 客户端
+    /// payload；出口端只计本端一次，reconcile 后正确合并进 traffic_in/out。
+    #[tokio::test]
+    async fn udp_tunnel_traffic_is_billed_in_the_right_direction() {
+        let socket = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let echo_addr = socket.local_addr().unwrap();
+        let received = Arc::new(AtomicUsize::new(0));
+        let sent = Arc::new(AtomicUsize::new(0));
+        let (recv_echo, sent_echo) = (Arc::clone(&received), Arc::clone(&sent));
+        let echo_task = tokio::spawn(async move {
+            let mut buf = vec![0u8; 2048];
+            loop {
+                let Ok((size, peer)) = socket.recv_from(&mut buf).await else {
+                    break;
+                };
+                recv_echo.fetch_add(size, Ordering::Relaxed);
+                let reply = vec![b'R'; size * 3];
+                if socket.send_to(&reply, peer).await.is_ok() {
+                    sent_echo.fetch_add(reply.len(), Ordering::Relaxed);
+                }
+            }
+        });
+
+        let (_dir, cert, key, ca) = certs();
+        let listener_port = free_port();
+        let dialer_port = free_port();
+        let listener_addr = listen_addr(listener_port);
+        let allowed = [listener_addr, echo_addr];
+        let listener = with_tunnel_udp(listener_spec_allowed(
+            "udp-bill-listener",
+            listener_port,
+            &cert,
+            &key,
+            &[echo_addr],
+        ));
+        let dialer = with_tunnel_udp(dialer_spec(
+            "udp-bill-dialer",
+            dialer_port,
+            listener_port,
+            &ca,
+            &allowed,
+        ));
+        let mut supervisor = TunnelSupervisor::new();
+        supervisor.apply(&[listener, dialer]).await;
+        assert!(status_of(&supervisor, "udp-bill-listener").listening);
+        assert!(status_of(&supervisor, "udp-bill-dialer").listening);
+
+        let client = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let dialer_addr = listen_addr(dialer_port);
+        let payload = vec![b'q'; 20];
+        let deadline = Instant::now() + TEST_WAIT_TIMEOUT;
+        let mut reply = [0u8; 2048];
+        loop {
+            client.send_to(&payload, dialer_addr).await.unwrap();
+            match timeout(Duration::from_millis(300), client.recv_from(&mut reply)).await {
+                Ok(Ok((size, _))) => {
+                    assert_eq!(size, payload.len() * 3, "echo 应回 3 倍长度的载荷");
+                    break;
+                }
+                _ => assert!(Instant::now() < deadline, "等待 UDP 会话建立超时"),
+            }
+        }
+
+        // 等的过程中可能还有握手期的探测包在计数：等到「echo 实际收/发」与
+        // 出口端计数一致且稳定后再读心跳状态。
+        let mut stable = (0usize, 0usize);
+        for _ in 0..250 {
+            let now = (
+                received.load(Ordering::Relaxed),
+                sent.load(Ordering::Relaxed),
+            );
+            let stats = supervisor
+                .udp_stats("udp-bill-listener")
+                .and_then(|stats| stats.listener_snapshot())
+                .unwrap();
+            if now == stable
+                && now.0 > 0
+                && stats.uplink == now.0 as u64
+                && stats.downlink == now.1 as u64
+            {
+                break;
+            }
+            stable = now;
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        let received_total = received.load(Ordering::Relaxed) as u64;
+        let sent_total = sent.load(Ordering::Relaxed) as u64;
+        assert!(received_total > 0 && sent_total > 0);
+        assert_eq!(sent_total, received_total * 3, "测试 echo 必须非对称");
+
+        supervisor.reconcile().await;
+        let listener_status = status_of(&supervisor, "udp-bill-listener");
+        assert_eq!(
+            listener_status.traffic_in,
+            Some(received_total),
+            "上行必须是客户端 → 目标的 payload：{listener_status:?}"
+        );
+        assert_eq!(
+            listener_status.traffic_out,
+            Some(sent_total),
+            "下行必须是目标 → 客户端的 payload：{listener_status:?}"
+        );
+
+        let dialer_stats = supervisor
+            .udp_stats("udp-bill-dialer")
+            .and_then(|stats| stats.dialer_snapshot())
+            .unwrap();
+        let dialer_status = status_of(&supervisor, "udp-bill-dialer");
+        assert_eq!(dialer_status.traffic_in, Some(dialer_stats.uplink));
+        assert_eq!(dialer_status.traffic_out, Some(dialer_stats.downlink));
+        assert!(
+            dialer_stats.uplink >= received_total,
+            "入口上行至少覆盖送达目标的字节：{dialer_stats:?}"
+        );
+
+        supervisor.apply(&[]).await;
+        echo_task.abort();
     }
 
     /// 两个不同源地址的本地客户端各自一条 QUIC 连接、各自一个会话，互不串包。

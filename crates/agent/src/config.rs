@@ -33,6 +33,13 @@ pub struct Config {
     /// xray 配置校验命令；配置路径会作为独立 argv 追加，不经过 shell
     #[serde(default = "default_xray_test_command")]
     pub xray_test_command: String,
+    /// 重启 / 健康检查失败时采集最近 xray 日志的命令；留空 = 关闭。
+    ///
+    /// `systemctl restart xray` 的 stderr 通常只有一句「Job for xray.service failed」，
+    /// 端口占用、证书解析失败等真实原因只在 unit 日志里。默认取该 unit 最近 30 行；
+    /// 命令失败或不存在时静默跳过，不能影响原有的失败 / 回滚语义。
+    #[serde(default = "default_xray_log_command")]
+    pub xray_log_command: String,
     /// 线上配置的备份后缀；省略时用 `.bak`
     #[serde(default = "default_backup_suffix")]
     pub backup_suffix: Option<String>,
@@ -144,6 +151,9 @@ fn default_xray_stop_command() -> String {
 }
 fn default_xray_test_command() -> String {
     "xray run -test -config".into()
+}
+fn default_xray_log_command() -> String {
+    "journalctl -u xray -n 30 --no-pager -o cat".into()
 }
 fn default_backup_suffix() -> Option<String> {
     Some(".bak".into())
@@ -319,6 +329,7 @@ mod tests {
             restart_command: default_restart_command(),
             xray_stop_command: default_xray_stop_command(),
             xray_test_command: default_xray_test_command(),
+            xray_log_command: default_xray_log_command(),
             backup_suffix: default_backup_suffix(),
             stats_query_command: default_stats_query_command(),
             restart_timeout_secs: default_restart_timeout_secs(),
@@ -395,6 +406,36 @@ mod tests {
             "/usr/local/bin/xray run -test -config"
         );
         assert_eq!(parsed.backup_suffix.as_deref(), Some(".old"));
+    }
+
+    #[test]
+    fn xray_log_command_defaults_and_can_be_overridden() {
+        let parsed: Config =
+            toml::from_str("master_url = \"http://127.0.0.1:8787\"\ntoken = \"t\"\n").unwrap();
+        assert_eq!(
+            parsed.xray_log_command,
+            "journalctl -u xray -n 30 --no-pager -o cat"
+        );
+
+        let parsed: Config = toml::from_str(
+            "master_url = \"http://127.0.0.1:8787\"\ntoken = \"t\"\n\
+             xray_log_command = \"journalctl -u xray@node -n 10 --no-pager -o cat\"\n",
+        )
+        .unwrap();
+        assert_eq!(
+            parsed.xray_log_command,
+            "journalctl -u xray@node -n 10 --no-pager -o cat"
+        );
+
+        let parsed: Config = toml::from_str(
+            "master_url = \"http://127.0.0.1:8787\"\ntoken = \"t\"\n\
+             xray_log_command = \"\"\n",
+        )
+        .unwrap();
+        assert!(
+            parsed.xray_log_command.is_empty(),
+            "留空 = 显式关闭日志采集"
+        );
     }
 
     #[test]

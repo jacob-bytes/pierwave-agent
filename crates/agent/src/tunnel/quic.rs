@@ -290,6 +290,10 @@ pub struct QuicUdpStats {
     pub forward_errors: u64,
     /// 回包写回 QUIC 失败数。
     pub send_errors: u64,
+    /// 客户端 → 目标方向的成功转发字节（UDP payload，不含 QUIC/隧道封装）。
+    pub uplink: u64,
+    /// 目标 → 客户端方向的成功回包字节（UDP payload）。
+    pub downlink: u64,
     /// 当前会话数。
     pub sessions: usize,
 }
@@ -311,6 +315,8 @@ impl QuicUdpStatsHandle {
             sessions_rejected: self.metrics.sessions_rejected.load(Ordering::Relaxed),
             forward_errors: self.metrics.forward_errors.load(Ordering::Relaxed),
             send_errors: self.metrics.send_errors.load(Ordering::Relaxed),
+            uplink: self.metrics.uplink.load(Ordering::Relaxed),
+            downlink: self.metrics.downlink.load(Ordering::Relaxed),
             sessions: self.metrics.session_count(),
         }
     }
@@ -417,6 +423,9 @@ struct QuicUdpMetrics {
     sessions_rejected: AtomicU64,
     forward_errors: AtomicU64,
     send_errors: AtomicU64,
+    /// 成功转发的 UDP payload 字节：uplink = 客户端 → 目标，downlink = 目标 → 客户端。
+    uplink: AtomicU64,
+    downlink: AtomicU64,
     sessions: Mutex<SessionTable>,
     /// 上次打「白名单拒绝」warn 的时间；30s 内只打一次。
     last_denied_warn: Mutex<Option<Instant>>,
@@ -437,6 +446,8 @@ impl Default for QuicUdpMetrics {
             sessions_rejected: AtomicU64::new(0),
             forward_errors: AtomicU64::new(0),
             send_errors: AtomicU64::new(0),
+            uplink: AtomicU64::new(0),
+            downlink: AtomicU64::new(0),
             sessions: Mutex::new(SessionTable::default()),
             last_denied_warn: Mutex::new(None),
             last_capacity_warn: Mutex::new(None),
@@ -858,11 +869,20 @@ impl QuicUdpCtx {
         else {
             return Ok(());
         };
-        if let Err(error) = upstream.send(&datagram.payload).await {
-            // 单个包发不出去（EMSGSIZE / 目标临时不可达）只丢这个包：
-            // 会话保留，等上层的重传，绝不 panic、也不关连接。
-            self.metrics.forward_errors.fetch_add(1, Ordering::Relaxed);
-            tracing::debug!(%peer, ?datagram.target, %error, "UDP 中继转发到上游失败 / UDP relay forward to upstream failed");
+        match upstream.send(&datagram.payload).await {
+            Ok(_) => {
+                // 只计实际转发成功的 payload 字节（与 TCP 路径的字节口径一致，
+                // 不含 UDP/QUIC/隧道头）；被拒/被丢弃的包不计费。
+                self.metrics
+                    .uplink
+                    .fetch_add(datagram.payload.len() as u64, Ordering::Relaxed);
+            }
+            Err(error) => {
+                // 单个包发不出去（EMSGSIZE / 目标临时不可达）只丢这个包：
+                // 会话保留，等上层的重传，绝不 panic、也不关连接。
+                self.metrics.forward_errors.fetch_add(1, Ordering::Relaxed);
+                tracing::debug!(%peer, ?datagram.target, %error, "UDP 中继转发到上游失败 / UDP relay forward to upstream failed");
+            }
         }
         Ok(())
     }
@@ -1007,6 +1027,9 @@ fn spawn_reader(
                     match connection.send_datagram(bytes.into()) {
                         Ok(()) => {
                             metrics.datagrams_out.fetch_add(1, Ordering::Relaxed);
+                            metrics
+                                .downlink
+                                .fetch_add(size as u64, Ordering::Relaxed);
                         }
                         Err(error) => {
                             metrics.send_errors.fetch_add(1, Ordering::Relaxed);
