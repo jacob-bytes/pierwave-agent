@@ -3225,9 +3225,28 @@ impl PendingXrayRollback {
 ///
 /// 1. 写同目录的 `config.new.json`（保持最后扩展名 `.json`）临时文件；
 /// 2. 校验，失败只删临时文件、不碰线上文件；
-/// 3. 备份线上文件到 `<path><backup_suffix>`；4. rename 替换；
-/// 5. 重启并做健康检查；失败会返回 [`XrayApplyAttempt::Rollback`]，由调用方
+/// 3. 用当时磁盘上的旧配置再预检一次新配置的端口（收窄第一次预检之后的
+///    TOCTOU），失败同样只删临时文件、不碰线上文件；
+/// 4. 备份线上文件到 `<path><backup_suffix>`；5. rename 替换；
+/// 6. 重启并做健康检查；失败会返回 [`XrayApplyAttempt::Rollback`]，由调用方
 ///    先上报主控再调用 [`PendingXrayRollback::rollback`]（**本函数不改线上文件**）。
+#[cfg(test)]
+fn run_second_port_preflight_hook() {
+    SECOND_PORT_PREFLIGHT_HOOK.with(|hook| {
+        if let Some(hook) = hook.borrow_mut().take() {
+            hook();
+        }
+    });
+}
+
+// 单测注入点：在第二次端口预检之前（临时配置已写、校验已通过）执行，
+// 用来确定性地构造「第一次预检通过、第二次冲突」的时序。
+#[cfg(test)]
+std::thread_local! {
+    static SECOND_PORT_PREFLIGHT_HOOK: std::cell::RefCell<Option<Box<dyn FnOnce()>>> =
+        const { std::cell::RefCell::new(None) };
+}
+
 fn apply_xray_attempt(
     path: &Path,
     content: &[u8],
@@ -3264,6 +3283,33 @@ fn apply_xray_attempt(
             stage: XrayApplyStage::Validate,
             error: e,
         };
+    }
+
+    // b2. 收窄端口预检的 TOCTOU：第一次预检之后，apply_files、序列化与 xray
+    //     校验都可能耗时。在真正备份 / 替换 / 重启之前，用**此刻磁盘上的旧
+    //     配置**（还没被覆盖）与这份新配置再预检一次；旧配置仍占着的同端口
+    //     依旧跳过，不会误报当前运行中的节点。冲突直接删除本次临时配置并失败：
+    //     没有备份、没有替换、没有重启，线上配置与旧节点都保持原样。
+    #[cfg(test)]
+    run_second_port_preflight_hook();
+    match serde_json::from_slice::<serde_json::Value>(content) {
+        Ok(new_config) => {
+            if let Err(message) = xray_ports::preflight_path(path, &new_config) {
+                let _ = std::fs::remove_file(&new_path);
+                return XrayApplyAttempt::Failed {
+                    stage: XrayApplyStage::PortPreflight,
+                    error: anyhow::anyhow!(message),
+                };
+            }
+        }
+        Err(error) => {
+            // 非合法 JSON 的新配置交给 xray 自己的校验报错；测试里的
+            // `new-config` 占位内容也走这里，不因预检改变既有语义。
+            tracing::warn!(
+                %error,
+                "xray 新配置不是合法 JSON，跳过第二次端口预检 / new xray config is not valid JSON; skipping the second port preflight"
+            );
+        }
     }
 
     // c. 线上文件存在才备份，内容保持旧版本
@@ -7454,6 +7500,149 @@ mod tests {
         drop(current);
     }
 
+    /// 第十轮：第一次预检通过后、真正替换 / 重启之前的第二次预检仍发现新端口
+    /// 被抢走（测试 hook 在两次预检之间占住端口）→ 立即失败：删掉本次暂存
+    /// 临时配置，不备份、不替换、不重启，旧配置与旧节点保持可用；错误保留
+    /// `[agent.apply.port_preflight]` 标记并走现有早期 + 最终结果。
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn second_port_preflight_conflict_keeps_running_xray_and_does_not_restart() {
+        let dir = TempDir::new();
+        let counter = dir.path().join("restarts");
+        let restart = dir.path().join("restart.sh");
+        write_exec_script(
+            &restart,
+            &format!("#!/bin/sh\necho x >> \"{}\"\nexit 0\n", counter.display()),
+        );
+        let xray_path = dir.path().join("config.json");
+        let old_port = free_tcp_port();
+        let new_port = loop {
+            let port = free_tcp_port();
+            if port != old_port {
+                break port;
+            }
+        };
+        let old_text = serde_json::to_string_pretty(&serde_json::json!({"inbounds": [
+            {"listen": "127.0.0.1", "port": old_port, "protocol": "vless", "settings": {}}
+        ]}))
+        .unwrap();
+        std::fs::write(&xray_path, &old_text).unwrap();
+        // 模拟当前运行中的 xray 仍占着旧端口。
+        let old_listener = std::net::TcpListener::bind(("127.0.0.1", old_port)).unwrap();
+
+        let toml = format!(
+            "master_url = \"http://127.0.0.1:8787\"\n\
+             token = \"t\"\n\
+             xray_config_path = \"{}\"\n\
+             xray_test_command = \"true\"\n\
+             restart_command = \"{}\"\n\
+             stats_query_command = \"true\"\n\
+             state_dir = \"{}\"\n",
+            xray_path.display(),
+            restart.display(),
+            dir.path().display(),
+        );
+        let cfg: Config = toml::from_str(&toml).unwrap();
+        let state = desired_with_xray(
+            8,
+            serde_json::json!({"inbounds": [
+                {"listen": "127.0.0.1", "port": old_port, "protocol": "vless", "settings": {}},
+                {"listen": "127.0.0.1", "port": new_port, "protocol": "vless", "settings": {}}
+            ]}),
+        );
+        let local = test_local(dir.path());
+        let mut engines = test_engines(dir.path());
+
+        // 第一次预检时 new_port 还是空闲的；hook 在临时配置写完、xray 校验
+        // 通过、第二次预检开始前把它占住，确定的「第一次过、第二次冲突」时序。
+        let grabbed: std::rc::Rc<std::cell::RefCell<Option<std::net::TcpListener>>> =
+            std::rc::Rc::new(std::cell::RefCell::new(None));
+        {
+            let grabbed = grabbed.clone();
+            SECOND_PORT_PREFLIGHT_HOOK.with(|hook| {
+                *hook.borrow_mut() = Some(Box::new(move || {
+                    *grabbed.borrow_mut() =
+                        Some(std::net::TcpListener::bind(("127.0.0.1", new_port)).unwrap());
+                }));
+            });
+        }
+
+        let mut early = Vec::new();
+        let mut inspect = |result: ApplyResult| early.push(result);
+        let outcome = apply_state_with_reporter(
+            &state,
+            &cfg,
+            &mut engines,
+            &local,
+            false,
+            &mut EarlyApplyReporter::Callback(&mut inspect),
+        )
+        .await;
+        // 前一步若意外提前失败，别把 hook 留给后面的同线程测试。
+        SECOND_PORT_PREFLIGHT_HOOK.with(|hook| {
+            hook.borrow_mut().take();
+        });
+
+        assert!(!outcome.result.ok, "第二次预检冲突必须失败");
+        assert!(
+            grabbed.borrow().is_some(),
+            "注入 hook 必须真的在两次预检之间执行"
+        );
+        assert_eq!(early.len(), 1, "第二次预检失败只应早报一次：{early:?}");
+        let early_error = early[0].error.as_deref().expect("早期失败必须带 error");
+        assert!(
+            early_error.starts_with("[agent.apply.early]"),
+            "{early_error}"
+        );
+        assert!(
+            early_error.contains("阶段 / stage: 端口预检 / port preflight"),
+            "{early_error}"
+        );
+        assert!(
+            early_error.contains("[agent.apply.port_preflight]"),
+            "{early_error}"
+        );
+        assert!(early_error.contains(&new_port.to_string()), "{early_error}");
+        assert!(early_error.contains("address in use"), "{early_error}");
+        let final_error = outcome
+            .result
+            .error
+            .as_deref()
+            .expect("最终失败必须带 error");
+        assert!(
+            final_error.contains("[agent.apply.port_preflight]"),
+            "{final_error}"
+        );
+        assert!(final_error.contains(&new_port.to_string()), "{final_error}");
+        assert!(final_error.contains("address in use"), "{final_error}");
+        assert!(
+            !final_error.contains("已恢复上一版配置"),
+            "第二次预检失败没有改线上配置，不能触发回滚：{final_error}"
+        );
+        assert_eq!(read(&xray_path), old_text, "第二次预检失败不能替换线上配置");
+        assert!(
+            !xray_staging_path(&xray_path).exists(),
+            "第二次预检失败必须清理本次暂存的临时配置"
+        );
+        assert!(
+            !with_suffix(&xray_path, ".bak").exists(),
+            "第二次预检失败不能产生备份"
+        );
+        assert_eq!(
+            std::fs::read_to_string(&counter)
+                .unwrap_or_default()
+                .lines()
+                .count(),
+            0,
+            "第二次预检失败不能重启 xray"
+        );
+        assert_eq!(local.applied_version(), 0);
+        // 旧节点仍在监听，旧配置没有被换掉。
+        std::net::TcpStream::connect(("127.0.0.1", old_port)).expect("旧节点必须持续可用");
+        drop(old_listener);
+        drop(grabbed);
+    }
+
     /// 第九轮：新端口空闲时预检通过并立即释放探测绑定；应用成功，之后同地址
     /// 仍可重新绑定（证明预检没有把 socket 留到 xray 启动时）。
     #[cfg(unix)]
@@ -8352,10 +8541,16 @@ mod tests {
         .await
         .expect("run_once 不能卡在升级下载上");
         if let Err(error) = finished {
-            assert!(
-                error.downcast_ref::<MasterClosed>().is_some(),
-                "run_once 不应以其它错误结束：{error:#}"
-            );
+            let detail = format!("{error:#}");
+            // 假主控收集完断言后会主动关闭连接；此时 run_once 可能先看到
+            // TokioTungstenite 的 Broken pipe / Connection reset，而不是
+            // MasterClosed。两者都说明连接已断开、主循环没有卡住。
+            let closed = error.downcast_ref::<MasterClosed>().is_some()
+                || detail.contains("Broken pipe")
+                || detail.contains("Connection reset")
+                || detail.contains("Connection closed")
+                || detail.contains("Connection reset without closing handshake");
+            assert!(closed, "run_once 不应以其它错误结束：{detail}");
         }
 
         let (heartbeat_seen, traffic_seen, apply_failed) =
