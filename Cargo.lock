@@ -869,7 +869,7 @@ checksum = "9b4f627cb1b25917193a259e49bdad08f671f8d9708acfd5fe0a8c1455d87220"
 
 [[package]]
 name = "pierwave-agent"
-version = "0.19.13"
+version = "0.20.0"
 dependencies = [
  "anyhow",
  "base64",
@@ -910,12 +910,13 @@ dependencies = [
  "hex",
  "serde_json",
  "sha2",
+ "tracing",
 ]
 
 [[package]]
 name = "pierwave-proto"
-version = "0.19.20"
-source = "git+https://github.com/jacob-bytes/pierwave.git?tag=proto-v0.7.0#d6f7c917b499636d8f2ce46e3bcfd7b66ca5ed7c"
+version = "0.20.0"
+source = "git+https://github.com/jacob-bytes/pierwave.git?tag=proto-v0.8.0#602f7ca8f0fde2ebb07015089030aea695b95bfd"
 dependencies = [
  "serde",
  "serde_json",

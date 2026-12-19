@@ -40,6 +40,9 @@ pub(crate) struct InboundListener {
     pub(crate) port: u16,
     pub(crate) transport: ListenerTransport,
     pub(crate) address: IpAddr,
+    /// 是否来自统计 API 入站（`tag == "api"` 或 `protocol == "dokodemo-door"`）。
+    /// 只用于端口冲突报错里提示角色，不依赖固定端口号。
+    pub(crate) stats_api: bool,
 }
 
 /// 一次入站槽位最多展开这么多个端口，避免恶意/手滑写 `1-65535` 卡住应用。
@@ -110,6 +113,7 @@ pub(crate) fn parse_inbound_listeners(config: &Value) -> Vec<InboundListener> {
             continue;
         }
         let transports = inbound_transports(object);
+        let stats_api = is_stats_api_inbound(object);
         for port in ports {
             for transport in &transports {
                 for address in &addresses {
@@ -117,6 +121,7 @@ pub(crate) fn parse_inbound_listeners(config: &Value) -> Vec<InboundListener> {
                         port,
                         transport: *transport,
                         address: *address,
+                        stats_api,
                     });
                 }
             }
@@ -125,6 +130,22 @@ pub(crate) fn parse_inbound_listeners(config: &Value) -> Vec<InboundListener> {
     listeners.sort_unstable();
     listeners.dedup();
     listeners
+}
+
+/// 识别 Xray 的统计 API 入站：`tag == "api"` 或 `protocol == "dokodemo-door"`。
+/// 不依赖 10085 之类的固定端口号。
+fn is_stats_api_inbound(object: &serde_json::Map<String, Value>) -> bool {
+    let tag = object
+        .get("tag")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .is_some_and(|tag| tag == "api");
+    let protocol = object
+        .get("protocol")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .is_some_and(|protocol| protocol.eq_ignore_ascii_case("dokodemo-door"));
+    tag || protocol
 }
 
 /// 只提取旧配置的 `(port, transport)`，不解析 `listen` 地址。
@@ -291,13 +312,18 @@ fn format_preflight_error(listener: InboundListener, error: &std::io::Error) -> 
     let endpoint = format_endpoint(listener);
     let transport = listener.transport.label();
     let port = listener.port;
+    let port_label = if listener.stats_api {
+        format!("端口 {port}（统计 API / stats API）")
+    } else {
+        format!("端口 {port} ")
+    };
     if error.kind() == std::io::ErrorKind::AddrInUse {
         format!(
-            "[agent.apply.port_preflight] xray 入站端口预检失败 / xray inbound port preflight failed: 端口 {port} 已被占用 / address in use（{transport} {endpoint}）：{error}"
+            "[agent.apply.port_preflight] xray 入站端口预检失败 / xray inbound port preflight failed: {port_label}已被占用 / address in use（{transport} {endpoint}）：{error}"
         )
     } else {
         format!(
-            "[agent.apply.port_preflight] xray 入站端口预检失败 / xray inbound port preflight failed: 端口 {port} 无法绑定 / bind failed（{transport} {endpoint}）：{error}"
+            "[agent.apply.port_preflight] xray 入站端口预检失败 / xray inbound port preflight failed: {port_label}无法绑定 / bind failed（{transport} {endpoint}）：{error}"
         )
     }
 }
@@ -341,26 +367,31 @@ mod tests {
             port: 10001,
             transport: ListenerTransport::Tcp,
             address: "127.0.0.1".parse().unwrap(),
+            stats_api: false,
         }));
         assert!(listeners.contains(&InboundListener {
             port: 10002,
             transport: ListenerTransport::Tcp,
             address: "0.0.0.0".parse().unwrap(),
+            stats_api: false,
         }));
         assert!(listeners.contains(&InboundListener {
             port: 10003,
             transport: ListenerTransport::Tcp,
             address: "::".parse().unwrap(),
+            stats_api: false,
         }));
         assert!(listeners.contains(&InboundListener {
             port: 10003,
             transport: ListenerTransport::Udp,
             address: "::".parse().unwrap(),
+            stats_api: false,
         }));
         assert!(listeners.contains(&InboundListener {
             port: 10004,
             transport: ListenerTransport::Udp,
             address: "::1".parse().unwrap(),
+            stats_api: false,
         }));
         assert!(
             !listeners
@@ -374,6 +405,7 @@ mod tests {
                 port: 10085,
                 transport: ListenerTransport::Tcp,
                 address: "127.0.0.1".parse().unwrap(),
+                stats_api: true,
             }),
             "API 入站的端口也必须解析出来"
         );
@@ -392,6 +424,18 @@ mod tests {
         assert!(error.contains("address in use"), "{error}");
         assert!(error.contains("tcp"), "{error}");
         assert!(error.contains("127.0.0.1"), "{error}");
+        assert!(
+            !error.contains("统计 API"),
+            "普通节点端口不能误标统计 API：{error}"
+        );
+        assert!(
+            !error.contains("stats API"),
+            "普通节点端口不能误标统计 API：{error}"
+        );
+        assert!(
+            error.contains(&format!("端口 {port} 已被占用 / address in use")),
+            "普通端口的原前缀与端口文案必须保持不变：{error}"
+        );
     }
 
     #[test]
@@ -483,9 +527,68 @@ mod tests {
         let error = preflight(&api("127.0.0.1"), None).expect_err("API 端口被占用必须提前失败");
         assert!(error.contains(&port.to_string()), "{error}");
         assert!(error.contains("address in use"), "{error}");
+        assert!(error.contains("统计 API / stats API"), "{error}");
 
         preflight(&api("127.0.0.1"), Some(&api("0.0.0.0")))
             .expect("当前 xray 正在用的 API 端口必须跳过");
+    }
+
+    /// `tag == "api"` 或 `protocol == "dokodemo-door"` 任一命中的端口冲突都要
+    /// 在错误端口后提示统计 API 角色，且不依赖固定端口号。
+    #[test]
+    fn stats_api_inbound_conflict_mentions_stats_api_role() {
+        for (tag, protocol) in [("api", "vless"), ("node", "dokodemo-door")] {
+            let occupied = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+            let port = occupied.local_addr().unwrap().port();
+            let config = json!({
+                "inbounds": [{
+                    "tag": tag,
+                    "protocol": protocol,
+                    "listen": "127.0.0.1",
+                    "port": port,
+                    "settings": {}
+                }]
+            });
+            let error = preflight(&config, None).expect_err("统计 API 端口占用必须提前失败");
+            assert!(error.contains("[agent.apply.port_preflight]"), "{error}");
+            assert!(
+                error.contains(&format!(
+                    "端口 {port}（统计 API / stats API）已被占用 / address in use"
+                )),
+                "错误端口后必须带双语统计 API 角色提示：{error}"
+            );
+            assert!(error.contains("address in use"), "{error}");
+            assert!(error.contains("127.0.0.1"), "{error}");
+        }
+    }
+
+    /// 普通节点端口（非 api tag / 非 dokodemo-door）冲突保持原样，不误标。
+    #[test]
+    fn ordinary_node_port_conflict_keeps_original_message() {
+        let occupied = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let port = occupied.local_addr().unwrap().port();
+        let config = json!({
+            "inbounds": [{
+                "tag": "node-hk",
+                "protocol": "vless",
+                "listen": "127.0.0.1",
+                "port": port,
+                "settings": {}
+            }]
+        });
+        let error = preflight(&config, None).expect_err("普通节点端口占用必须提前失败");
+        assert!(error.contains("[agent.apply.port_preflight]"), "{error}");
+        assert!(error.contains("address in use"), "{error}");
+        assert!(error.contains(&port.to_string()), "{error}");
+        assert!(
+            error.contains(&format!("端口 {port} 已被占用 / address in use")),
+            "普通端口不能插入角色提示：{error}"
+        );
+        assert!(!error.contains("统计 API"), "普通节点端口不能误标：{error}");
+        assert!(
+            !error.contains("stats API"),
+            "普通节点端口不能误标：{error}"
+        );
     }
 
     #[test]

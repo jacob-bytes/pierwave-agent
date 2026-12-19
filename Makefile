@@ -4,7 +4,7 @@ build:
 	cargo build --release
 
 test:
-	cargo test
+	RUST_TEST_THREADS=$${RUST_TEST_THREADS:-4} cargo test
 
 clippy:
 	cargo clippy --all-targets -- -D warnings

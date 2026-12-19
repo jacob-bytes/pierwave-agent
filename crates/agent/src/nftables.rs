@@ -31,11 +31,13 @@
 //! 修改的旧规则**清理入站方向的旧连接：当旧规则实际匹配的是一个具体监听地址
 //! 时，调用 `conntrack -D -f ipv4|ipv6 -p tcp|udp --dport <port> --orig-dst
 //! <listen_ip>`，地址族由监听地址决定；绝不使用 `--sport`，因此不会误伤本机
-//! 源端口相同的出站连接或其它服务。监听地址是通配 `0.0.0.0` / `::`（或不是
-//! 可解析的 IP）时无法安全限定 `--orig-dst`，跳过清理并记 warn。新增规则与
-//! 重复下发同一份期望态不清理。`conntrack` 不存在、无权限或执行失败只 warn，
-//! 不改变规则 apply 结果；清理仍依赖「一个监听地址 + 端口」上的旧规则唯一性，
-//! 可能同时删掉发往同一监听地址/端口、与旧规则无关的连接。
+//! 源端口相同的出站连接或其它服务。监听地址是通配 `0.0.0.0` / `::` 时，枚举
+//! 本机网卡地址，按 IPv4 / IPv6 地址族分别对每个本机地址生成一条 `--orig-dst`
+//! 清理命令（去重）；枚举失败或该族没有地址时跳过并记 warn。不是可解析 IP 的
+//! 主机名同样跳过并记 warn。新增规则与重复下发同一份期望态不清理。`conntrack`
+//! 不存在、无权限或执行失败只 warn，不改变规则 apply 结果；清理仍依赖「一个
+//! 监听地址 + 端口」上的旧规则唯一性，可能同时删掉发往同一监听地址/端口、与
+//! 旧规则无关的连接。
 
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::ffi::OsStr;
@@ -144,8 +146,8 @@ impl ResolvedEndpoint {
 struct AppliedRule {
     listen_port: i64,
     /// 实际参与匹配的监听地址（规则自己的 `listen_host` 优先，否则回退到
-    /// 全局 `forward_bind`）。清理时只有它是具体 IPv4/IPv6 地址才执行；
-    /// 通配地址或非 IP 字符串无法安全用 `--orig-dst` 限定。
+    /// 全局 `forward_bind`）。清理时具体 IPv4/IPv6 地址直接使用；通配
+    /// `0.0.0.0` / `::` 枚举本机网卡地址后逐个限定；非 IP 字符串跳过。
     listen_host: Option<String>,
     protocol: ForwardProtocol,
     strategy: ForwardStrategy,
@@ -195,42 +197,126 @@ struct ConntrackDelete {
     orig_dst: IpAddr,
 }
 
+/// 枚举本机网卡地址（含回环、IPv4 / IPv6），去重后供通配监听地址生成
+/// `--orig-dst`。`network::collect()` 失败时把错误交回调用方，由调用方警告并
+/// 跳过清理——绝不能退化成只按端口清理（那会误清端口上的全部连接）。
+fn collect_local_ip_addresses() -> std::io::Result<Vec<IpAddr>> {
+    let mut addresses = BTreeSet::new();
+    for interface in crate::network::collect()? {
+        for address in interface.addresses {
+            if let Ok(ip) = address.parse::<IpAddr>() {
+                if !ip.is_unspecified() {
+                    addresses.insert(ip);
+                }
+            }
+        }
+    }
+    Ok(addresses.into_iter().collect())
+}
+
+/// 是否是需要枚举本机地址的通配监听地址。
+fn is_wildcard_listen_host(host: Option<&str>) -> bool {
+    host.and_then(|host| host.parse::<IpAddr>().ok())
+        .is_some_and(|ip| ip.is_unspecified())
+}
+
 /// 对比上次成功生效的规则与本次将要生效的规则，只给被删除/改变的旧规则
-/// 生成清理命令。
-///
-/// 去重保证多条旧规则（虽然端口唯一校验下不应出现）不会对同一端口重复执行；
-/// 未出现在旧快照里的新增规则不产生任何命令。
+/// 生成清理命令。通配监听地址通过 [`crate::network::collect`] 枚举本机地址；
+/// 枚举失败时只警告并跳过，不生成无 `--orig-dst` 的宽泛清理。
 fn conntrack_cleanup_plan(
     previous: &HashMap<String, AppliedRule>,
     next: &HashMap<String, AppliedRule>,
+) -> Vec<ConntrackDelete> {
+    let needs_local_addresses = previous.iter().any(|(id, old)| {
+        next.get(id) != Some(old) && is_wildcard_listen_host(old.listen_host.as_deref())
+    });
+    let local_addresses = if needs_local_addresses {
+        match collect_local_ip_addresses() {
+            Ok(addresses) => addresses,
+            Err(error) => {
+                tracing::warn!(
+                    %error,
+                    "枚举本机网卡地址失败，跳过通配监听地址的 conntrack 清理 / failed to enumerate local addresses; skipping conntrack cleanup for wildcard listen addresses"
+                );
+                Vec::new()
+            }
+        }
+    } else {
+        Vec::new()
+    };
+    conntrack_cleanup_plan_with_local_addresses(previous, next, &local_addresses)
+}
+
+/// [`conntrack_cleanup_plan`] 的纯逻辑版本：本机地址由调用方注入，便于用固定
+/// 地址单测（真实枚举依赖运行机器）。固定规则：
+/// * 具体 IPv4 / IPv6 监听地址 → 只生成该地址的一条（每个旧协议一条）；
+/// * `0.0.0.0` → 只枚举 IPv4 本机地址，`::` → 只枚举 IPv6 本机地址，去重；
+/// * 无法解析为 IP 的 hostname / 空地址 → 警告跳过；
+/// * 该族没有可枚举的本机地址（枚举失败也走这里）→ 警告跳过，绝不退化成
+///   「只按端口清所有连接」。
+///
+/// 去重保证多条旧规则（虽然端口唯一校验下不应出现）不会对同一端口重复执行；
+/// 未出现在旧快照里的新增规则不产生任何命令。
+fn conntrack_cleanup_plan_with_local_addresses(
+    previous: &HashMap<String, AppliedRule>,
+    next: &HashMap<String, AppliedRule>,
+    local_addresses: &[IpAddr],
 ) -> Vec<ConntrackDelete> {
     let mut plan = BTreeSet::new();
     for (id, old) in previous {
         if next.get(id) == Some(old) {
             continue;
         }
-        let (family, orig_dst) = match old.listen_host.as_deref().map(str::parse::<IpAddr>) {
-            Some(Ok(IpAddr::V4(ip))) if !ip.is_unspecified() => ("ipv4", IpAddr::V4(ip)),
-            Some(Ok(IpAddr::V6(ip))) if !ip.is_unspecified() => ("ipv6", IpAddr::V6(ip)),
+        let (family, destinations): (&'static str, Vec<IpAddr>) = match old
+            .listen_host
+            .as_deref()
+            .map(str::parse::<IpAddr>)
+        {
+            Some(Ok(IpAddr::V4(ip))) if !ip.is_unspecified() => ("ipv4", vec![IpAddr::V4(ip)]),
+            Some(Ok(IpAddr::V6(ip))) if !ip.is_unspecified() => ("ipv6", vec![IpAddr::V6(ip)]),
+            Some(Ok(IpAddr::V4(_))) => ("ipv4", local_addresses_of_family(local_addresses, true)),
+            Some(Ok(IpAddr::V6(_))) => ("ipv6", local_addresses_of_family(local_addresses, false)),
             _ => {
                 tracing::warn!(
                     rule = %id,
                     listen_host = ?old.listen_host,
-                    "旧规则的监听地址是通配地址或无法解析为具体 IP，跳过 conntrack 清理（不能用 --orig-dst 安全限定）/ skipping conntrack cleanup for a wildcard or non-IP listen address (cannot safely scope by --orig-dst)"
+                    "旧规则的监听地址无法解析为 IP，跳过 conntrack 清理（不能安全用 --orig-dst 限定）/ skipping conntrack cleanup for a non-IP listen address (cannot safely scope by --orig-dst)"
                 );
                 continue;
             }
         };
-        for protocol in old.protocols() {
-            plan.insert(ConntrackDelete {
-                protocol,
-                port: old.listen_port,
+        if destinations.is_empty() {
+            tracing::warn!(
+                rule = %id,
+                listen_host = ?old.listen_host,
                 family,
-                orig_dst,
-            });
+                "通配监听地址没有可枚举的本机地址，跳过 conntrack 清理 / wildcard listen address has no local addresses of its family; skipping conntrack cleanup"
+            );
+            continue;
+        }
+        for protocol in old.protocols() {
+            for orig_dst in &destinations {
+                plan.insert(ConntrackDelete {
+                    protocol,
+                    port: old.listen_port,
+                    family,
+                    orig_dst: *orig_dst,
+                });
+            }
         }
     }
     plan.into_iter().collect()
+}
+
+fn local_addresses_of_family(local_addresses: &[IpAddr], ipv4: bool) -> Vec<IpAddr> {
+    let mut addresses: Vec<IpAddr> = local_addresses
+        .iter()
+        .copied()
+        .filter(|address| address.is_ipv4() == ipv4 && !address.is_unspecified())
+        .collect();
+    addresses.sort_unstable();
+    addresses.dedup();
+    addresses
 }
 
 /// 组装一次 conntrack 删除命令的 argv。
@@ -2889,13 +2975,39 @@ exit 0"#,
         assert_eq!(conntrack_calls(&log).len(), 2, "重复清理必须幂等");
     }
 
-    /// 通配监听地址无法用 `--orig-dst` 安全限定：必须跳过清理而不是误删
-    /// 同端口上所有入站/出站连接。IPv4 与 IPv6 通配都一样。
+    /// 通配监听地址现在会枚举本机网卡地址：IPv4 通配只枚举 v4、IPv6 通配只
+    /// 枚举 v6，每个本机地址按 TCP / UDP 各生成一条带 `--orig-dst` 的清理
+    /// 命令，去重且绝不含 `--sport`。表重建后的清理与退出清理句柄都生效。
     #[cfg(unix)]
     #[tokio::test]
-    async fn wildcard_listen_address_skips_conntrack_cleanup() {
+    async fn wildcard_listen_address_cleans_conntrack_for_each_local_address() {
         let _permit = nft_permit().await;
-        for bind in ["0.0.0.0", "::"] {
+        let local = collect_local_ip_addresses().expect("本机地址枚举不应失败");
+        let families = [
+            (
+                "0.0.0.0",
+                "ipv4",
+                local
+                    .iter()
+                    .copied()
+                    .filter(IpAddr::is_ipv4)
+                    .collect::<Vec<_>>(),
+            ),
+            (
+                "::",
+                "ipv6",
+                local
+                    .iter()
+                    .copied()
+                    .filter(IpAddr::is_ipv6)
+                    .collect::<Vec<_>>(),
+            ),
+        ];
+        for (bind, family, addresses) in families {
+            if addresses.is_empty() {
+                // 该族在本机确实没有可枚举地址时，跳过而不是退化成只按端口清。
+                continue;
+            }
             let dir = TempDir::new();
             let log = dir.path().join("conntrack.calls");
             let bin = fake_nft(dir.path(), "exit 0");
@@ -2908,18 +3020,42 @@ exit 0"#,
             let mut changed = original;
             changed.target_host = "1.2.3.5".into();
             supervisor.apply(&[changed]).await;
+
+            let expected: BTreeSet<String> = addresses
+                .iter()
+                .flat_map(|address| {
+                    ["tcp", "udp"].into_iter().map(move |protocol| {
+                        format!("-D -f {family} -p {protocol} --dport 8080 --orig-dst {address}")
+                    })
+                })
+                .collect();
+            let calls = conntrack_calls(&log);
+            assert_eq!(
+                calls.len(),
+                expected.len(),
+                "通配监听地址 {bind} 必须为每个 {family} 本机地址清理一次：{calls:?}"
+            );
+            assert_eq!(
+                calls.iter().cloned().collect::<BTreeSet<_>>(),
+                expected,
+                "通配监听地址 {bind} 的地址族与 --orig-dst 必须正确：{calls:?}"
+            );
             assert!(
-                conntrack_calls(&log).is_empty(),
-                "通配监听地址 {bind} 必须跳过 conntrack 清理：{:?}",
-                conntrack_calls(&log)
+                calls.iter().all(|call| !call.contains("--sport")),
+                "只能清理入站方向，绝不含 --sport：{calls:?}"
             );
 
             let handle = supervisor.cleanup_handle();
             handle.cleanup();
+            let calls = conntrack_calls(&log);
+            assert_eq!(
+                calls.len(),
+                expected.len() * 2,
+                "退出清理同样按本机地址逐条清理：{calls:?}"
+            );
             assert!(
-                conntrack_calls(&log).is_empty(),
-                "退出清理同样必须跳过通配监听地址 {bind}：{:?}",
-                conntrack_calls(&log)
+                calls.iter().all(|call| !call.contains("--sport")),
+                "退出清理也只能用入站方向的 --dport：{calls:?}"
             );
         }
     }
@@ -2981,6 +3117,108 @@ exit 0"#,
         assert!(plan
             .iter()
             .all(|entry| !conntrack_args(entry).contains(&"--sport".into())));
+    }
+
+    /// 纯逻辑（注入固定本机地址）：IPv4 / IPv6 通配只枚举各自地址族，去重，
+    /// 保留 dport 与 orig-dst，绝不含 sport。
+    #[test]
+    fn wildcard_cleanup_plan_enumerates_injected_local_addresses_by_family() {
+        let old = |port: i64, host: &str| AppliedRule {
+            listen_port: port,
+            listen_host: Some(host.into()),
+            protocol: ForwardProtocol::Both,
+            strategy: ForwardStrategy::RoundRobin,
+            targets: vec![ep("1.1.1.1:80")],
+        };
+        let mut previous = HashMap::new();
+        previous.insert("v4".to_string(), old(8080, "0.0.0.0"));
+        previous.insert("v6".to_string(), old(9090, "::"));
+        let local: Vec<IpAddr> = [
+            "127.0.0.1",
+            "10.0.0.2",
+            "10.0.0.2",
+            "::1",
+            "2001:db8::1",
+            "::1",
+        ]
+        .into_iter()
+        .map(|address| address.parse().unwrap())
+        .collect();
+
+        let plan = conntrack_cleanup_plan_with_local_addresses(&previous, &HashMap::new(), &local);
+        let expected: BTreeSet<ConntrackDelete> = [
+            ("tcp", 8080, "ipv4", "127.0.0.1"),
+            ("udp", 8080, "ipv4", "127.0.0.1"),
+            ("tcp", 8080, "ipv4", "10.0.0.2"),
+            ("udp", 8080, "ipv4", "10.0.0.2"),
+            ("tcp", 9090, "ipv6", "::1"),
+            ("udp", 9090, "ipv6", "::1"),
+            ("tcp", 9090, "ipv6", "2001:db8::1"),
+            ("udp", 9090, "ipv6", "2001:db8::1"),
+        ]
+        .into_iter()
+        .map(|(protocol, port, family, dst)| ConntrackDelete {
+            protocol,
+            port,
+            family,
+            orig_dst: dst.parse().unwrap(),
+        })
+        .collect();
+        assert_eq!(
+            plan,
+            expected.into_iter().collect::<Vec<_>>(),
+            "每个去重后的本机地址 × 旧协议各一条，IPv4/IPv6 不能串族"
+        );
+        for entry in &plan {
+            let args = conntrack_args(entry);
+            assert!(args.contains(&"--dport".to_string()));
+            assert!(args.contains(&entry.port.to_string()));
+            assert!(args.contains(&"--orig-dst".to_string()));
+            assert!(!args.contains(&"--sport".to_string()));
+            match (entry.family, entry.orig_dst) {
+                ("ipv4", IpAddr::V4(_)) | ("ipv6", IpAddr::V6(_)) => {}
+                other => panic!("地址族与 --orig-dst 不匹配：{other:?}"),
+            }
+        }
+        assert!(!plan
+            .iter()
+            .any(|entry| entry.port == 8080 && entry.orig_dst.is_ipv6()));
+        assert!(!plan
+            .iter()
+            .any(|entry| entry.port == 9090 && entry.orig_dst.is_ipv4()));
+    }
+
+    /// 本机地址枚举失败（传入空地址）或该族没有本机地址时跳过，不得退化成
+    /// 「只按端口清全部连接」；无法解析为 IP 的主机名同样跳过。
+    #[test]
+    fn wildcard_cleanup_plan_skips_without_local_addresses_or_for_non_ip_host() {
+        let old = |host: &str| AppliedRule {
+            listen_port: 8080,
+            listen_host: Some(host.into()),
+            protocol: ForwardProtocol::Both,
+            strategy: ForwardStrategy::RoundRobin,
+            targets: vec![ep("1.1.1.1:80")],
+        };
+        let mut wildcard = HashMap::new();
+        wildcard.insert("a".to_string(), old("0.0.0.0"));
+        assert!(
+            conntrack_cleanup_plan_with_local_addresses(&wildcard, &HashMap::new(), &[]).is_empty(),
+            "枚举失败/没有地址时必须跳过，不能生成只按端口的清理"
+        );
+        let v6_only: Vec<IpAddr> = vec!["::1".parse().unwrap()];
+        assert!(
+            conntrack_cleanup_plan_with_local_addresses(&wildcard, &HashMap::new(), &v6_only)
+                .is_empty(),
+            "IPv4 通配不能使用 IPv6 本机地址"
+        );
+
+        let mut hostname = HashMap::new();
+        hostname.insert("b".to_string(), old("forward.example.test"));
+        let v4: Vec<IpAddr> = vec!["127.0.0.1".parse().unwrap()];
+        assert!(
+            conntrack_cleanup_plan_with_local_addresses(&hostname, &HashMap::new(), &v4).is_empty(),
+            "非 IP 主机名仍然警告跳过"
+        );
     }
 
     /// P0 回归：`nft_bin` 默认是裸名 `nft`（从 PATH 取）。探测必须按 PATH

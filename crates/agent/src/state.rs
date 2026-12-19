@@ -32,6 +32,8 @@ use sha2::{Digest, Sha256};
 pub(crate) const APPLIED_FILE: &str = "xray-applied.json";
 /// 最近一次期望态里本地规则的缓存文件名。
 pub(crate) const DESIRED_FILE: &str = "desired-state.json";
+/// 持久化的 Agent 实例身份文件名（协议 38）。
+pub(crate) const INSTANCE_ID_FILE: &str = "instance-id";
 
 /// 已应用配置的指纹与版本。
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -150,6 +152,113 @@ pub fn applied_path(state_dir: &Path) -> PathBuf {
 /// 本地规则缓存文件的完整路径。
 pub fn desired_path(state_dir: &Path) -> PathBuf {
     state_dir.join(DESIRED_FILE)
+}
+
+/// `<state_dir>/instance-id` 的完整路径。
+pub fn instance_id_path(state_dir: &Path) -> PathBuf {
+    state_dir.join(INSTANCE_ID_FILE)
+}
+
+/// 读取或首次生成持久化的 Agent 实例 UUID（协议 38）。
+///
+/// * 合法 UUID：原样沿用（先把权限收紧到 0600），同一安装重启后保持不变；
+/// * 文件不存在：生成新 UUID，原子写入 0600 文件；
+/// * 空文件 / 损坏内容：先把旧文件备份为 `instance-id.corrupt-<unix_secs>[-N]`
+///   （0600），再重建，绝不把无法解析的内容当成有效身份；
+/// * 与 token 无关：换 token / 换服务器不会改变 `instance_id`；复制整个
+///   `state_dir` 会复制它（视为同一实例，冲突由主控 Ping + `boot_id` 判定）。
+///
+/// 目录通过 [`fs_security::create_private_dir`] 创建为 0700，写入走
+/// [`write_atomic`]（0600 + fsync + rename）。真正的 I/O 错误返回 `Err`；
+/// 调用方记 error 后可回退到进程级随机值，不阻断 Agent 启动。
+pub fn load_or_create_instance_id(state_dir: &Path) -> Result<String> {
+    let path = instance_id_path(state_dir);
+    match std::fs::read_to_string(&path) {
+        Ok(raw) => {
+            if let Ok(parsed) = uuid::Uuid::parse_str(raw.trim()) {
+                if let Err(error) = fs_security::ensure_private_file(&path) {
+                    tracing::warn!(
+                        path = %path.display(),
+                        %error,
+                        "收紧 Agent 实例身份文件权限失败（继续运行）/ failed to tighten the agent instance id permissions"
+                    );
+                }
+                return Ok(parsed.to_string());
+            }
+            let backup = backup_corrupt_instance_id(&path)?;
+            tracing::warn!(
+                path = %path.display(),
+                backup = %backup.display(),
+                "Agent 实例身份文件损坏，已备份并重建 / corrupt agent instance id was backed up and regenerated"
+            );
+        }
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+        Err(error) => {
+            return Err(error)
+                .with_context(|| format!("读取 Agent 实例身份失败: {}", path.display()));
+        }
+    }
+
+    let id = uuid::Uuid::new_v4().to_string();
+    write_atomic(&path, format!("{id}\n").as_bytes())
+        .with_context(|| format!("写入 Agent 实例身份失败: {}", path.display()))?;
+    if let Err(error) = fs_security::ensure_private_file(&path) {
+        tracing::warn!(
+            path = %path.display(),
+            %error,
+            "收紧 Agent 实例身份文件权限失败（继续运行）/ failed to tighten the agent instance id permissions"
+        );
+    }
+    Ok(id)
+}
+
+/// 把损坏/空的 `instance-id` 重命名为同目录备份，返回备份路径。
+///
+/// 用单调时间戳 + 计数避免覆盖已有备份；备份保留原内容（便于排障）并尽量
+/// 收紧到 0600。
+fn backup_corrupt_instance_id(path: &Path) -> Result<PathBuf> {
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    let parent = path
+        .parent()
+        .filter(|parent| !parent.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    let stamp = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|duration| duration.as_secs())
+        .unwrap_or(0);
+    for attempt in 0..100u32 {
+        let name = if attempt == 0 {
+            format!("{INSTANCE_ID_FILE}.corrupt-{stamp}")
+        } else {
+            format!("{INSTANCE_ID_FILE}.corrupt-{stamp}-{attempt}")
+        };
+        let backup = parent.join(name);
+        if backup.exists() {
+            continue;
+        }
+        std::fs::rename(path, &backup)
+            .with_context(|| format!("备份损坏的 Agent 实例身份失败: {}", path.display()))?;
+        if let Err(error) = fs_security::ensure_private_file(&backup) {
+            tracing::warn!(
+                path = %backup.display(),
+                %error,
+                "收紧实例身份备份权限失败（继续运行）/ failed to tighten the instance id backup permissions"
+            );
+        }
+        if let Err(error) = fs_security::sync_dir(parent) {
+            tracing::warn!(
+                path = %parent.display(),
+                %error,
+                "同步状态目录失败（继续运行）/ failed to fsync the state directory"
+            );
+        }
+        return Ok(backup);
+    }
+    anyhow::bail!(
+        "无法为损坏的 Agent 实例身份找到备份文件名 / could not allocate a backup name for {}",
+        path.display()
+    )
 }
 
 /// 读取已应用配置缓存；不存在或损坏时返回 `None`（调用方回退到「没有缓存」）。
@@ -503,5 +612,114 @@ mod tests {
             !with_suffix(&applied_path(&dir), ".tmp").exists(),
             "原子写入不能残留临时文件"
         );
+    }
+
+    /// 协议 38：instance-id 首次生成、重启沿用、不同 state_dir 不同，且
+    /// 文件 0600 / 目录 0700。
+    #[cfg(unix)]
+    #[test]
+    fn instance_id_is_persisted_private_and_stable_across_restarts() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = temp_dir();
+        let path = instance_id_path(&dir);
+        assert!(!path.exists());
+
+        let first = load_or_create_instance_id(&dir).unwrap();
+        assert_eq!(
+            uuid::Uuid::parse_str(&first).unwrap().to_string(),
+            first,
+            "instance_id 必须是规范 UUID"
+        );
+        assert_eq!(
+            std::fs::read_to_string(&path).unwrap().trim(),
+            first,
+            "文件内容应与返回值一致"
+        );
+        assert_eq!(
+            std::fs::metadata(&path).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
+        assert_eq!(
+            std::fs::metadata(&dir).unwrap().permissions().mode() & 0o777,
+            0o700
+        );
+        assert_eq!(
+            load_or_create_instance_id(&dir).unwrap(),
+            first,
+            "重启（再次加载）必须保持同一个 instance_id"
+        );
+        assert!(!with_suffix(&path, ".tmp").exists());
+
+        let other = temp_dir();
+        assert_ne!(
+            load_or_create_instance_id(&other).unwrap(),
+            first,
+            "不同 state_dir 必须是不同实例"
+        );
+    }
+
+    /// 空文件 / 损坏内容会被备份后重建，绝不当作有效身份；已有太宽权限的
+    /// 合法文件只收紧权限、不改身份。
+    #[cfg(unix)]
+    #[test]
+    fn instance_id_corruption_is_backed_up_and_rebuilt() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = temp_dir();
+        let path = instance_id_path(&dir);
+        let existing = uuid::Uuid::new_v4().to_string();
+        std::fs::write(&path, format!("{existing}\n")).unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o644)).unwrap();
+        assert_eq!(
+            load_or_create_instance_id(&dir).unwrap(),
+            existing,
+            "合法 UUID 重读取不能被替换"
+        );
+        assert_eq!(
+            std::fs::metadata(&path).unwrap().permissions().mode() & 0o777,
+            0o600,
+            "已存在的过宽权限必须收紧"
+        );
+
+        let backups = || {
+            std::fs::read_dir(&dir)
+                .unwrap()
+                .filter_map(|entry| entry.ok())
+                .filter(|entry| {
+                    entry
+                        .file_name()
+                        .to_string_lossy()
+                        .starts_with("instance-id.corrupt-")
+                })
+                .map(|entry| entry.path())
+                .collect::<Vec<_>>()
+        };
+
+        std::fs::write(&path, "not-a-uuid").unwrap();
+        let rebuilt = load_or_create_instance_id(&dir).unwrap();
+        assert_ne!(rebuilt, existing);
+        assert_eq!(std::fs::read_to_string(&path).unwrap().trim(), rebuilt);
+        let after_corrupt = backups();
+        assert_eq!(after_corrupt.len(), 1, "损坏文件必须留一份备份");
+        assert_eq!(
+            std::fs::read_to_string(&after_corrupt[0]).unwrap(),
+            "not-a-uuid"
+        );
+        assert_eq!(
+            std::fs::metadata(&after_corrupt[0])
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777,
+            0o600
+        );
+
+        // 空文件同样按损坏处理：备份旧内容并重建，重新启动仍沿用新值。
+        std::fs::write(&path, "").unwrap();
+        let rebuilt_again = load_or_create_instance_id(&dir).unwrap();
+        assert_ne!(rebuilt_again, rebuilt);
+        assert_eq!(backups().len(), 2);
+        assert_eq!(load_or_create_instance_id(&dir).unwrap(), rebuilt_again);
     }
 }

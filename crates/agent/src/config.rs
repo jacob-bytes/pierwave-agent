@@ -106,6 +106,14 @@ pub struct Config {
     /// 排障时可临时改成 `debug`（单连接握手失败在 debug 级）。
     #[serde(default = "default_realm_log_level")]
     pub realm_log_level: String,
+    /// realm 子进程模型：`per_rule`（默认，每条规则一个独立 worker/配置/退避）
+    /// 或 `legacy`（显式回退：一份配置一个进程）。缺省/空值按 `per_rule`；
+    /// 非法值告警后同样回落 `per_rule`。
+    #[serde(default)]
+    pub realm_process_mode: crate::realm::RealmProcessMode,
+    /// `per_rule` 模式允许的最大 worker 数；默认 32，0 按 1 处理。
+    #[serde(default = "default_realm_max_workers")]
+    pub realm_max_workers: usize,
     /// nftables 引擎的 `nft` 可执行文件；默认从 PATH 取。
     #[serde(default = "default_nft_bin")]
     pub nft_bin: String,
@@ -228,6 +236,9 @@ fn default_realm_bin() -> String {
 }
 fn default_realm_log_level() -> String {
     "warn".into()
+}
+fn default_realm_max_workers() -> usize {
+    crate::realm::DEFAULT_MAX_WORKERS
 }
 fn default_nft_bin() -> String {
     crate::nftables::DEFAULT_BIN.into()
@@ -391,6 +402,8 @@ mod tests {
             forward_bind: default_forward_bind(),
             realm_bin: default_realm_bin(),
             realm_log_level: default_realm_log_level(),
+            realm_process_mode: crate::realm::RealmProcessMode::default(),
+            realm_max_workers: default_realm_max_workers(),
             nft_bin: default_nft_bin(),
             conntrack_bin: default_conntrack_bin(),
             state_dir: default_state_dir(),
@@ -696,6 +709,98 @@ mod tests {
         assert_eq!(parsed.realm_bin, "/opt/realm/bin/realm");
         assert_eq!(parsed.realm_log_level, "debug");
         assert_eq!(parsed.state_dir, "/tmp/pierwave-state");
+    }
+
+    #[test]
+    fn realm_process_mode_defaults_to_per_rule_and_accepts_legacy_fallback() {
+        use crate::realm::RealmProcessMode;
+
+        assert_eq!(RealmProcessMode::default(), RealmProcessMode::PerRule);
+
+        // 缺字段：默认 per_rule，worker 上限仍是 32。
+        let parsed: Config =
+            toml::from_str("master_url = \"http://127.0.0.1:8787\"\ntoken = \"t\"\n").unwrap();
+        assert_eq!(parsed.realm_process_mode, RealmProcessMode::PerRule);
+        assert_eq!(parsed.realm_max_workers, 32);
+
+        // 空值（含只有空白）等同于未配置，也是 per_rule。
+        for empty in ["", "   "] {
+            let parsed: Config = toml::from_str(&format!(
+                "master_url = \"http://127.0.0.1:8787\"\ntoken = \"t\"\n\
+                 realm_process_mode = \"{empty}\"\n"
+            ))
+            .unwrap();
+            assert_eq!(parsed.realm_process_mode, RealmProcessMode::PerRule);
+        }
+
+        let per_rule: Config = toml::from_str(
+            "master_url = \"http://127.0.0.1:8787\"\ntoken = \"t\"\n\
+             realm_process_mode = \"per_rule\"\n\
+             realm_max_workers = 4\n",
+        )
+        .unwrap();
+        assert_eq!(per_rule.realm_process_mode, RealmProcessMode::PerRule);
+        assert_eq!(per_rule.realm_max_workers, 4);
+
+        // 显式 legacy 作为回退始终保留。
+        let legacy: Config = toml::from_str(
+            "master_url = \"http://127.0.0.1:8787\"\ntoken = \"t\"\n\
+             realm_process_mode = \"legacy\"\n",
+        )
+        .unwrap();
+        assert_eq!(legacy.realm_process_mode, RealmProcessMode::Legacy);
+        assert_eq!(legacy.realm_max_workers, 32);
+
+        // 拼写错误告警后回落默认 per_rule（告警本身在下面的测试断言）。
+        let invalid: Config = toml::from_str(
+            "master_url = \"http://127.0.0.1:8787\"\ntoken = \"t\"\n\
+             realm_process_mode = \"per-rule\"\n",
+        )
+        .unwrap();
+        assert_eq!(invalid.realm_process_mode, RealmProcessMode::PerRule);
+    }
+
+    #[test]
+    fn invalid_realm_process_mode_warns_and_falls_back_to_per_rule() {
+        use crate::realm::RealmProcessMode;
+        use std::io;
+        use std::sync::{Arc, Mutex};
+
+        struct SharedWriter(Arc<Mutex<Vec<u8>>>);
+        impl io::Write for SharedWriter {
+            fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+                self.0.lock().unwrap().extend_from_slice(buf);
+                Ok(buf.len())
+            }
+
+            fn flush(&mut self) -> io::Result<()> {
+                Ok(())
+            }
+        }
+
+        let buffer = Arc::new(Mutex::new(Vec::new()));
+        let writer = buffer.clone();
+        let subscriber = tracing_subscriber::fmt()
+            .with_max_level(tracing::Level::WARN)
+            .with_ansi(false)
+            .with_writer(move || SharedWriter(writer.clone()))
+            .finish();
+        let parsed: Config = {
+            let _guard = tracing::subscriber::set_default(subscriber);
+            toml::from_str(
+                "master_url = \"http://127.0.0.1:8787\"\ntoken = \"t\"\n\
+                 realm_process_mode = \"per-rule\"\n",
+            )
+            .unwrap()
+        };
+        let logs = String::from_utf8_lossy(&buffer.lock().unwrap()).into_owned();
+
+        assert_eq!(parsed.realm_process_mode, RealmProcessMode::PerRule);
+        assert!(
+            logs.contains("非法的 realm_process_mode"),
+            "非法值必须 warn：{logs}"
+        );
+        assert!(logs.contains("per_rule"), "告警要写明回落 per_rule：{logs}");
     }
 
     /// 三种回环写法与 wss 都允许；公网明文 ws:// 默认拒绝。

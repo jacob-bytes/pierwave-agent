@@ -22,6 +22,7 @@ mod upgrade;
 mod xray_ports;
 
 use std::future::Future;
+use std::net::{IpAddr, SocketAddr, TcpStream, ToSocketAddrs};
 use std::path::{Path, PathBuf};
 use std::pin::Pin;
 use std::process::Output;
@@ -61,7 +62,15 @@ const DEFAULT_BACKUP_SUFFIX: &str = ".bak";
 ///
 /// 打包成一个结构体送给 `run_once`，避免参数列表继续膨胀（clippy 上限 7 个）。
 struct AgentContext {
-    boot_id: String,
+    /// 持久化的**流量幂等身份**（`TrafficSampler::boot_id()`），跨进程重启
+    /// 不变，用于 `TrafficReport.boot_id` 和主控 `(server_id, boot_id, seq)`
+    /// 去重。与 Hello 的进程级 `boot_id` 不是同一个语义，绝不能混用。
+    traffic_boot_id: String,
+    /// 持久化的 Agent 实例 UUID（`state_dir/instance-id`，协议 38）。
+    instance_id: String,
+    /// 当前进程启动生成的随机 UUID，放进 `AgentHello.boot_id`（协议 38），
+    /// 每次进程启动变化。
+    process_boot_id: String,
     system_info: system_info::SystemInfo,
     /// CPU 使用率采样器跨重连常驻：重连后第一次心跳也能给出相对上一次的值，
     /// 不必每次都从「没有基线」重新开始。
@@ -798,6 +807,8 @@ impl ForwardEngines {
             cfg.forward_bind.clone(),
         );
         realm.set_log_level(&cfg.realm_log_level);
+        realm.set_process_mode(cfg.realm_process_mode);
+        realm.set_max_workers(cfg.realm_max_workers);
         // realm 自身没有流量 API；启用可选的 nftables 端口计数（无 nft/权限时
         // 自动退回 null，不影响 realm 数据面）。
         realm.set_nft_bin(cfg.nft_bin.clone());
@@ -854,6 +865,12 @@ impl ForwardEngines {
         self.tunnel.reconcile().await;
     }
 
+    /// 5 秒一次的轻量 realm worker 重试 tick：legacy 为空操作，per_rule 只按
+    /// 各 worker 自己的退避（5s → 30s → 300s）拉起已退出/启动失败的 worker。
+    async fn realm_retry_due(&mut self) {
+        self.realm.retry_due().await;
+    }
+
     /// 本机 nftables 是否可用（心跳上报；旧 Agent 没有这个字段）。
     ///
     /// 探测本身是异步 + 2s 超时 + 60s 缓存：`reconcile()` 刚测过就命中缓存，
@@ -865,6 +882,11 @@ impl ForwardEngines {
     /// 退出信号清理 nftables 表用；nft 规则不会随进程退出自动消失。
     fn nftables_cleanup(&self) -> nftables::NftablesCleanup {
         self.nftables.cleanup_handle()
+    }
+
+    /// 退出信号清理 per_rule worker 子进程与配置文件的同步句柄。
+    fn realm_cleanup(&self) -> realm::RealmCleanup {
+        self.realm.cleanup_handle()
     }
 
     /// 本机 realm 是否支持 transport（心跳上报；按二进制缓存，换二进制会重测）。
@@ -1021,7 +1043,7 @@ async fn main() -> Result<()> {
     }
 
     // 断线重连：指数退避，上限 60s。
-    // boot_id / 流量 seq / 采样基线都放在重连循环外：进程级身份不变，
+    // 流量幂等身份 / seq / 采样基线都放在重连循环外：同一进程内不变，
     // 重连后既不会换 id，也不会把已经上报过的累计流量再报一遍。
     let local = LocalState::load(&cfg);
     // 流量待确认状态（pending / 冻结队列 / 已确认基线 / boot_id）跨进程恢复。
@@ -1031,7 +1053,23 @@ async fn main() -> Result<()> {
         Path::new(&cfg.state_dir),
         &state::token_fingerprint(&cfg.token),
     );
-    let boot_id = sampler.boot_id().to_string();
+    // 流量幂等身份（持久化在 traffic-state.json，跨进程重启沿用）。
+    // 注意：它与 Hello.boot_id（协议 38 的进程级身份）语义不同，不能混用。
+    let traffic_boot_id = sampler.boot_id().to_string();
+    // 协议 38：持久化实例身份（state_dir/instance-id）。首次启动生成，
+    // 后续启动沿用；I/O 失败时记 error 并回退到进程级随机值，不阻断启动。
+    let instance_id = match state::load_or_create_instance_id(Path::new(&cfg.state_dir)) {
+        Ok(instance_id) => instance_id,
+        Err(error) => {
+            tracing::error!(
+                path = %state::instance_id_path(Path::new(&cfg.state_dir)).display(),
+                %error,
+                "读取或生成 Agent 实例身份失败，回退为进程级随机身份 / failed to load or create the agent instance id; falling back to an ephemeral id"
+            );
+            uuid::Uuid::new_v4().to_string()
+        }
+    };
+    let process_boot_id = new_process_boot_id();
     let xray = Arc::new(XrayControl::new());
     // 进程重启（尤其主控不可达）时不能等首份期望态才启用看门狗：只有本 Agent
     // 写的已应用清单仍与磁盘一致，才说明这台主机上的 xray 配置是受管的。
@@ -1042,7 +1080,9 @@ async fn main() -> Result<()> {
         );
     }
     let context = AgentContext {
-        boot_id,
+        traffic_boot_id,
+        instance_id,
+        process_boot_id,
         system_info,
         cpu_sampler: Mutex::new(cpu::CpuSampler::new()),
         local,
@@ -1080,6 +1120,9 @@ async fn main() -> Result<()> {
     // nft 表不会随进程退出自动消失：信号处理任务持有清理句柄，优雅退出时删除。
     let nft_cleanup = forward_engines.nftables_cleanup();
     let nft_cleanup_for_revocation = nft_cleanup.clone();
+    // SIGTERM 路径原来直接 process::exit，不会走 RealmSupervisor 的 Drop；
+    // per_rule 的 worker 子进程与配置由这个句柄同步清理（legacy 为空操作）。
+    let realm_cleanup = forward_engines.realm_cleanup();
     // tc 状态跨重连保留：断线期间安全阀仍要能删掉自己的 qdisc，所以单独起一个
     // 每秒检查一次的看门狗，而不是只在 websocket 的 select 循环里检查。
     let tc_manager = Arc::new(Mutex::new(tc::TcManager::new(
@@ -1105,7 +1148,8 @@ async fn main() -> Result<()> {
                 .unwrap_or_else(|poisoned| poisoned.into_inner());
             guard.cleanup();
             nft_cleanup.cleanup();
-            tracing::info!("收到退出信号，已清理节点限速与 nftables 表");
+            realm_cleanup.cleanup();
+            tracing::info!("收到退出信号，已清理节点限速、nftables 表与 realm worker");
             std::process::exit(0);
         });
     }
@@ -1754,6 +1798,27 @@ fn exit_after_upgrade(tc_manager: &Arc<Mutex<tc::TcManager>>, version: &str) -> 
     std::process::exit(0);
 }
 
+/// 协议 38：每次 Agent 进程启动生成一个新随机 UUID，作为 `AgentHello.boot_id`。
+///
+/// 必须与 `TrafficSampler::boot_id()`（持久化流量幂等身份）区分：后者跨进程
+/// 重启不变，用来重放未确认流量报告；这个值每次启动都变。
+fn new_process_boot_id() -> String {
+    uuid::Uuid::new_v4().to_string()
+}
+
+/// 构造握手 Hello：协议 38 带上持久 `instance_id` 与进程级 `boot_id`。
+fn agent_hello(cfg: &Config, context: &AgentContext) -> AgentHello {
+    AgentHello {
+        token: cfg.token.clone(),
+        hostname: hostname(),
+        agent_version: AGENT_VERSION.into(),
+        xray_mode: cfg.xray_mode.clone(),
+        capabilities: vec!["xray".into(), "nginx".into()],
+        instance_id: Some(context.instance_id.clone()),
+        boot_id: Some(context.process_boot_id.clone()),
+    }
+}
+
 async fn run_once(
     cfg: &Config,
     context: &AgentContext,
@@ -1762,20 +1827,14 @@ async fn run_once(
     tc_manager: &Arc<Mutex<tc::TcManager>>,
     forwards: &mut ForwardEngines,
 ) -> Result<()> {
-    let boot_id = &context.boot_id;
+    let boot_id = &context.traffic_boot_id;
     let system_info = &context.system_info;
     let url = cfg.ws_url();
     let (mut ws, _) = tokio_tungstenite::connect_async(&url)
         .await
         .with_context(|| format!("连接主控失败: {url}"))?;
 
-    let hello = AgentMessage::Hello(AgentHello {
-        token: cfg.token.clone(),
-        hostname: hostname(),
-        agent_version: AGENT_VERSION.into(),
-        xray_mode: cfg.xray_mode.clone(),
-        capabilities: vec!["xray".into(), "nginx".into()],
-    });
+    let hello = AgentMessage::Hello(agent_hello(cfg, context));
     ws.send(Message::Text(serde_json::to_string(&hello)?))
         .await?;
 
@@ -1789,6 +1848,10 @@ async fn run_once(
     let mut awaiting_ack: Option<u64> = None;
 
     let mut heartbeat = tokio::time::interval(Duration::from_secs(15));
+    // per_rule worker 的独立退避第一档是 5 秒，不能只靠 15 秒心跳触发。
+    // legacy 模式下 `retry_due` 是空操作，不影响原有行为。
+    let mut realm_retry = tokio::time::interval(realm::WORKER_RETRY_TICK);
+    realm_retry.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     let traffic_interval = cfg.stats_interval_secs.max(1);
     let mut traffic = tokio::time::interval(Duration::from_secs(traffic_interval));
     // 每秒网卡帧独立于 15 秒心跳；首次立即发一帧建立主控的差分基线。
@@ -2211,6 +2274,9 @@ async fn run_once(
                     .unwrap_or_else(|poisoned| poisoned.into_inner())
                     .mark_contact(Instant::now());
             }
+            _ = realm_retry.tick() => {
+                forwards.realm_retry_due().await;
+            }
             _ = traffic.tick() => {
                 if traffic_registered {
                     send_pending_traffic(
@@ -2548,6 +2614,7 @@ fn harden_existing_secret_files(cfg: &Config, config_path: &Path) {
         // A4/A6 的状态缓存：前者只有哈希，后者含隧道 hop_secret 与转发目标。
         state::applied_path(state_dir),
         state::desired_path(state_dir),
+        state::instance_id_path(state_dir),
         traffic::state_path(state_dir),
     ];
     for path in paths {
@@ -2955,6 +3022,9 @@ enum HealthFailureKind {
     /// 探针输出明确包含 connection refused：xray 的 API 端口没有进程监听，
     /// 通常就是进程没在跑。
     ConnectionRefused,
+    /// 恢复模式自己做的 TCP 探测失败，或探针输出 `failed to dial`：底层 RPC
+    /// 连接不通（真实 Xray 在端口没人监听时只输出这一句）。同样立即快速失败。
+    Unreachable,
     /// 单次探针命令超时：可能只是启动慢或命令卡住，需要继续重试。
     Timeout,
     /// 其它失败（非零退出但没有 refused、命令缺失、被停止等）。
@@ -2965,9 +3035,15 @@ impl HealthFailureKind {
     fn label(self) -> &'static str {
         match self {
             Self::ConnectionRefused => "connection refused",
+            Self::Unreachable => "unreachable",
             Self::Timeout => "timeout",
             Self::Other => "other",
         }
+    }
+
+    /// 恢复模式可以立即失败交给调用方重启 / 重新应用的分类。
+    fn is_recovery_fast_fail(self) -> bool {
+        matches!(self, Self::ConnectionRefused | Self::Unreachable)
     }
 }
 
@@ -3000,14 +3076,131 @@ impl HealthCheckFailure {
     }
 }
 
-/// 从健康探针输出中提取稳定分类：只有明确出现 connection refused 才走快速
-/// 恢复路径，其余非零退出保持保守的重试语义。
+/// 从健康探针输出中提取稳定分类：connection refused 与底层 RPC 的
+/// `failed to dial` 都是「API 连不上」，恢复模式可立即失败；其余非零退出
+/// 保持保守的重试语义。StartupGrace 不因分类跳过重试。
 fn classify_health_failure(detail: &str) -> HealthFailureKind {
-    if detail.to_ascii_lowercase().contains("connection refused") {
+    let lower = detail.to_ascii_lowercase();
+    if lower.contains("connection refused") {
         HealthFailureKind::ConnectionRefused
+    } else if lower.contains("failed to dial") {
+        HealthFailureKind::Unreachable
     } else {
         HealthFailureKind::Other
     }
+}
+
+/// 恢复探测前 Agent 自己做 TCP connect 的超时。
+///
+/// 真实 Xray 26.11 在 stats API 端口无人监听时会等约 3s 才输出
+/// `failed to dial 127.0.0.1:10085`，超过默认单次探针的 2s 硬超时，只能拿到
+/// `timeout` 并重试 5 次（约 12–20s）。300ms 的 connect 探测拒绝 / 超时都
+/// 立即判定 unreachable，不再等待统计命令。
+const HEALTH_TCP_PROBE_TIMEOUT: Duration = Duration::from_millis(300);
+
+/// 健康命令是否被 `PIERWAVE_HEALTH_CHECK_COMMAND` 覆盖。
+///
+/// 覆盖后的命令不一定是 `xray api statsquery`，不能从参数里解析 `--server`
+/// 做 TCP 探测；保留原路径，靠输出分类（`failed to dial`）快速失败。
+fn health_command_is_overridden() -> bool {
+    std::env::var("PIERWAVE_HEALTH_CHECK_COMMAND")
+        .ok()
+        .map(|value| !value.trim().is_empty())
+        .unwrap_or(false)
+}
+
+/// 解析 `--server=<host:port>` / `--server <host:port>` 中的 stats API 地址。
+///
+/// 支持 `[::1]:10085` 与裸 IPv6 `::1:10085`（最后一个冒号切分端口），也支持
+/// 主机名（由调用方解析）。解析不到返回 `None`，保留原健康命令路径。
+fn parse_health_server_target(command: &str) -> Option<(String, u16)> {
+    fn trim_quotes(value: &str) -> &str {
+        value.trim_matches(|c| c == '"' || c == '\'')
+    }
+    let tokens: Vec<&str> = command.split_whitespace().collect();
+    for (index, token) in tokens.iter().enumerate() {
+        let token = trim_quotes(token);
+        let value = if let Some(value) = token.strip_prefix("--server=") {
+            Some(trim_quotes(value))
+        } else if token == "--server" {
+            tokens.get(index + 1).map(|next| trim_quotes(next))
+        } else {
+            None
+        };
+        if let Some(value) = value {
+            return parse_health_server_host_port(value);
+        }
+    }
+    None
+}
+
+/// 把 `host:port` / `[ipv6]:port` / 裸 `ipv6:port` 拆成主机与端口。
+fn parse_health_server_host_port(value: &str) -> Option<(String, u16)> {
+    let value = value.trim().trim_matches(|c| c == '"' || c == '\'');
+    let (host, port) = if let Some(rest) = value.strip_prefix('[') {
+        let (host, tail) = rest.split_once(']')?;
+        (host, tail.strip_prefix(':')?)
+    } else {
+        value.rsplit_once(':')?
+    };
+    if host.is_empty() {
+        return None;
+    }
+    let port = port.parse::<u16>().ok()?;
+    Some((host.to_string(), port))
+}
+
+/// 恢复模式在运行健康命令前，用短超时 TCP connect 探测 stats API 地址。
+///
+/// 返回 `None` 表示命令被覆盖 / 解析不到地址 / 主机名解析失败，沿用原健康
+/// 命令路径；`Some(Ok(()))` 表示端口能连上，可以继续运行原命令；`Some(Err)`
+/// 表示拒绝或超时，立即按 unreachable 失败（attempts=1）。
+fn probe_health_server_tcp(
+    command: &str,
+    timeout: Duration,
+) -> Option<Result<(), HealthCheckFailure>> {
+    let (host, port) = parse_health_server_target(command)?;
+    let addresses: Vec<SocketAddr> = if let Ok(ip) = host.parse::<IpAddr>() {
+        vec![SocketAddr::new(ip, port)]
+    } else {
+        let addresses: Vec<SocketAddr> = (host.as_str(), port).to_socket_addrs().ok()?.collect();
+        if addresses.is_empty() {
+            return None;
+        }
+        addresses
+    };
+    let deadline = Instant::now() + timeout;
+    let mut last_error = None;
+    for address in addresses {
+        let now = Instant::now();
+        if now >= deadline {
+            break;
+        }
+        match TcpStream::connect_timeout(&address, deadline.saturating_duration_since(now)) {
+            Ok(stream) => {
+                drop(stream);
+                return Some(Ok(()));
+            }
+            Err(error) => last_error = Some((address, error)),
+        }
+    }
+    let detail = match last_error {
+        Some((address, error)) => format!(
+            "TCP 探测 {address} 失败（{}ms 预算）/ TCP probe failed within {}ms: {error}",
+            timeout.as_millis(),
+            timeout.as_millis()
+        ),
+        None => format!(
+            "TCP 探测超时（{}ms）/ TCP probe timed out after {}ms",
+            timeout.as_millis(),
+            timeout.as_millis()
+        ),
+    };
+    Some(Err(HealthCheckFailure {
+        kind: HealthFailureKind::Unreachable,
+        attempts: 1,
+        detail,
+    }))
 }
 
 /// 单次健康探针（带超时）。超时是类型化的 `ProgramWait::TimedOut`，不依赖
@@ -3531,14 +3724,24 @@ fn check_xray_health_with_mode(
         );
         return Ok(());
     }
+    let tcp_probe = mode == HealthCheckMode::Recovery && !health_command_is_overridden();
     let mut last: Option<HealthCheckFailure> = None;
     for attempt in 1..=policy.attempts {
+        if tcp_probe {
+            if let Some(Err(mut failure)) =
+                probe_health_server_tcp(command, HEALTH_TCP_PROBE_TIMEOUT)
+            {
+                failure.attempts = attempt;
+                last = Some(failure);
+                break;
+            }
+        }
         match probe_xray_health_once(command, policy.command_timeout) {
             Ok(()) => return Ok(()),
             Err(mut failure) => {
                 failure.attempts = attempt;
-                let fast_fail = mode == HealthCheckMode::Recovery
-                    && failure.kind == HealthFailureKind::ConnectionRefused;
+                let fast_fail =
+                    mode == HealthCheckMode::Recovery && failure.kind.is_recovery_fast_fail();
                 last = Some(failure);
                 if fast_fail {
                     break;
@@ -4581,6 +4784,76 @@ mod tests {
         toml::from_str(&toml).unwrap()
     }
 
+    fn test_context(
+        state_dir: &Path,
+        instance_id: &str,
+        process_boot_id: &str,
+        traffic_boot_id: &str,
+    ) -> AgentContext {
+        AgentContext {
+            traffic_boot_id: traffic_boot_id.into(),
+            instance_id: instance_id.into(),
+            process_boot_id: process_boot_id.into(),
+            system_info: system_info::SystemInfo::default(),
+            cpu_sampler: Mutex::new(cpu::CpuSampler::new()),
+            local: test_local(state_dir),
+            xray: Arc::new(XrayControl::new()),
+            upgrade: Arc::new(UpgradeControl::new()),
+            started: std::time::Instant::now(),
+        }
+    }
+
+    /// 协议 38：Hello 带持久 `instance_id` 与每次启动变化的进程级 `boot_id`；
+    /// 同一实例的两次启动 instance_id 不变、boot_id 变化，且都与持久流量
+    /// `boot_id` 分离（不改流量幂等身份）。
+    #[test]
+    fn agent_hello_carries_instance_and_per_process_boot_id() {
+        let dir = TempDir::new();
+        let cfg = cfg_with_state_dir(dir.path());
+        let instance = state::load_or_create_instance_id(dir.path()).unwrap();
+        let token_fp = state::token_fingerprint(&cfg.token);
+        let mut sampler = TrafficSampler::load(dir.path(), &token_fp);
+        // bind_server 会把当前流量状态（含持久化 boot_id）写到 traffic-state.json。
+        assert!(sampler.bind_server("srv-a"));
+        let traffic_boot_id = sampler.boot_id().to_string();
+
+        let first_boot = new_process_boot_id();
+        let first = test_context(dir.path(), &instance, &first_boot, &traffic_boot_id);
+        let hello = agent_hello(&cfg, &first);
+        assert_eq!(hello.instance_id.as_deref(), Some(instance.as_str()));
+        assert_eq!(hello.boot_id.as_deref(), Some(first_boot.as_str()));
+        assert_eq!(
+            uuid::Uuid::parse_str(hello.boot_id.as_deref().unwrap())
+                .unwrap()
+                .to_string(),
+            first_boot,
+            "Hello.boot_id 必须是规范 UUID"
+        );
+        assert_ne!(
+            hello.boot_id.as_deref(),
+            Some(first.traffic_boot_id.as_str()),
+            "Hello.boot_id 不能复用持久化的流量 boot_id"
+        );
+
+        // 模拟同一 state_dir 的下一次进程启动：instance_id 沿用，进程级
+        // boot_id 必须变化（同一安装的合法重启/重连）。
+        let second_boot = new_process_boot_id();
+        assert_ne!(second_boot, first_boot);
+        let second = test_context(dir.path(), &instance, &second_boot, &traffic_boot_id);
+        let hello2 = agent_hello(&cfg, &second);
+        assert_eq!(hello2.instance_id.as_deref(), Some(instance.as_str()));
+        assert_eq!(hello2.boot_id.as_deref(), Some(second_boot.as_str()));
+        assert_ne!(hello.boot_id, hello2.boot_id);
+
+        // 旧流量幂等身份：进程重启后 TrafficSampler 仍恢复同一个 boot_id。
+        let reloaded = TrafficSampler::load(dir.path(), &token_fp);
+        assert_eq!(
+            reloaded.boot_id(),
+            traffic_boot_id,
+            "进程级 Hello.boot_id 不得影响持久化的流量 boot_id"
+        );
+    }
+
     fn caps(
         realm_bin: &Path,
         realm_transport: Option<bool>,
@@ -5583,6 +5856,12 @@ mod tests {
             ws.send(Message::Text(serde_json::to_string(&message).unwrap()))
                 .await
                 .unwrap();
+            // 等客户端读到 Error 后主动关闭，避免服务端先关导致 Agent 写入/读取
+            // 竞态成 Broken pipe（这不是鉴权拒绝）。
+            let _ = tokio::time::timeout(Duration::from_secs(2), async {
+                while ws.next().await.is_some() {}
+            })
+            .await;
             let _ = ws.close(None).await;
         });
 
@@ -5597,7 +5876,9 @@ mod tests {
         );
         let cfg: Config = toml::from_str(&toml).unwrap();
         let context = AgentContext {
-            boot_id: "test-boot".into(),
+            traffic_boot_id: "test-boot".into(),
+            instance_id: "test-instance".into(),
+            process_boot_id: "test-process-boot".into(),
             system_info: system_info::SystemInfo::default(),
             cpu_sampler: Mutex::new(cpu::CpuSampler::new()),
             local: test_local(dir.path()),
@@ -5805,7 +6086,9 @@ mod tests {
         );
         let cfg: Config = toml::from_str(&toml).unwrap();
         let context = AgentContext {
-            boot_id: "test-boot".into(),
+            traffic_boot_id: "test-boot".into(),
+            instance_id: "test-instance".into(),
+            process_boot_id: "test-process-boot".into(),
             system_info: system_info::SystemInfo::default(),
             cpu_sampler: Mutex::new(cpu::CpuSampler::new()),
             local: test_local(dir.path()),
@@ -6017,7 +6300,9 @@ mod tests {
         );
         let cfg: Config = toml::from_str(&toml).unwrap();
         let context = AgentContext {
-            boot_id: "test-boot".into(),
+            traffic_boot_id: "test-boot".into(),
+            instance_id: "test-instance".into(),
+            process_boot_id: "test-process-boot".into(),
             system_info: system_info::SystemInfo::default(),
             cpu_sampler: Mutex::new(cpu::CpuSampler::new()),
             local: test_local(dir.path()),
@@ -8511,7 +8796,9 @@ mod tests {
         );
         let cfg: Config = toml::from_str(&toml).unwrap();
         let context = AgentContext {
-            boot_id: "test-boot".into(),
+            traffic_boot_id: "test-boot".into(),
+            instance_id: "test-instance".into(),
+            process_boot_id: "test-process-boot".into(),
             system_info: system_info::SystemInfo::default(),
             cpu_sampler: Mutex::new(cpu::CpuSampler::new()),
             local: test_local(dir.path()),
@@ -9584,7 +9871,9 @@ mod tests {
         let dir = TempDir::new();
         let cert = dir.path().join("certs/server.crt");
         let marker = dir.path().join("seen");
-        let script = dir.path().join("realm");
+        // 默认 per_rule 的 worker 配置目录是 `<state_dir>/realm/`，假二进制不能
+        // 与它同名（同目录下 `realm` 会是文件，导致创建工作目录失败）。
+        let script = dir.path().join("realm-bin");
         // 假 realm：启动瞬间记录证书文件是否已经存在，然后睡到被 kill。
         std::fs::write(
             &script,
@@ -10497,6 +10786,306 @@ mod tests {
             1
         );
         assert!(healthy.exists());
+    }
+
+    fn health_test_closed_tcp_port() -> u16 {
+        let listener = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let port = listener.local_addr().unwrap().port();
+        drop(listener);
+        port
+    }
+
+    /// `failed to dial` 是真实 Xray 在 stats API 端口无人监听时的输出（不含
+    /// connection refused），必须同样归为 unreachable。
+    #[test]
+    fn health_failure_classification_marks_failed_to_dial_unreachable() {
+        assert_eq!(
+            classify_health_failure("failed to dial 127.0.0.1:10085"),
+            HealthFailureKind::Unreachable
+        );
+        assert_eq!(
+            classify_health_failure("Failed to dial [::1]:10085: i/o timeout"),
+            HealthFailureKind::Unreachable
+        );
+        assert_eq!(
+            classify_health_failure("connection refused"),
+            HealthFailureKind::ConnectionRefused
+        );
+        assert_eq!(
+            classify_health_failure("i/o timeout"),
+            HealthFailureKind::Other
+        );
+    }
+
+    /// 支持 `--server=<host:port>` / `--server <host:port>`，以及 IPv6 字面量
+    /// （带方括号与裸写）和带引号的参数；解析不到就返回 None。
+    #[test]
+    fn parses_stats_server_target_from_health_command() {
+        assert_eq!(
+            parse_health_server_target(
+                "xray api statsquery --server=127.0.0.1:10085 -pattern \"user>>>\""
+            ),
+            Some(("127.0.0.1".to_string(), 10085))
+        );
+        assert_eq!(
+            parse_health_server_target("xray api statsquery --server 127.0.0.1:10085"),
+            Some(("127.0.0.1".to_string(), 10085))
+        );
+        assert_eq!(
+            parse_health_server_target("xray api statsquery --server [::1]:10085"),
+            Some(("::1".to_string(), 10085))
+        );
+        assert_eq!(
+            parse_health_server_target("xray api statsquery --server=[::1]:10085"),
+            Some(("::1".to_string(), 10085))
+        );
+        assert_eq!(
+            parse_health_server_target("xray api statsquery --server=::1:10085"),
+            Some(("::1".to_string(), 10085))
+        );
+        assert_eq!(
+            parse_health_server_target("xray api statsquery --server=\"[2001:db8::1]:10085\""),
+            Some(("2001:db8::1".to_string(), 10085))
+        );
+        assert_eq!(
+            parse_health_server_target("xray api statsquery --server=localhost:10085"),
+            Some(("localhost".to_string(), 10085))
+        );
+        assert_eq!(parse_health_server_target("xray api statsquery"), None);
+        assert_eq!(
+            parse_health_server_target("xray api statsquery --server"),
+            None
+        );
+        assert_eq!(
+            parse_health_server_target("xray api statsquery --server=127.0.0.1"),
+            None
+        );
+        assert_eq!(
+            parse_health_server_target("xray api statsquery --server=:10085"),
+            None
+        );
+    }
+
+    /// recovery 模式先用 300ms TCP 探测 stats API：closed port 立即失败，
+    /// attempts=1、总耗时远小于 1s，而且原健康命令根本不执行。
+    #[cfg(unix)]
+    #[test]
+    fn recovery_health_check_tcp_probe_fast_fails_on_closed_stats_port() {
+        let dir = TempDir::new();
+        let log = dir.path().join("health.ran");
+        let port = health_test_closed_tcp_port();
+        let command = format!(
+            "echo ran >> \"{}\"; xray api statsquery --server=127.0.0.1:{port}",
+            log.display()
+        );
+        let policy = HealthPolicy {
+            attempts: 5,
+            interval: Duration::from_secs(1),
+            command_timeout: Duration::from_secs(5),
+        };
+        let started = Instant::now();
+        let failure =
+            check_xray_health_with_mode(&command, policy, HealthCheckMode::Recovery).unwrap_err();
+        let elapsed = started.elapsed();
+        assert_eq!(failure.kind, HealthFailureKind::Unreachable);
+        assert_eq!(failure.attempts, 1, "TCP 探测失败必须立即结束");
+        assert!(
+            failure.detail.contains("TCP 探测"),
+            "应来自 Agent 自己的 TCP 探测：{}",
+            failure.detail
+        );
+        assert!(!log.exists(), "TCP 探测失败后不能执行原健康命令");
+        assert!(
+            elapsed < Duration::from_secs(1),
+            "不能等满 5×2s+4×1s，实际 {elapsed:?}"
+        );
+
+        let message = check_xray_health_recovery(&command, policy)
+            .unwrap_err()
+            .to_string();
+        assert!(message.contains("1 次尝试 / attempts"), "{message}");
+        assert!(message.contains("unreachable"), "{message}");
+    }
+
+    /// 端口能连上才继续运行原健康命令；`--server <host:port>` 同样生效。
+    #[cfg(unix)]
+    #[test]
+    fn recovery_health_check_tcp_probe_runs_command_when_port_is_open() {
+        let dir = TempDir::new();
+        let log = dir.path().join("health.ran");
+        let listener = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let health = dir.path().join("health.sh");
+        write_exec_script(
+            &health,
+            &format!("#!/bin/sh\necho ran >> \"{}\"\nexit 0\n", log.display()),
+        );
+        let command = format!("{} --server 127.0.0.1:{port}", health.display());
+        let policy = HealthPolicy {
+            attempts: 1,
+            interval: Duration::ZERO,
+            command_timeout: Duration::from_secs(30),
+        };
+        check_xray_health_with_mode(&command, policy, HealthCheckMode::Recovery)
+            .expect("端口连上后原健康命令通过");
+        assert_eq!(
+            std::fs::read_to_string(&log)
+                .unwrap_or_default()
+                .lines()
+                .count(),
+            1
+        );
+        drop(listener);
+    }
+
+    /// StartupGrace 不做 TCP 探测：即使 --server 指向 closed port，也运行原
+    /// 健康命令（这里成功退出），避免刚启动、API 还没监听的 xray 被误判。
+    #[cfg(unix)]
+    #[test]
+    fn startup_grace_does_not_tcp_probe_stats_server() {
+        let dir = TempDir::new();
+        let log = dir.path().join("health.ran");
+        let health = dir.path().join("health.sh");
+        write_exec_script(
+            &health,
+            &format!("#!/bin/sh\necho ran >> \"{}\"\nexit 0\n", log.display()),
+        );
+        let port = health_test_closed_tcp_port();
+        let command = format!("{} --server=127.0.0.1:{port}", health.display());
+        let policy = HealthPolicy {
+            attempts: 1,
+            interval: Duration::ZERO,
+            command_timeout: Duration::from_secs(30),
+        };
+        check_xray_health_with_mode(&command, policy, HealthCheckMode::StartupGrace)
+            .expect("启动宽限不能做 TCP 探测");
+        assert_eq!(
+            std::fs::read_to_string(&log)
+                .unwrap_or_default()
+                .lines()
+                .count(),
+            1
+        );
+    }
+
+    /// 命令被覆盖 / 解析不到 server 地址时保留原路径：输出中的 failed to dial
+    /// 在 recovery 模式立即失败（attempts=1），不再等统计命令超时重试。
+    #[cfg(unix)]
+    #[test]
+    fn recovery_health_check_fast_fails_on_failed_to_dial_output() {
+        let dir = TempDir::new();
+        let log = dir.path().join("health.calls");
+        let health = dir.path().join("health.sh");
+        write_exec_script(
+            &health,
+            &format!(
+                "#!/bin/sh\necho h >> \"{}\"\nprintf 'failed to dial 127.0.0.1:10085\\n' >&2\nexit 1\n",
+                log.display()
+            ),
+        );
+        let policy = HealthPolicy {
+            attempts: 5,
+            interval: Duration::from_secs(3),
+            command_timeout: Duration::from_secs(5),
+        };
+        let started = Instant::now();
+        let failure = check_xray_health_with_mode(
+            health.to_str().unwrap(),
+            policy,
+            HealthCheckMode::Recovery,
+        )
+        .unwrap_err();
+        assert_eq!(failure.kind, HealthFailureKind::Unreachable);
+        assert_eq!(failure.attempts, 1);
+        assert!(
+            started.elapsed() < Duration::from_secs(6),
+            "failed to dial 必须立即失败（不得等满 5 次间隔）"
+        );
+        assert_eq!(
+            std::fs::read_to_string(&log)
+                .unwrap_or_default()
+                .lines()
+                .count(),
+            1
+        );
+    }
+
+    /// StartupGrace 遇到 failed to dial 仍按 attempts 重试。
+    #[cfg(unix)]
+    #[test]
+    fn startup_grace_health_check_still_retries_failed_to_dial() {
+        let dir = TempDir::new();
+        let log = dir.path().join("health.calls");
+        let health = dir.path().join("health.sh");
+        write_exec_script(
+            &health,
+            &format!(
+                "#!/bin/sh\necho h >> \"{}\"\nprintf 'failed to dial 127.0.0.1:10085\\n' >&2\nexit 1\n",
+                log.display()
+            ),
+        );
+        let policy = HealthPolicy {
+            attempts: 3,
+            interval: Duration::from_millis(1),
+            command_timeout: Duration::from_secs(5),
+        };
+        let failure = check_xray_health_with_mode(
+            health.to_str().unwrap(),
+            policy,
+            HealthCheckMode::StartupGrace,
+        )
+        .unwrap_err();
+        assert_eq!(failure.kind, HealthFailureKind::Unreachable);
+        assert_eq!(failure.attempts, 3, "启动宽限必须用满 attempts");
+        assert_eq!(
+            std::fs::read_to_string(&log)
+                .unwrap_or_default()
+                .lines()
+                .count(),
+            3
+        );
+    }
+
+    /// 看门狗的前置恢复探测同样先 TCP 探测：closed port 时 1 次就结束，
+    /// 不执行（更不等待）原健康命令。
+    #[cfg(unix)]
+    #[test]
+    fn watchdog_fast_fails_closed_stats_api_without_running_health_command() {
+        let dir = TempDir::new();
+        let log = dir.path().join("health.calls");
+        let port = health_test_closed_tcp_port();
+        let health = dir.path().join("health.sh");
+        write_exec_script(
+            &health,
+            &format!(
+                "#!/bin/sh\necho h >> \"{}\"\nsleep 30\nexit 1\n",
+                log.display()
+            ),
+        );
+        let toml = format!(
+            "master_url = \"http://127.0.0.1:8787\"\n\
+             token = \"t\"\n\
+             xray_config_path = \"{}\"\n\
+             restart_command = \"\"\n\
+             stats_query_command = \"{} --server=127.0.0.1:{}\"\n\
+             health_check_attempts = 5\n\
+             health_check_interval_ms = 1000\n\
+             health_check_timeout_ms = 5000\n\
+             state_dir = \"{}\"\n",
+            dir.path().join("config.json").display(),
+            health.display(),
+            port,
+            dir.path().display()
+        );
+        let cfg: Config = toml::from_str(&toml).unwrap();
+        let started = Instant::now();
+        assert_eq!(xray_watchdog_check(&cfg), WatchdogCheck::RestartSkipped);
+        let elapsed = started.elapsed();
+        assert!(
+            elapsed < Duration::from_secs(1),
+            "看门狗必须快速失败，实际 {elapsed:?}"
+        );
+        assert!(!log.exists(), "TCP 探测失败后不能执行原健康命令");
     }
 
     /// restart_command 为空时只写配置、不重启；不能把旧进程健康当成重启成功。

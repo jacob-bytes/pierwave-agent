@@ -1,11 +1,12 @@
 //! realm 引擎的收敛器：把 `engine == realm` 的规则写成 realm TOML，
-//! 并托管一个 `realm -c <config>` 子进程。
+//! 并托管 `realm -c <config>` 子进程。
 //!
 //! 与 native 引擎的分工：主控在期望态里给每条规则标 `engine`，
 //! `native` 继续由 [`crate::forward::ForwardSupervisor`] 监听，
-//! `realm` 交给这里。规则集合整体落成一个 `realm.toml`（realm 的配置模型
-//! 本来就是「一份文件多个 endpoint」），所以这里是一个**进程级**收敛器，
-//! 不是每条规则一个进程。
+//! `realm` 交给这里。默认的 `per_rule` 模式为每条 `DesiredForward.id` 渲染
+//! 一份独立配置、各起一个 worker 进程，改一条规则只重启它自己的 worker；
+//! `legacy` 仍可显式配置，把规则集合整体落成一个 `realm.toml` 并托管一个
+//! 进程（realm 的配置模型本来就是「一份文件多个 endpoint」）。
 //!
 //! 状态从哪来（realm 没有运行状态 API）：
 //!
@@ -72,6 +73,67 @@ pub const NOT_INSTALLED: &str = "realm 未安装";
 /// 进程活着但端口还没绑上时的原因：最常见的是 realm 正在启动，
 /// 或某个 endpoint 绑定失败（例如端口被别的程序抢走）。
 pub const NOT_LISTENING: &str = "realm 未监听端口";
+
+/// realm 子进程模型。
+///
+/// 默认 `per_rule`：每条规则独立配置、独立进程，互不重启。`legacy` 仍可
+/// 显式配置作为回退（一份合并配置、一个进程）；切换模型需要重启 Agent，
+/// 不改变主控协议。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum RealmProcessMode {
+    Legacy,
+    #[default]
+    PerRule,
+}
+
+impl<'de> Deserialize<'de> for RealmProcessMode {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        let raw = String::deserialize(deserializer)?;
+        Ok(Self::from_config(&raw))
+    }
+}
+
+impl RealmProcessMode {
+    /// 解析配置值：只认 `legacy` / `per_rule`（忽略首尾空白与大小写）。
+    /// 缺省（空串）与其它非法值都回落默认的 `per_rule`；非法值额外告警，
+    /// 空值视为未配置。显式 `legacy` 始终保留。
+    pub fn from_config(raw: &str) -> Self {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "legacy" => Self::Legacy,
+            "per_rule" | "" => Self::PerRule,
+            _ => {
+                tracing::warn!(
+                    value = %raw,
+                    "非法的 realm_process_mode，回落 per_rule / invalid realm_process_mode; falling back to per_rule"
+                );
+                Self::PerRule
+            }
+        }
+    }
+}
+
+/// 每条规则一个 worker 时，配置落在 `<state_dir>/realm/` 下。
+const WORKER_CONFIG_DIR: &str = "realm";
+
+/// `per_rule` 默认 worker 上限；配置项 `realm_max_workers` 可覆盖。
+pub const DEFAULT_MAX_WORKERS: usize = 32;
+
+/// worker 崩溃/启动失败后的独立退避（5s → 30s → 300s）。
+const WORKER_BACKOFF_STEPS: [Duration; 3] = [
+    Duration::from_secs(5),
+    Duration::from_secs(30),
+    Duration::from_secs(300),
+];
+
+/// worker 存活超过这个时长，再次退出时从第一档退避重新开始。
+const WORKER_STABLE_UPTIME: Duration = Duration::from_secs(60);
+
+/// 主循环每 5 秒调用一次轻量重试检查，让 `per_rule` worker 的退避
+/// （第一档 5 秒）不必等到下一次 15 秒心跳。
+pub const WORKER_RETRY_TICK: Duration = Duration::from_secs(5);
 
 /// 独立 nftables 计数脚本的文件名（落在 state_dir 下，便于排障）。
 const TRAFFIC_SCRIPT_FILE_NAME: &str = "realm-traffic.nft";
@@ -245,6 +307,92 @@ impl RealmStatusHandle {
         state.statuses = statuses;
         state.probes.clear();
         state.traffic.clear();
+    }
+
+    /// per-rule 模式：只替换一条规则的监听状态，保留其它规则以及本规则的
+    /// 目标探针/流量缓存（与 legacy 的整集合替换区分开）。
+    fn upsert_rule(&self, status: ForwardStatus) {
+        let mut state = self
+            .inner
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        match state.statuses.iter_mut().find(|item| item.id == status.id) {
+            Some(existing) => *existing = status,
+            None => state.statuses.push(status),
+        }
+    }
+
+    /// 某条规则不可用：只清除它自己的探针与流量缓存，绝不动其它 worker。
+    fn upsert_inactive_rule(&self, status: ForwardStatus) {
+        let mut state = self
+            .inner
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let id = status.id.clone();
+        match state.statuses.iter_mut().find(|item| item.id == id) {
+            Some(existing) => *existing = status,
+            None => state.statuses.push(status),
+        }
+        state.probes.remove(&id);
+        state.traffic.remove(&id);
+    }
+
+    fn clear_all(&self) {
+        let mut state = self
+            .inner
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        state.statuses.clear();
+        state.probes.clear();
+        state.traffic.clear();
+    }
+
+    /// 只保留期望态里的规则；删除规则后不能留下探针/流量缓存。
+    fn retain_rules(&self, ids: &HashSet<String>) {
+        let mut state = self
+            .inner
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        state.statuses.retain(|status| ids.contains(&status.id));
+        state.probes.retain(|id, _| ids.contains(id));
+        state.traffic.retain(|id, _| ids.contains(id));
+    }
+
+    /// 按期望态顺序排列状态，保证心跳里 statuses 的顺序与 legacy 一致。
+    fn reorder_rules(&self, order: &[String]) {
+        let positions: HashMap<&str, usize> = order
+            .iter()
+            .enumerate()
+            .map(|(index, id)| (id.as_str(), index))
+            .collect();
+        let mut state = self
+            .inner
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        state.statuses.sort_by_key(|status| {
+            positions
+                .get(status.id.as_str())
+                .copied()
+                .unwrap_or(usize::MAX)
+        });
+    }
+
+    /// 规则内容变化后清掉旧目标探测结果，避免把旧目标的可达性显示到新规则上。
+    fn clear_probe(&self, id: &str) {
+        let mut state = self
+            .inner
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        state.probes.remove(id);
+    }
+
+    /// per-rule 模式只保留当前真正存活 worker 的流量，失败 worker 显示 null。
+    fn retain_traffic(&self, ids: &HashSet<String>) {
+        let mut state = self
+            .inner
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        state.traffic.retain(|id, _| ids.contains(id));
     }
 
     fn store_traffic(&self, traffic: HashMap<String, (Option<u64>, Option<u64>)>) {
@@ -825,6 +973,8 @@ struct RunningRealm {
     stop: Option<oneshot::Sender<()>>,
     /// 监视任务：等子进程退出、记录退出码、更新状态。
     task: JoinHandle<()>,
+    /// 子进程 PID；per_rule 的退出清理句柄用它兜底 kill。
+    pid: Option<u32>,
 }
 
 /// 一条规则要探测的下一跳。
@@ -886,10 +1036,244 @@ struct RunningProbe {
     task: JoinHandle<()>,
 }
 
+/// 单条规则的独立退避状态。
+#[derive(Debug, Default)]
+struct WorkerBackoff {
+    /// 连续失败次数（成功运行超过 [`WORKER_STABLE_UPTIME`] 后清零）。
+    failures: u32,
+    /// 最早下次可重试时刻；`None` = 立即允许。
+    next_attempt: Option<Instant>,
+}
+
+impl WorkerBackoff {
+    fn reset(&mut self) {
+        self.failures = 0;
+        self.next_attempt = None;
+    }
+
+    fn delay(failures: u32) -> Duration {
+        let index = failures.saturating_sub(1) as usize;
+        WORKER_BACKOFF_STEPS[index.min(WORKER_BACKOFF_STEPS.len() - 1)]
+    }
+
+    fn due(&self, now: Instant) -> bool {
+        self.next_attempt.is_none_or(|at| now >= at)
+    }
+
+    fn record_failure(&mut self, now: Instant) {
+        self.failures = self.failures.saturating_add(1);
+        self.next_attempt = Some(now + Self::delay(self.failures));
+    }
+}
+
+/// `per_rule` 模式下的一条规则 worker。
+struct RealmWorker {
+    rule_id: String,
+    /// 当前已落盘的规则快照；内容变化只重启本 worker。
+    rule: DesiredForward,
+    config_path: PathBuf,
+    /// 已成功写入配置的内容哈希；`None` = 配置还没写成功，重试时重新渲染。
+    content_hash: Option<u64>,
+    process: Option<RunningRealm>,
+    /// 该 worker 自己的目标探针；规则变化/进程退出只重启它自己的任务。
+    probe: Option<RunningProbe>,
+    /// 监视任务退出时同步更新同一份状态；句柄里按 rule id 合并。
+    status: Arc<Mutex<ForwardStatus>>,
+    backoff: WorkerBackoff,
+    started_at: Option<Instant>,
+}
+
+impl RealmWorker {
+    fn new(rule: DesiredForward, config_path: PathBuf) -> Self {
+        let status = ForwardStatus {
+            id: rule.id.clone(),
+            listening: false,
+            error: String::new(),
+            target_ok: None,
+            target_error: None,
+            targets: Vec::new(),
+            traffic_in: None,
+            traffic_out: None,
+            probe_attempts: None,
+            probe_failures: None,
+        };
+        Self {
+            rule_id: rule.id.clone(),
+            rule,
+            config_path,
+            content_hash: None,
+            process: None,
+            probe: None,
+            status: Arc::new(Mutex::new(status)),
+            backoff: WorkerBackoff::default(),
+            started_at: None,
+        }
+    }
+
+    fn process_alive(&self) -> bool {
+        self.process
+            .as_ref()
+            .is_some_and(|running| !running.task.is_finished())
+    }
+
+    fn stop_probe(&mut self) {
+        if let Some(probe) = self.probe.take() {
+            probe.task.abort();
+        }
+    }
+
+    fn set_status(&self, handle: &RealmStatusHandle, status: ForwardStatus) {
+        *self
+            .status
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = status.clone();
+        handle.upsert_rule(status);
+    }
+}
+
+/// 一条规则的不可用状态；口径与 legacy 的 `inactive_statuses` 完全一致。
+fn inactive_forward_status(id: &str, reason: &str) -> ForwardStatus {
+    ForwardStatus {
+        id: id.to_string(),
+        listening: false,
+        error: reason.to_string(),
+        // 不可用时主控要能累计 target_fail_count 判降级，不能写 None。
+        target_ok: Some(false),
+        target_error: None,
+        targets: Vec::new(),
+        traffic_in: None,
+        traffic_out: None,
+        probe_attempts: None,
+        probe_failures: None,
+    }
+}
+
+fn exited_forward_status(id: &str, code: Option<i32>) -> ForwardStatus {
+    let reason = match code {
+        Some(code) => format!("realm 进程已退出（退出码 {code}）"),
+        None => "realm 进程已退出（被信号终止）".to_string(),
+    };
+    inactive_forward_status(id, &reason)
+}
+
+/// worker 已 spawn、等待 bind 探针写入结果的占位状态。
+fn pending_forward_status(id: &str) -> ForwardStatus {
+    ForwardStatus {
+        id: id.to_string(),
+        listening: false,
+        error: NOT_LISTENING.to_string(),
+        target_ok: None,
+        target_error: None,
+        targets: Vec::new(),
+        traffic_in: None,
+        traffic_out: None,
+        probe_attempts: None,
+        probe_failures: None,
+    }
+}
+
+/// 停止并回收一个 worker 的探针与子进程（不删除它的配置）。
+async fn stop_worker_process(worker: &mut RealmWorker, cleanup: &RealmCleanup, reason: &str) {
+    worker.stop_probe();
+    let Some(mut running) = worker.process.take() else {
+        return;
+    };
+    let pid = running.pid;
+    if let Some(stop) = running.stop.take() {
+        let _ = stop.send(());
+    }
+    if tokio::time::timeout(STOP_TIMEOUT, &mut running.task)
+        .await
+        .is_err()
+    {
+        tracing::warn!(
+            rule = %worker.rule_id,
+            reason,
+            "realm worker 进程停止超时，强制中止"
+        );
+        running.task.abort();
+        let _ = running.task.await;
+        if let Some(pid) = pid {
+            cleanup.remove_pid(pid);
+        }
+    }
+    tracing::info!(rule = %worker.rule_id, reason, "realm worker 进程已停止");
+}
+
+fn remove_worker_config(path: &Path) {
+    if let Err(error) = std::fs::remove_file(path) {
+        if error.kind() != io::ErrorKind::NotFound {
+            tracing::debug!(
+                path = %path.display(),
+                %error,
+                "删除 realm worker 配置失败"
+            );
+        }
+    }
+    let _ = std::fs::remove_file(tmp_path(path));
+}
+
+/// 清空 `<state_dir>/realm/` 下的受管配置文件（撤销/空期望态/Drop）。
+fn cleanup_worker_dir(dir: &Path) {
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        let Some(name) = path.file_name().and_then(|name| name.to_str()) else {
+            continue;
+        };
+        if name.ends_with(".toml") || name.ends_with(".toml.tmp") {
+            if let Err(error) = std::fs::remove_file(&path) {
+                if error.kind() != io::ErrorKind::NotFound {
+                    tracing::debug!(
+                        path = %path.display(),
+                        %error,
+                        "清理 realm worker 配置失败"
+                    );
+                }
+            }
+        }
+    }
+    let _ = std::fs::remove_dir(dir);
+}
+
+/// 规则 id 在配置目录里的安全文件名：只保留 ASCII 字母数字/`-`/`_`，
+/// 其它字节做 `%XX` 编码，再拼固定 64 位哈希，避免超长名与路径穿越/碰撞。
+fn sanitized_rule_file_stem(rule_id: &str) -> String {
+    const MAX_PREFIX_BYTES: usize = 64;
+    let mut prefix = String::new();
+    for byte in rule_id.bytes() {
+        let token = if byte.is_ascii_alphanumeric() || byte == b'-' || byte == b'_' {
+            char::from(byte).to_string()
+        } else {
+            format!("%{byte:02X}")
+        };
+        if prefix.len() + token.len() > MAX_PREFIX_BYTES {
+            break;
+        }
+        prefix.push_str(&token);
+    }
+    if prefix.is_empty() {
+        prefix.push_str("rule");
+    }
+    format!("{prefix}-{:016x}", config_hash(rule_id))
+}
+
+fn worker_config_path(worker_dir: &Path, rule_id: &str) -> PathBuf {
+    worker_dir.join(format!("{}.toml", sanitized_rule_file_stem(rule_id)))
+}
+
 /// realm 引擎的收敛器。生命周期与 native supervisor 一样跨 websocket 重连保留。
 pub struct RealmSupervisor {
     bin: PathBuf,
     config_path: PathBuf,
+    /// `per_rule` 模式的配置文件目录：`<state_dir>/realm/`。
+    worker_dir: PathBuf,
+    /// 进程模型；默认 `per_rule`，由配置 `realm_process_mode` 决定。
+    process_mode: RealmProcessMode,
+    /// `per_rule` 模式允许的最大 worker 数（默认 32）。
+    max_workers: usize,
     /// 写进 realm 配置的监听地址，与 native 的 `forward_bind` 保持一致。
     bind_host: String,
     /// 写进配置的日志级别：有 transport 端点时才生成 `[log]`（默认 warn）。
@@ -909,6 +1293,10 @@ pub struct RealmSupervisor {
     /// 可选的 nftables 端口计数器；没有配置 nft 或没有权限时保持 null。
     nft_traffic: RealmTrafficNft,
     status: RealmStatusHandle,
+    /// `per_rule` 模式的独立 worker；legacy 模式始终为空。
+    workers: HashMap<String, RealmWorker>,
+    /// 退出信号清理句柄（记录 worker PID / 配置目录）。
+    cleanup: RealmCleanup,
 }
 
 impl RealmSupervisor {
@@ -924,9 +1312,14 @@ impl RealmSupervisor {
             bind_host
         };
         let state_dir = state_dir.into();
+        let worker_dir = state_dir.join(WORKER_CONFIG_DIR);
+        let cleanup = RealmCleanup::new(worker_dir.clone());
         Self {
             bin: bin.into(),
             config_path: state_dir.join(CONFIG_FILE_NAME),
+            worker_dir,
+            process_mode: RealmProcessMode::default(),
+            max_workers: DEFAULT_MAX_WORKERS,
             bind_host,
             log_level: "warn".to_string(),
             rules: Vec::new(),
@@ -937,7 +1330,25 @@ impl RealmSupervisor {
             probe: None,
             nft_traffic: RealmTrafficNft::new(&state_dir),
             status: RealmStatusHandle::default(),
+            workers: HashMap::new(),
+            cleanup,
         }
+    }
+
+    /// 退出信号路径用的同步清理句柄。
+    pub fn cleanup_handle(&self) -> RealmCleanup {
+        self.cleanup.clone()
+    }
+
+    /// 选择进程模型。必须在首次 `apply` 之前调用（生产在
+    /// `ForwardEngines::new` 里设置）；运行中切换由 Agent 重启完成。
+    pub fn set_process_mode(&mut self, mode: RealmProcessMode) {
+        self.process_mode = mode;
+    }
+
+    /// `per_rule` worker 上限；0 按 1 处理，避免配置笔误静默停掉全部 realm 规则。
+    pub fn set_max_workers(&mut self, max_workers: usize) {
+        self.max_workers = max_workers.max(1);
     }
 
     /// 配置 `nft` 路径以启用 realm 端口流量统计。
@@ -1019,7 +1430,7 @@ impl RealmSupervisor {
     /// 只有 realm 进程活着且存在规则时才安装/刷新；其余情况清理自建表并把
     /// 累计值清空（没有数据面就不能继续显示上一轮的计数）。
     async fn sync_realm_traffic(&mut self) {
-        if self.rules.is_empty() || !self.process_alive() {
+        if self.rules.is_empty() || !self.any_process_alive() {
             let budget = self.nft_traffic.sync_budget;
             if tokio::time::timeout(budget, self.nft_traffic.deactivate(&self.status))
                 .await
@@ -1050,6 +1461,16 @@ impl RealmSupervisor {
                 hash,
             );
         }
+        if self.process_mode == RealmProcessMode::PerRule {
+            // 计数仍按 rule id 归属；失败的 worker 不显示上一轮/端口残留计数。
+            let active: HashSet<String> = self
+                .workers
+                .iter()
+                .filter(|(_, worker)| worker.process_alive())
+                .map(|(id, _)| id.clone())
+                .collect();
+            self.status.retain_traffic(&active);
+        }
     }
 
     /// 收敛到期望列表。非 realm 规则会被忽略（分流在调用方做，这里防御一次）。
@@ -1057,7 +1478,11 @@ impl RealmSupervisor {
     /// 只有规则集合真的变了才重写配置并重启；进程已退出时也会尝试重新拉起，
     /// 这样 realm 装好/崩溃恢复后不需要等主控重新下发。
     pub async fn apply(&mut self, desired: &[DesiredForward]) {
-        self.apply_inner(desired).await;
+        if self.process_mode == RealmProcessMode::PerRule {
+            self.apply_per_rule(desired).await;
+        } else {
+            self.apply_inner(desired).await;
+        }
         // 状态与进程都对齐后再同步计数表：失败不能影响 realm 本身的数据面。
         self.sync_realm_traffic().await;
     }
@@ -1188,8 +1613,25 @@ impl RealmSupervisor {
     /// （能力探测走缓存，成本只有一次 `stat`），因此可以安全地高频调用。
     /// 唯一的例外是能力从 `Unknown` 变成确定「不支持」：这时会主动停进程并上报。
     pub async fn ensure_running(&mut self) {
-        self.ensure_running_inner().await;
+        if self.process_mode == RealmProcessMode::PerRule {
+            self.ensure_running_per_rule(true).await;
+        } else {
+            self.ensure_running_inner().await;
+        }
         self.sync_realm_traffic().await;
+    }
+
+    /// 主循环的 5 秒轻量重试 tick：只重启到达退避时间的 `per_rule` worker，
+    /// 不做能力探测（能力仍由 15 秒心跳的 `ensure_running` 核对），legacy 模式为空操作。
+    pub async fn retry_due(&mut self) {
+        if self.process_mode != RealmProcessMode::PerRule {
+            return;
+        }
+        if !self.bin.exists() || !is_available(&self.bin) {
+            return;
+        }
+        let started = self.retry_due_workers().await;
+        self.settle_started_workers(&started).await;
     }
 
     async fn ensure_running_inner(&mut self) {
@@ -1247,6 +1689,663 @@ impl RealmSupervisor {
             }
         }
         self.sync_probe();
+    }
+
+    /// `per_rule` 模式的收敛：按规则 id 做 diff，未变化的 worker 完全不触碰。
+    async fn apply_per_rule(&mut self, desired: &[DesiredForward]) {
+        let mut seen = HashSet::new();
+        let mut rules: Vec<DesiredForward> = desired
+            .iter()
+            .filter(|spec| spec.engine == ForwardEngine::Realm)
+            .filter(|spec| seen.insert(spec.id.clone()))
+            .cloned()
+            .collect();
+        rules.sort_by(|a, b| {
+            a.listen_port
+                .cmp(&b.listen_port)
+                .then_with(|| a.id.cmp(&b.id))
+        });
+        self.rules = rules;
+
+        let desired_ids: HashSet<String> = self.rules.iter().map(|rule| rule.id.clone()).collect();
+        if self.rules.is_empty() {
+            self.stop_all_workers("期望态里没有 realm 规则").await;
+            cleanup_worker_dir(&self.worker_dir);
+            self.status.clear_all();
+            return;
+        }
+
+        // 删除不再期望的 worker：先停进程/探针，再清配置与状态。
+        let stale: Vec<String> = self
+            .workers
+            .keys()
+            .filter(|id| !desired_ids.contains(*id))
+            .cloned()
+            .collect();
+        for id in stale {
+            if let Some(mut worker) = self.workers.remove(&id) {
+                stop_worker_process(&mut worker, &self.cleanup, "规则已从期望态移除").await;
+                remove_worker_config(&worker.config_path);
+            }
+        }
+        // 也清掉被拒绝规则（不在 workers 里但曾在状态里）留下的条目。
+        self.status.retain_rules(&desired_ids);
+
+        // 缺二进制时与 legacy 一样本轮全部不可用；per_rule 额外清掉旧 worker 配置。
+        if !self.bin.exists() {
+            let ids: Vec<String> = self.workers.keys().cloned().collect();
+            for id in ids {
+                if let Some(mut worker) = self.workers.remove(&id) {
+                    stop_worker_process(&mut worker, &self.cleanup, "realm 未安装").await;
+                    remove_worker_config(&worker.config_path);
+                }
+            }
+            cleanup_worker_dir(&self.worker_dir);
+            tracing::warn!(
+                bin = %self.bin.display(),
+                "realm 未安装，realm 规则保持未监听（native 规则不受影响）"
+            );
+            self.status
+                .store_inactive(self.inactive_statuses(NOT_INSTALLED));
+            return;
+        }
+
+        let has_transport = self
+            .rules
+            .iter()
+            .any(|rule| rule.listen_transport.is_some() || rule.remote_transport.is_some());
+        let transport_rejected = if has_transport {
+            matches!(
+                self.transport_capability().await,
+                TransportCapability::Unsupported
+            )
+        } else {
+            false
+        };
+        if transport_rejected {
+            tracing::error!(
+                bin = %self.bin.display(),
+                rules = self.rules.len(),
+                "本机 realm 不支持跳间加密，相关 transport worker 已拒绝下发（不会回退明文）"
+            );
+        }
+
+        // 按期望态顺序 diff：已有 worker 只在其规则真正变化时重配；新增受上限约束。
+        let ordered = self.rules.clone();
+        for rule in ordered {
+            let id = rule.id.clone();
+            let rule_has_transport =
+                rule.listen_transport.is_some() || rule.remote_transport.is_some();
+            if rule_has_transport && transport_rejected {
+                if let Some(mut worker) = self.workers.remove(&id) {
+                    stop_worker_process(&mut worker, &self.cleanup, "realm 不支持 transport").await;
+                    remove_worker_config(&worker.config_path);
+                }
+                self.status
+                    .upsert_inactive_rule(inactive_forward_status(&id, TRANSPORT_UNSUPPORTED));
+                continue;
+            }
+            let unchanged = self
+                .workers
+                .get(&id)
+                .is_some_and(|worker| worker.rule == rule);
+            if unchanged {
+                continue;
+            }
+            if self.workers.contains_key(&id) {
+                self.reconfigure_per_rule_worker(&rule).await;
+            } else {
+                self.add_per_rule_worker(&rule).await;
+            }
+        }
+
+        // 未变化但已退出的 worker 按自己的退避重试；新/改的 worker 也在这里拉起。
+        let started = self.retry_due_workers().await;
+        self.settle_started_workers(&started).await;
+
+        let order: Vec<String> = self.rules.iter().map(|rule| rule.id.clone()).collect();
+        self.status.reorder_rules(&order);
+    }
+
+    /// 新增一条规则的 worker。渲染/配置写入失败只影响这一条规则。
+    async fn add_per_rule_worker(&mut self, rule: &DesiredForward) {
+        let id = rule.id.clone();
+        let content =
+            match render_config(std::slice::from_ref(rule), &self.bind_host, &self.log_level) {
+                Ok(content) => content,
+                Err(error) => {
+                    tracing::error!(
+                        rule = %id,
+                        %error,
+                        "realm transport 配置不合法，单条规则跳过（其它 worker 不受影响）"
+                    );
+                    self.status.upsert_inactive_rule(inactive_forward_status(
+                        &id,
+                        &format!("realm 配置不合法: {error}"),
+                    ));
+                    return;
+                }
+            };
+        if self.workers.len() >= self.max_workers {
+            let reason = format!(
+                "realm worker 数量已达上限（realm_max_workers={}）",
+                self.max_workers
+            );
+            tracing::warn!(
+                rule = %id,
+                limit = self.max_workers,
+                "realm worker 数量已达上限，拒绝新增规则 / realm worker limit reached; rejecting new rule"
+            );
+            self.status
+                .upsert_inactive_rule(inactive_forward_status(&id, &reason));
+            return;
+        }
+        let path = worker_config_path(&self.worker_dir, &id);
+        let hash = config_hash(&content);
+        let mut worker = RealmWorker::new(rule.clone(), path.clone());
+        if let Err(error) = write_config_atomic(&path, &content) {
+            tracing::error!(
+                rule = %id,
+                path = %path.display(),
+                %error,
+                "写入 realm worker 配置失败，本 worker 暂不启动"
+            );
+            worker.backoff.record_failure(Instant::now());
+            let status = inactive_forward_status(&id, &format!("写入 realm 配置失败: {error}"));
+            *worker
+                .status
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner()) = status.clone();
+            self.status.upsert_inactive_rule(status);
+            self.workers.insert(id, worker);
+            return;
+        }
+        worker.content_hash = Some(hash);
+        worker.backoff.reset();
+        let pending = pending_forward_status(&id);
+        *worker
+            .status
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = pending.clone();
+        self.status.upsert_rule(pending);
+        tracing::info!(
+            rule = %id,
+            path = %path.display(),
+            "realm worker 配置已创建"
+        );
+        self.workers.insert(id, worker);
+    }
+
+    /// 规则内容变化：内容哈希不变不重启；变化才写新配置并只停这一个 worker。
+    async fn reconfigure_per_rule_worker(&mut self, rule: &DesiredForward) {
+        let id = rule.id.clone();
+        let content =
+            match render_config(std::slice::from_ref(rule), &self.bind_host, &self.log_level) {
+                Ok(content) => content,
+                Err(error) => {
+                    tracing::error!(
+                        rule = %id,
+                        %error,
+                        "realm transport 配置不合法，停止该 worker（其它 worker 不受影响）"
+                    );
+                    if let Some(mut worker) = self.workers.remove(&id) {
+                        stop_worker_process(&mut worker, &self.cleanup, "realm 配置不合法").await;
+                        remove_worker_config(&worker.config_path);
+                    }
+                    self.status.upsert_inactive_rule(inactive_forward_status(
+                        &id,
+                        &format!("realm 配置不合法: {error}"),
+                    ));
+                    return;
+                }
+            };
+        let hash = config_hash(&content);
+        let same_hash = self
+            .workers
+            .get(&id)
+            .is_some_and(|worker| worker.content_hash == Some(hash));
+        if same_hash {
+            let alive = self
+                .workers
+                .get(&id)
+                .is_some_and(RealmWorker::process_alive);
+            if let Some(worker) = self.workers.get_mut(&id) {
+                worker.rule = rule.clone();
+                worker.backoff.reset();
+                if !alive {
+                    worker.stop_probe();
+                }
+            }
+            if alive {
+                self.sync_worker_probe(&id);
+            }
+            return;
+        }
+
+        let path = self
+            .workers
+            .get(&id)
+            .map(|worker| worker.config_path.clone())
+            .unwrap_or_else(|| worker_config_path(&self.worker_dir, &id));
+        if let Some(worker) = self.workers.get_mut(&id) {
+            stop_worker_process(worker, &self.cleanup, "重新加载 realm 规则").await;
+        }
+        self.status.clear_probe(&id);
+        match write_config_atomic(&path, &content) {
+            Ok(()) => {
+                if let Some(worker) = self.workers.get_mut(&id) {
+                    worker.rule = rule.clone();
+                    worker.content_hash = Some(hash);
+                    worker.backoff.reset();
+                    tracing::info!(
+                        rule = %id,
+                        path = %path.display(),
+                        "realm worker 配置已更新"
+                    );
+                }
+            }
+            Err(error) => {
+                tracing::error!(
+                    rule = %id,
+                    path = %path.display(),
+                    %error,
+                    "写入 realm worker 配置失败，本 worker 暂不启动"
+                );
+                let now = Instant::now();
+                let status = inactive_forward_status(&id, &format!("写入 realm 配置失败: {error}"));
+                if let Some(worker) = self.workers.get_mut(&id) {
+                    worker.rule = rule.clone();
+                    worker.content_hash = None;
+                    worker.backoff.record_failure(now);
+                    *worker
+                        .status
+                        .lock()
+                        .unwrap_or_else(|poisoned| poisoned.into_inner()) = status.clone();
+                }
+                self.status.upsert_inactive_rule(status);
+            }
+        }
+    }
+
+    /// 可达的 worker：若配置未写成功则补写，然后 spawn。返回是否成功 spawn。
+    async fn spawn_per_rule_worker(&mut self, id: &str) -> bool {
+        let bin = self.bin.clone();
+        let handle = self.status.clone();
+        let cleanup = self.cleanup.clone();
+        let Some(worker) = self.workers.get_mut(id) else {
+            return false;
+        };
+        if worker.process_alive() {
+            return false;
+        }
+        let mut command = tokio::process::Command::new(&bin);
+        command
+            .arg("-c")
+            .arg(&worker.config_path)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::inherit())
+            .kill_on_drop(true);
+        match command.spawn() {
+            Ok(mut child) => {
+                let pid = child.id();
+                if let Some(pid) = pid {
+                    cleanup.add_pid(pid);
+                }
+                let (stop_tx, stop_rx) = oneshot::channel();
+                let rule_id = worker.rule_id.clone();
+                let worker_status = worker.status.clone();
+                let status_handle = handle.clone();
+                let cleanup_task = cleanup.clone();
+                let task = tokio::spawn(async move {
+                    let code = watch_child(&mut child, stop_rx).await;
+                    if let Some(pid) = pid {
+                        cleanup_task.remove_pid(pid);
+                    }
+                    match code {
+                        Some(code) => {
+                            tracing::warn!(rule = %rule_id, ?pid, code, "realm worker 进程已退出")
+                        }
+                        None => {
+                            tracing::warn!(rule = %rule_id, ?pid, "realm worker 进程被信号终止")
+                        }
+                    }
+                    let exited = exited_forward_status(&rule_id, code);
+                    *worker_status
+                        .lock()
+                        .unwrap_or_else(|poisoned| poisoned.into_inner()) = exited.clone();
+                    status_handle.upsert_inactive_rule(exited);
+                });
+                worker.process = Some(RunningRealm {
+                    stop: Some(stop_tx),
+                    task,
+                    pid,
+                });
+                worker.started_at = Some(Instant::now());
+                worker.backoff.next_attempt = None;
+                let pending = pending_forward_status(&worker.rule_id);
+                *worker
+                    .status
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner()) = pending.clone();
+                handle.upsert_rule(pending);
+                tracing::info!(
+                    rule = %worker.rule_id,
+                    bin = %bin.display(),
+                    config = %worker.config_path.display(),
+                    ?pid,
+                    "realm worker 进程已启动"
+                );
+                true
+            }
+            Err(error) => {
+                tracing::warn!(
+                    rule = %id,
+                    bin = %bin.display(),
+                    %error,
+                    "realm worker 启动失败，仅该规则保持未监听"
+                );
+                worker.started_at = None;
+                worker.backoff.record_failure(Instant::now());
+                let status =
+                    inactive_forward_status(&worker.rule_id, &format!("realm 启动失败: {error}"));
+                *worker
+                    .status
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner()) = status.clone();
+                handle.upsert_inactive_rule(status);
+                false
+            }
+        }
+    }
+
+    /// 按每个 worker 自己的退避重试已退出/尚未启动的 worker。
+    /// 返回本轮成功 spawn 的 worker id（由调用方做启动宽限后的 bind 探针）。
+    async fn retry_due_workers(&mut self) -> Vec<String> {
+        let ids: Vec<String> = self.workers.keys().cloned().collect();
+        let mut started = Vec::new();
+        let now = Instant::now();
+        for id in ids {
+            {
+                let Some(worker) = self.workers.get_mut(&id) else {
+                    continue;
+                };
+                if worker.process_alive() {
+                    if let Some(since) = worker.started_at {
+                        if now.saturating_duration_since(since) >= WORKER_STABLE_UPTIME {
+                            worker.backoff.reset();
+                        }
+                    }
+                    continue;
+                }
+                if worker.process.is_some() {
+                    // 子进程任务已结束：回收句柄、停探针、记录这一轮失败并按独立退避重试。
+                    worker.process = None;
+                    worker.stop_probe();
+                    if let Some(since) = worker.started_at.take() {
+                        if now.saturating_duration_since(since) >= WORKER_STABLE_UPTIME {
+                            worker.backoff.failures = 0;
+                        }
+                    }
+                    worker.backoff.record_failure(now);
+                    continue;
+                }
+                if !worker.backoff.due(now) {
+                    continue;
+                }
+            }
+            let (rule, path, content_hash) = match self.workers.get(&id) {
+                Some(worker) => (
+                    worker.rule.clone(),
+                    worker.config_path.clone(),
+                    worker.content_hash,
+                ),
+                None => continue,
+            };
+            if content_hash.is_none() {
+                let content = match render_config(
+                    std::slice::from_ref(&rule),
+                    &self.bind_host,
+                    &self.log_level,
+                ) {
+                    Ok(content) => content,
+                    Err(error) => {
+                        tracing::error!(
+                            rule = %id,
+                            %error,
+                            "realm worker 配置重试渲染失败"
+                        );
+                        let status =
+                            inactive_forward_status(&id, &format!("realm 配置不合法: {error}"));
+                        if let Some(worker) = self.workers.get_mut(&id) {
+                            worker.backoff.record_failure(Instant::now());
+                            *worker
+                                .status
+                                .lock()
+                                .unwrap_or_else(|poisoned| poisoned.into_inner()) = status.clone();
+                        }
+                        self.status.upsert_inactive_rule(status);
+                        continue;
+                    }
+                };
+                let hash = config_hash(&content);
+                if let Err(error) = write_config_atomic(&path, &content) {
+                    tracing::error!(
+                        rule = %id,
+                        path = %path.display(),
+                        %error,
+                        "重试写入 realm worker 配置失败"
+                    );
+                    let status =
+                        inactive_forward_status(&id, &format!("写入 realm 配置失败: {error}"));
+                    if let Some(worker) = self.workers.get_mut(&id) {
+                        worker.backoff.record_failure(Instant::now());
+                        *worker
+                            .status
+                            .lock()
+                            .unwrap_or_else(|poisoned| poisoned.into_inner()) = status.clone();
+                    }
+                    self.status.upsert_inactive_rule(status);
+                    continue;
+                }
+                if let Some(worker) = self.workers.get_mut(&id) {
+                    worker.content_hash = Some(hash);
+                    worker.backoff.next_attempt = None;
+                    tracing::info!(
+                        rule = %id,
+                        path = %path.display(),
+                        "realm worker 配置已写入（重试）"
+                    );
+                }
+            }
+            if self.spawn_per_rule_worker(&id).await {
+                started.push(id);
+            }
+        }
+        started
+    }
+
+    /// 刚启动的 worker 等待启动宽限后做 bind 探针，只更新这几条规则。
+    async fn settle_started_workers(&mut self, ids: &[String]) {
+        if ids.is_empty() {
+            return;
+        }
+        tokio::time::sleep(STARTUP_GRACE).await;
+        for id in ids {
+            let Some(rule) = self.workers.get(id).map(|worker| worker.rule.clone()) else {
+                continue;
+            };
+            if !self.workers.get(id).is_some_and(RealmWorker::process_alive) {
+                if let Some(worker) = self.workers.get_mut(id) {
+                    worker.stop_probe();
+                }
+                continue;
+            }
+            let listening =
+                probe_listening(rule_bind_host(&rule, &self.bind_host), rule.listen_port).await;
+            if !self.workers.get(id).is_some_and(RealmWorker::process_alive) {
+                continue;
+            }
+            let status = ForwardStatus {
+                id: id.clone(),
+                listening,
+                error: if listening {
+                    String::new()
+                } else {
+                    NOT_LISTENING.to_string()
+                },
+                target_ok: None,
+                target_error: None,
+                targets: Vec::new(),
+                traffic_in: None,
+                traffic_out: None,
+                probe_attempts: None,
+                probe_failures: None,
+            };
+            let handle = self.status.clone();
+            if let Some(worker) = self.workers.get_mut(id) {
+                worker.set_status(&handle, status);
+            }
+            self.sync_worker_probe(id);
+        }
+    }
+
+    /// 让某条规则自己的目标探针与它当前规则对齐（不影响其它 worker 的探针）。
+    fn sync_worker_probe(&mut self, id: &str) {
+        let status = self.status.clone();
+        let Some(worker) = self.workers.get_mut(id) else {
+            return;
+        };
+        if !worker.process_alive() {
+            worker.stop_probe();
+            return;
+        }
+        let spec = probe_specs(std::slice::from_ref(&worker.rule));
+        if worker
+            .probe
+            .as_ref()
+            .is_some_and(|probe| probe.spec == spec)
+        {
+            return;
+        }
+        worker.stop_probe();
+        if spec.is_empty() {
+            return;
+        }
+        let task = tokio::spawn(run_probe_loop(spec.clone(), status));
+        worker.probe = Some(RunningProbe { spec, task });
+    }
+
+    /// 心跳周期的 per_rule 对账：能力门禁 + 按 worker 退避重试。
+    async fn ensure_running_per_rule(&mut self, check_capability: bool) {
+        if self.rules.is_empty() || self.workers.is_empty() {
+            return;
+        }
+        if check_capability {
+            let has_transport = self.workers.values().any(|worker| {
+                worker.rule.listen_transport.is_some() || worker.rule.remote_transport.is_some()
+            });
+            if has_transport {
+                if let Err(reason) = self.transport_gate().await {
+                    tracing::error!(
+                        bin = %self.bin.display(),
+                        reason,
+                        "realm 能力已确认不支持 transport，停止相关 worker 并拒绝下发"
+                    );
+                    let ids: Vec<String> = self
+                        .workers
+                        .iter()
+                        .filter(|(_, worker)| {
+                            worker.rule.listen_transport.is_some()
+                                || worker.rule.remote_transport.is_some()
+                        })
+                        .map(|(id, _)| id.clone())
+                        .collect();
+                    for id in ids {
+                        if let Some(mut worker) = self.workers.remove(&id) {
+                            stop_worker_process(
+                                &mut worker,
+                                &self.cleanup,
+                                "realm 不支持 transport",
+                            )
+                            .await;
+                            remove_worker_config(&worker.config_path);
+                            self.status
+                                .upsert_inactive_rule(inactive_forward_status(&id, reason));
+                        }
+                    }
+                }
+            }
+        }
+        if self.workers.is_empty() {
+            return;
+        }
+
+        let now = Instant::now();
+        if !self.bin.exists() {
+            let ids: Vec<String> = self.workers.keys().cloned().collect();
+            for id in ids {
+                let dead = self.reap_dead_worker_for_missing_bin(&id, now);
+                if dead {
+                    let status = inactive_forward_status(&id, NOT_INSTALLED);
+                    if let Some(worker) = self.workers.get(&id) {
+                        *worker
+                            .status
+                            .lock()
+                            .unwrap_or_else(|poisoned| poisoned.into_inner()) = status.clone();
+                    }
+                    self.status.upsert_inactive_rule(status);
+                }
+            }
+            return;
+        }
+        if !is_available(&self.bin) {
+            // 与 legacy 一致：存在但不可执行时不反复 spawn，等文件被修好。
+            let ids: Vec<String> = self.workers.keys().cloned().collect();
+            for id in ids {
+                if !self
+                    .workers
+                    .get(&id)
+                    .is_some_and(RealmWorker::process_alive)
+                {
+                    if let Some(worker) = self.workers.get_mut(&id) {
+                        if worker.process.take().is_some() {
+                            worker.stop_probe();
+                            worker.started_at = None;
+                        }
+                    }
+                }
+            }
+            return;
+        }
+        let started = self.retry_due_workers().await;
+        self.settle_started_workers(&started).await;
+    }
+
+    /// 缺二进制时回收已结束 worker 的句柄与探针，并把下次尝试设为“立即”，
+    /// 等二进制回来后下一轮心跳即可拉起。返回该 worker 当前是否没有活进程。
+    fn reap_dead_worker_for_missing_bin(&mut self, id: &str, now: Instant) -> bool {
+        let Some(worker) = self.workers.get_mut(id) else {
+            return false;
+        };
+        if worker.process_alive() {
+            return false;
+        }
+        if worker.process.is_some() {
+            worker.process = None;
+            worker.stop_probe();
+            worker.started_at = None;
+            worker.backoff.next_attempt = Some(now);
+        }
+        true
+    }
+
+    async fn stop_all_workers(&mut self, reason: &str) {
+        let workers: Vec<(String, RealmWorker)> = self.workers.drain().collect();
+        for (_, mut worker) in workers {
+            stop_worker_process(&mut worker, &self.cleanup, reason).await;
+            remove_worker_config(&worker.config_path);
+        }
     }
 
     /// 让目标探针任务与当前规则集合对齐。
@@ -1335,6 +2434,15 @@ impl RealmSupervisor {
             .is_some_and(|running| !running.task.is_finished())
     }
 
+    /// legacy 的单个 realm 进程；per_rule 任意一个 worker 存活即代表有数据面。
+    fn any_process_alive(&self) -> bool {
+        if self.process_mode == RealmProcessMode::PerRule {
+            self.workers.values().any(RealmWorker::process_alive)
+        } else {
+            self.process_alive()
+        }
+    }
+
     /// 重启子进程：先停旧的（等它真正退出、释放端口），再按新配置拉起。
     async fn restart(&mut self) {
         self.stop("重新加载 realm 配置").await;
@@ -1391,6 +2499,7 @@ impl RealmSupervisor {
         self.process = Some(RunningRealm {
             stop: Some(stop_tx),
             task,
+            pid,
         });
         tracing::info!(
             bin = %self.bin.display(),
@@ -1429,6 +2538,21 @@ impl Drop for RealmSupervisor {
         // 探针任务持有一份状态句柄；supervisor 被丢弃（进程退出/测试结束）时
         // 必须一起停掉，否则它会继续在后台按 30s 周期探测。
         self.stop_probe();
+        if self.process_mode == RealmProcessMode::PerRule {
+            for (_, mut worker) in self.workers.drain() {
+                worker.stop_probe();
+                if let Some(mut running) = worker.process.take() {
+                    if let Some(stop) = running.stop.take() {
+                        let _ = stop.send(());
+                    }
+                    // JoinHandle 被 drop 后任务仍会收到 stop 并 SIGKILL 子进程；
+                    // 这里不能 await，否则不能在同步 Drop 里完成。
+                }
+                remove_worker_config(&worker.config_path);
+            }
+            // 连同崩溃留下的旧 worker 配置文件一起清掉，撤销/退出后不残留。
+            self.cleanup.cleanup();
+        }
     }
 }
 
@@ -2464,6 +3588,62 @@ fn tmp_path(path: &Path) -> PathBuf {
     PathBuf::from(name)
 }
 
+/// 退出信号清理句柄：记录 `per_rule` worker 的 PID 与配置目录。
+///
+/// 正常收敛（`apply(&[])` / 撤销）会走 async stop；主进程收到 SIGTERM 时
+/// 原来的退出路径直接 `process::exit`，不会跑 `Drop`，所以额外共享这个
+/// 轻量句柄，在退出前杀掉仍在跑的 worker 并清掉 `<state_dir>/realm/*.toml`。
+#[derive(Clone)]
+pub struct RealmCleanup {
+    worker_dir: PathBuf,
+    pids: Arc<Mutex<HashSet<u32>>>,
+}
+
+impl RealmCleanup {
+    fn new(worker_dir: PathBuf) -> Self {
+        Self {
+            worker_dir,
+            pids: Arc::new(Mutex::new(HashSet::new())),
+        }
+    }
+
+    fn add_pid(&self, pid: u32) {
+        self.pids
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .insert(pid);
+    }
+
+    fn remove_pid(&self, pid: u32) {
+        self.pids
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .remove(&pid);
+    }
+
+    /// 同步清理：杀掉仍被记录的 worker 子进程并删除全部 worker 配置文件。
+    /// legacy 模式没有 pid，只会清掉可能残留的 `realm/` worker 配置。
+    pub fn cleanup(&self) {
+        let pids: Vec<u32> = {
+            let mut guard = self
+                .pids
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            guard.drain().collect()
+        };
+        #[cfg(unix)]
+        for pid in pids {
+            // 只按自己记录的 PID 发 SIGKILL；worker 退出时监视任务已移除记录。
+            unsafe {
+                libc::kill(pid as libc::pid_t, libc::SIGKILL);
+            }
+        }
+        #[cfg(not(unix))]
+        let _ = pids;
+        cleanup_worker_dir(&self.worker_dir);
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -3181,7 +4361,7 @@ mod tests {
     async fn syncing_the_same_rules_reuses_the_probe_task_and_restarts_on_change() {
         let dir = TempDir::new();
         let mut supervisor =
-            RealmSupervisor::new(dir.path().join("no-such-realm"), dir.path(), "127.0.0.1");
+            new_legacy_supervisor(dir.path().join("no-such-realm"), dir.path(), "127.0.0.1");
         // 目标用必然被拒的本地端口：每轮探测立刻结束，不会留下连接或长任务。
         let first_port = {
             let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
@@ -3246,7 +4426,7 @@ mod tests {
         let plaintext_port = i64::from(plaintext.local_addr().unwrap().port());
         let (tls_port, tls_task) = spawn_self_signed_server(TEST_CERT_PEM, TEST_KEY_PEM).await;
 
-        let mut supervisor = RealmSupervisor::new(&script, dir.path(), "127.0.0.1");
+        let mut supervisor = new_legacy_supervisor(&script, dir.path(), "127.0.0.1");
         // 先让 supervisor 自己观察到确定的 Supported（生产里心跳先探测、apply
         // 读缓存）。只预热脚本不够：apply 内部的探测仍有 5s 上限，高负载下会
         // 返回 Unknown（按设计放行但按未知处理），后续的 transport 断言就失去
@@ -3317,7 +4497,7 @@ mod tests {
         // 带 --version 分支：否则能力门禁会判定「不支持 transport」而整轮拒绝。
         let script = fake_realm(dir.path(), "2.9.6 [transport]", Some(&counter));
 
-        let mut supervisor = RealmSupervisor::new(&script, dir.path(), "127.0.0.1");
+        let mut supervisor = new_legacy_supervisor(&script, dir.path(), "127.0.0.1");
         assert_eq!(
             wait_for_supervisor_capability(&mut supervisor, TransportCapability::Supported).await,
             TransportCapability::Supported
@@ -3474,7 +4654,7 @@ mod tests {
     async fn missing_binary_marks_rules_not_installed() {
         let dir = TempDir::new();
         let mut supervisor =
-            RealmSupervisor::new(dir.path().join("no-such-realm"), dir.path(), "127.0.0.1");
+            new_legacy_supervisor(dir.path().join("no-such-realm"), dir.path(), "127.0.0.1");
 
         supervisor
             .apply(&[realm_rule("r1", 30001, &[("10.0.0.2", 443)])])
@@ -3509,7 +4689,7 @@ mod tests {
     async fn unavailable_realm_clears_stale_probe_results() {
         let dir = TempDir::new();
         let mut supervisor =
-            RealmSupervisor::new(dir.path().join("no-such-realm"), dir.path(), "127.0.0.1");
+            new_legacy_supervisor(dir.path().join("no-such-realm"), dir.path(), "127.0.0.1");
         let rules = [realm_rule("r1", 30501, &[("10.0.0.2", 443)])];
         supervisor.apply(&rules).await;
 
@@ -3561,7 +4741,7 @@ mod tests {
         perms.set_mode(0o755);
         std::fs::set_permissions(&script, perms).unwrap();
 
-        let mut supervisor = RealmSupervisor::new(&script, dir.path(), "127.0.0.1");
+        let mut supervisor = new_legacy_supervisor(&script, dir.path(), "127.0.0.1");
         let rule = realm_rule("r1", 39101, &[("10.0.0.2", 443)]);
 
         supervisor.apply(std::slice::from_ref(&rule)).await;
@@ -3598,7 +4778,7 @@ mod tests {
         perms.set_mode(0o755);
         std::fs::set_permissions(&script, perms).unwrap();
 
-        let mut supervisor = RealmSupervisor::new(&script, dir.path(), "127.0.0.1");
+        let mut supervisor = new_legacy_supervisor(&script, dir.path(), "127.0.0.1");
         supervisor
             .apply(&[realm_rule("r1", 39103, &[("10.0.0.2", 443)])])
             .await;
@@ -3726,7 +4906,7 @@ mod tests {
         std::fs::write(&script, "#!/bin/sh\nexit 0\n").unwrap();
         std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o644)).unwrap();
 
-        let mut supervisor = RealmSupervisor::new(&script, dir.path(), "127.0.0.1");
+        let mut supervisor = new_legacy_supervisor(&script, dir.path(), "127.0.0.1");
         supervisor
             .apply(&[realm_rule("r1", 39113, &[("10.0.0.2", 443)])])
             .await;
@@ -3768,7 +4948,7 @@ mod tests {
         perms.set_mode(0o755);
         std::fs::set_permissions(&script, perms).unwrap();
 
-        let mut supervisor = RealmSupervisor::new(&script, dir.path(), "127.0.0.1");
+        let mut supervisor = new_legacy_supervisor(&script, dir.path(), "127.0.0.1");
         supervisor
             .apply(&[realm_rule("r1", 39111, &[("10.0.0.2", 443)])])
             .await;
@@ -3803,7 +4983,7 @@ mod tests {
         perms.set_mode(0o755);
         std::fs::set_permissions(&script, perms).unwrap();
 
-        let mut supervisor = RealmSupervisor::new(&script, dir.path(), "127.0.0.1");
+        let mut supervisor = new_legacy_supervisor(&script, dir.path(), "127.0.0.1");
         let rule = realm_rule("r1", 39112, &[("10.0.0.2", 443)]);
         supervisor.apply(std::slice::from_ref(&rule)).await;
         wait_for_launches(&counter, 1).await;
@@ -3980,6 +5160,446 @@ remote = \"10.0.0.2:443\"\n";
         script
     }
 
+    /// 显式 legacy 模式：保留“一份合并配置 + 一个进程”的回归测试语义。
+    fn new_legacy_supervisor(
+        bin: impl Into<PathBuf>,
+        state_dir: impl Into<PathBuf>,
+        bind_host: impl Into<String>,
+    ) -> RealmSupervisor {
+        let mut supervisor = RealmSupervisor::new(bin, state_dir, bind_host);
+        supervisor.set_process_mode(RealmProcessMode::Legacy);
+        supervisor
+    }
+
+    #[cfg(unix)]
+    fn new_per_rule_supervisor(dir: &Path, script: &Path) -> RealmSupervisor {
+        let mut supervisor = RealmSupervisor::new(script, dir, "127.0.0.1");
+        supervisor.set_process_mode(RealmProcessMode::PerRule);
+        supervisor
+    }
+
+    /// per-rule 测试用假 realm：每行记录 `pid config_path`，方便按配置路径精确
+    /// 统计某个 worker 的启动次数与 PID。`fail_listen_port` 命中时模拟启动即退出。
+    #[cfg(unix)]
+    fn fake_realm_worker(dir: &Path, launches: &Path, fail_listen_port: Option<i64>) -> PathBuf {
+        use std::os::unix::fs::PermissionsExt;
+
+        let script = dir.join("realm-worker");
+        let fail = match fail_listen_port {
+            Some(port) => {
+                format!("if grep -q 'listen = \"127.0.0.1:{port}\"' \"$2\"; then exit 7; fi\n")
+            }
+            None => String::new(),
+        };
+        std::fs::write(
+            &script,
+            format!(
+                "#!/bin/sh\nif [ \"$1\" = \"--version\" ]; then\n  echo \"2.9.6 [transport]\"\n  exit 0\nfi\nprintf '%s %s\\n' \"$$\" \"$2\" >> \"{}\"\n{fail}sleep 30\n",
+                launches.display()
+            ),
+        )
+        .unwrap();
+        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+        script
+    }
+
+    #[cfg(unix)]
+    fn worker_launches(path: &Path) -> Vec<(u32, String)> {
+        std::fs::read_to_string(path)
+            .unwrap_or_default()
+            .lines()
+            .filter_map(|line| {
+                let (pid, config) = line.split_once(' ')?;
+                Some((pid.parse().ok()?, config.to_string()))
+            })
+            .collect()
+    }
+
+    #[cfg(unix)]
+    fn worker_launch_count(path: &Path, config: &Path) -> usize {
+        let config = config.to_string_lossy();
+        worker_launches(path)
+            .iter()
+            .filter(|(_, recorded)| recorded.as_str() == config.as_ref())
+            .count()
+    }
+
+    #[cfg(unix)]
+    async fn wait_for_worker_launches(path: &Path, config: &Path, expected: usize) {
+        let deadline = Instant::now() + Duration::from_secs(15);
+        loop {
+            let actual = worker_launch_count(path, config);
+            if actual >= expected {
+                return;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "等待 worker {} 启动 {expected} 次超时（实际 {actual}）",
+                config.display()
+            );
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    }
+
+    fn status_for(supervisor: &RealmSupervisor, id: &str) -> Option<ForwardStatus> {
+        supervisor
+            .status_handle()
+            .snapshot()
+            .into_iter()
+            .find(|status| status.id == id)
+    }
+
+    async fn wait_for_status(
+        supervisor: &RealmSupervisor,
+        what: &str,
+        predicate: impl Fn(&[ForwardStatus]) -> bool,
+    ) -> Vec<ForwardStatus> {
+        let deadline = Instant::now() + Duration::from_secs(15);
+        loop {
+            let statuses = supervisor.status_handle().snapshot();
+            if predicate(&statuses) {
+                return statuses;
+            }
+            assert!(Instant::now() < deadline, "等待{what}超时：{statuses:?}");
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    }
+
+    #[test]
+    fn per_rule_worker_backoff_is_5s_30s_300s() {
+        assert_eq!(WorkerBackoff::delay(1), Duration::from_secs(5));
+        assert_eq!(WorkerBackoff::delay(2), Duration::from_secs(30));
+        assert_eq!(WorkerBackoff::delay(3), Duration::from_secs(300));
+        assert_eq!(WorkerBackoff::delay(99), Duration::from_secs(300));
+    }
+
+    #[test]
+    fn realm_process_mode_defaults_to_per_rule_and_max_workers_is_at_least_one() {
+        let dir = TempDir::new();
+        let mut supervisor =
+            RealmSupervisor::new(dir.path().join("no-such-realm"), dir.path(), "127.0.0.1");
+        assert_eq!(supervisor.process_mode, RealmProcessMode::PerRule);
+        assert_eq!(
+            supervisor.config_path,
+            dir.path().join(CONFIG_FILE_NAME),
+            "legacy 配置路径字段仍指向合并的 realm.toml（per_rule 实际写 worker 目录）"
+        );
+        assert!(supervisor.workers.is_empty());
+        assert_eq!(supervisor.max_workers, 32);
+        supervisor.set_max_workers(0);
+        assert_eq!(supervisor.max_workers, 1);
+
+        let mut legacy =
+            RealmSupervisor::new(dir.path().join("no-such-realm"), dir.path(), "127.0.0.1");
+        legacy.set_process_mode(RealmProcessMode::Legacy);
+        assert_eq!(legacy.process_mode, RealmProcessMode::Legacy);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn per_rule_changing_one_rule_restarts_only_that_worker() {
+        let dir = TempDir::new();
+        let launches = dir.path().join("launches");
+        let script = fake_realm_worker(dir.path(), &launches, None);
+        let mut supervisor = new_per_rule_supervisor(dir.path(), &script);
+        let worker_dir = dir.path().join(WORKER_CONFIG_DIR);
+        let config_a = worker_config_path(&worker_dir, "rule-a");
+        let config_b = worker_config_path(&worker_dir, "rule-b");
+        let target = free_port();
+        let rule_a = realm_rule("rule-a", free_port(), &[("127.0.0.1", target)]);
+        let rule_b = realm_rule("rule-b", free_port(), &[("127.0.0.1", target)]);
+
+        supervisor.apply(&[rule_a.clone(), rule_b.clone()]).await;
+        wait_for_worker_launches(&launches, &config_a, 1).await;
+        wait_for_worker_launches(&launches, &config_b, 1).await;
+        wait_for_status(&supervisor, "两条规则的探针结果", |statuses| {
+            ["rule-a", "rule-b"].iter().all(|id| {
+                statuses
+                    .iter()
+                    .find(|status| status.id == *id)
+                    .is_some_and(|status| status.target_ok == Some(false))
+            })
+        })
+        .await;
+
+        let b_before = status_for(&supervisor, "rule-b").unwrap();
+        let config_b_text = config_b.to_string_lossy().into_owned();
+        let b_pid = worker_launches(&launches)
+            .into_iter()
+            .find(|(_, recorded)| *recorded == config_b_text)
+            .expect("B 的启动记录")
+            .0;
+        assert!(supervisor
+            .workers
+            .get("rule-b")
+            .is_some_and(RealmWorker::process_alive));
+
+        // 只改 A：换监听端口与目标。
+        let changed_a = realm_rule("rule-a", free_port(), &[("127.0.0.1", free_port())]);
+        supervisor.apply(&[changed_a, rule_b]).await;
+        wait_for_worker_launches(&launches, &config_a, 2).await;
+        assert_eq!(worker_launch_count(&launches, &config_a), 2, "A 只重启一次");
+        assert_eq!(worker_launch_count(&launches, &config_b), 1, "B 不能被重启");
+        assert_eq!(
+            worker_launches(&launches)
+                .into_iter()
+                .filter(|(_, recorded)| *recorded == config_b_text)
+                .collect::<Vec<_>>(),
+            vec![(b_pid, config_b_text.clone())],
+            "B 的 PID 与启动记录必须保持不变"
+        );
+        assert!(supervisor
+            .workers
+            .get("rule-b")
+            .is_some_and(RealmWorker::process_alive));
+        assert_eq!(
+            status_for(&supervisor, "rule-b").unwrap(),
+            b_before,
+            "A 的修改不能改写 B 的状态/探针缓存"
+        );
+        assert!(status_for(&supervisor, "rule-a").is_some());
+        supervisor.apply(&[]).await;
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn per_rule_add_remove_and_repeated_apply_are_idempotent() {
+        let dir = TempDir::new();
+        let launches = dir.path().join("launches");
+        let script = fake_realm_worker(dir.path(), &launches, None);
+        let mut supervisor = new_per_rule_supervisor(dir.path(), &script);
+        let worker_dir = dir.path().join(WORKER_CONFIG_DIR);
+        let config_a = worker_config_path(&worker_dir, "rule-a");
+        let config_b = worker_config_path(&worker_dir, "rule-b");
+        let target = free_port();
+        let rule_a = realm_rule("rule-a", 39501, &[("127.0.0.1", target)]);
+        let rule_b = realm_rule("rule-b", 39502, &[("127.0.0.1", target)]);
+
+        supervisor.apply(std::slice::from_ref(&rule_a)).await;
+        wait_for_worker_launches(&launches, &config_a, 1).await;
+        let pid_a = worker_launches(&launches)[0].0;
+
+        // 重复 apply（含重复条目）不重写、不重启。
+        supervisor.apply(&[rule_a.clone(), rule_a.clone()]).await;
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        assert_eq!(worker_launch_count(&launches, &config_a), 1);
+        assert_eq!(worker_launches(&launches)[0].0, pid_a);
+
+        // 新增 B：A 不动，B 启动一次。
+        supervisor.apply(&[rule_a.clone(), rule_b.clone()]).await;
+        wait_for_worker_launches(&launches, &config_b, 1).await;
+        assert_eq!(worker_launch_count(&launches, &config_a), 1);
+        assert!(supervisor.workers.contains_key("rule-a"));
+        assert!(supervisor.workers.contains_key("rule-b"));
+
+        // 删除 A：只停 A、删 A 的配置与状态；B 继续运行。
+        supervisor.apply(std::slice::from_ref(&rule_b)).await;
+        assert!(!supervisor.workers.contains_key("rule-a"));
+        assert!(!config_a.exists(), "删除规则必须清掉它的配置");
+        assert!(status_for(&supervisor, "rule-a").is_none());
+        assert_eq!(worker_launch_count(&launches, &config_b), 1);
+        assert!(supervisor
+            .workers
+            .get("rule-b")
+            .is_some_and(RealmWorker::process_alive));
+
+        supervisor.apply(&[rule_b]).await;
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        assert_eq!(worker_launch_count(&launches, &config_b), 1);
+
+        // 空期望态：停所有 worker 并清掉配置目录。
+        supervisor.apply(&[]).await;
+        assert!(supervisor.workers.is_empty());
+        assert!(supervisor.status_handle().snapshot().is_empty());
+        assert!(!config_b.exists());
+        assert!(!worker_dir.exists(), "空规则要清掉 worker 配置目录");
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn per_rule_failed_worker_does_not_break_the_other_worker() {
+        let dir = TempDir::new();
+        let launches = dir.path().join("launches");
+        let fail_port = free_port();
+        let script = fake_realm_worker(dir.path(), &launches, Some(fail_port));
+        let mut supervisor = new_per_rule_supervisor(dir.path(), &script);
+        let worker_dir = dir.path().join(WORKER_CONFIG_DIR);
+        let config_bad = worker_config_path(&worker_dir, "bad-rule");
+        let config_good = worker_config_path(&worker_dir, "good-rule");
+        let target = free_port();
+        let bad = realm_rule("bad-rule", fail_port, &[("127.0.0.1", target)]);
+        let good = realm_rule("good-rule", free_port(), &[("127.0.0.1", target)]);
+
+        supervisor.apply(&[bad, good]).await;
+        wait_for_worker_launches(&launches, &config_bad, 1).await;
+        wait_for_worker_launches(&launches, &config_good, 1).await;
+        wait_for_status(&supervisor, "失败 worker 的退出状态", |statuses| {
+            statuses
+                .iter()
+                .find(|status| status.id == "bad-rule")
+                .is_some_and(|status| !status.listening && status.error.contains("退出码 7"))
+        })
+        .await;
+
+        assert!(supervisor
+            .workers
+            .get("good-rule")
+            .is_some_and(RealmWorker::process_alive));
+        let good_status = status_for(&supervisor, "good-rule").unwrap();
+        assert!(!good_status.error.contains("退出码 7"));
+        assert_eq!(good_status.error, NOT_LISTENING);
+        assert_eq!(worker_launch_count(&launches, &config_good), 1);
+
+        // 一次心跳对账不能因为 bad 退避而影响 good。
+        supervisor.ensure_running().await;
+        assert!(supervisor
+            .workers
+            .get("good-rule")
+            .is_some_and(RealmWorker::process_alive));
+        assert_eq!(worker_launch_count(&launches, &config_good), 1);
+
+        // 退避到期后只重试 bad；good 的进程与启动次数不变。
+        let good_before = status_for(&supervisor, "good-rule").unwrap();
+        {
+            let bad_worker = supervisor.workers.get_mut("bad-rule").unwrap();
+            bad_worker.backoff.next_attempt = Some(Instant::now() - Duration::from_secs(1));
+        }
+        supervisor.retry_due().await;
+        wait_for_worker_launches(&launches, &config_bad, 2).await;
+        assert!(supervisor
+            .workers
+            .get("good-rule")
+            .is_some_and(RealmWorker::process_alive));
+        assert_eq!(worker_launch_count(&launches, &config_good), 1);
+        let good_after = status_for(&supervisor, "good-rule").unwrap();
+        // probe/流量是 good worker 自己的异步观测字段，可能在等待 bad 启动期间
+        // 正常变化；bad 的重试不能改写 good 的身份、监听或错误状态。
+        assert_eq!(good_after.id, good_before.id);
+        assert_eq!(good_after.listening, good_before.listening);
+        assert_eq!(good_after.error, good_before.error);
+        assert!(good_after.target_error == good_before.target_error);
+        supervisor.apply(&[]).await;
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn per_rule_worker_limit_rejects_new_rule_with_an_explicit_status() {
+        let dir = TempDir::new();
+        let launches = dir.path().join("launches");
+        let script = fake_realm_worker(dir.path(), &launches, None);
+        let mut supervisor = new_per_rule_supervisor(dir.path(), &script);
+        supervisor.set_max_workers(1);
+        let worker_dir = dir.path().join(WORKER_CONFIG_DIR);
+        let config_a = worker_config_path(&worker_dir, "limit-a");
+        let config_b = worker_config_path(&worker_dir, "limit-b");
+        let first = free_port();
+        let mut second = free_port();
+        while second == first {
+            second = free_port();
+        }
+        let (port_a, port_b) = if first < second {
+            (first, second)
+        } else {
+            (second, first)
+        };
+        let target = free_port();
+        let rule_a = realm_rule("limit-a", port_a, &[("127.0.0.1", target)]);
+        let rule_b = realm_rule("limit-b", port_b, &[("127.0.0.1", target)]);
+
+        supervisor.apply(&[rule_a.clone(), rule_b.clone()]).await;
+        wait_for_worker_launches(&launches, &config_a, 1).await;
+        assert_eq!(supervisor.workers.len(), 1);
+        assert!(supervisor.workers.contains_key("limit-a"));
+        assert!(!config_b.exists());
+        assert_eq!(worker_launch_count(&launches, &config_b), 0);
+        let rejected = status_for(&supervisor, "limit-b").expect("超限规则必须有显式状态");
+        assert!(!rejected.listening);
+        assert!(
+            rejected.error.contains("realm_max_workers=1"),
+            "超限不能静默：{}",
+            rejected.error
+        );
+        assert_eq!(rejected.target_ok, Some(false));
+
+        // 释放槽位后（删除 A）B 能正常成为 worker。
+        supervisor.apply(std::slice::from_ref(&rule_b)).await;
+        wait_for_worker_launches(&launches, &config_b, 1).await;
+        assert!(!config_a.exists());
+        assert!(supervisor.workers.contains_key("limit-b"));
+        assert!(status_for(&supervisor, "limit-a").is_none());
+        supervisor.apply(&[]).await;
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn per_rule_config_names_are_sanitized_and_cleaned() {
+        let dir = TempDir::new();
+        let launches = dir.path().join("launches");
+        let script = fake_realm_worker(dir.path(), &launches, None);
+        let worker_dir = dir.path().join(WORKER_CONFIG_DIR);
+
+        let evil_id = "../escape/规则;?* 空格";
+        let path = worker_config_path(&worker_dir, evil_id);
+        assert_eq!(path.parent(), Some(worker_dir.as_path()));
+        let name = path.file_name().unwrap().to_str().unwrap();
+        assert!(name.ends_with(".toml"));
+        assert!(!name.contains('/'));
+        assert!(!name.contains(".."));
+        assert!(name.len() <= 255);
+        assert_ne!(
+            path,
+            worker_config_path(&worker_dir, "..%2Fescape"),
+            "不同 rule id 不能因为清理后同名而串配置"
+        );
+        let long = worker_config_path(&worker_dir, &"x".repeat(600));
+        assert!(long.file_name().unwrap().to_str().unwrap().len() <= 255);
+
+        let mut supervisor = new_per_rule_supervisor(dir.path(), &script);
+        let rule = realm_rule(evil_id, free_port(), &[("127.0.0.1", free_port())]);
+        supervisor.apply(std::slice::from_ref(&rule)).await;
+        wait_for_worker_launches(&launches, &path, 1).await;
+        assert!(path.exists(), "worker 配置应落在安全的 realm/ 目录内");
+        assert!(!dir.path().join("escape").exists(), "不能发生路径穿越");
+        assert_eq!(std::fs::read_dir(&worker_dir).unwrap().count(), 1);
+        assert!(std::fs::read_to_string(&path)
+            .unwrap()
+            .contains("[[endpoints]]"));
+
+        supervisor.apply(&[]).await;
+        assert!(!path.exists());
+        assert!(!worker_dir.exists());
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn per_rule_drop_stops_workers_and_removes_configs() {
+        let dir = TempDir::new();
+        let launches = dir.path().join("launches");
+        let script = fake_realm_worker(dir.path(), &launches, None);
+        let worker_dir = dir.path().join(WORKER_CONFIG_DIR);
+        let config = worker_config_path(&worker_dir, "drop-rule");
+        let rule = realm_rule("drop-rule", free_port(), &[("127.0.0.1", free_port())]);
+        {
+            let mut supervisor = new_per_rule_supervisor(dir.path(), &script);
+            supervisor.apply(std::slice::from_ref(&rule)).await;
+            wait_for_worker_launches(&launches, &config, 1).await;
+            assert!(config.exists());
+            let pid = worker_launches(&launches)[0].0;
+            drop(supervisor);
+            assert!(!config.exists(), "Drop 必须清掉 worker 配置");
+            let deadline = Instant::now() + Duration::from_secs(15);
+            loop {
+                let alive = unsafe { libc::kill(pid as libc::pid_t, 0) == 0 };
+                if !alive {
+                    break;
+                }
+                assert!(Instant::now() < deadline, "Drop 后 worker 子进程仍存活");
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        }
+        assert!(!worker_dir.exists());
+    }
+
     /// `realm --version` 的输出决定能力：含 `[transport]` 才是 Supported。
     #[cfg(unix)]
     #[tokio::test]
@@ -4009,7 +5629,7 @@ remote = \"10.0.0.2:443\"\n";
         );
 
         // 换二进制后缓存必须失效：同一个路径先 Unsupported 后 Supported。
-        let mut supervisor = RealmSupervisor::new(&without, dir.path(), "127.0.0.1");
+        let mut supervisor = new_legacy_supervisor(&without, dir.path(), "127.0.0.1");
         assert_eq!(
             wait_for_supervisor_capability(&mut supervisor, TransportCapability::Unsupported).await,
             TransportCapability::Unsupported
@@ -4127,7 +5747,7 @@ remote = \"10.0.0.2:443\"\n";
         .unwrap();
         std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
 
-        let mut supervisor = RealmSupervisor::new(&script, dir.path(), "127.0.0.1");
+        let mut supervisor = new_legacy_supervisor(&script, dir.path(), "127.0.0.1");
         assert!(
             matches!(
                 supervisor.transport_capability().await,
@@ -4169,7 +5789,7 @@ remote = \"10.0.0.2:443\"\n";
         let dir = TempDir::new();
         let counter = dir.path().join("launches");
         let script = fake_realm(dir.path(), "2.9.6 [brutal][batched-udp]", Some(&counter));
-        let mut supervisor = RealmSupervisor::new(&script, dir.path(), "127.0.0.1");
+        let mut supervisor = new_legacy_supervisor(&script, dir.path(), "127.0.0.1");
         // 先让 supervisor 自己得到确定的 Unsupported：apply 读的正是这份缓存
         // （生产里心跳先探测）。单次探测有 5s 上限，高负载下会是 Unknown，而
         // Unknown 按设计放行——那测的就不是「确定不支持时拒绝」了。
@@ -4208,7 +5828,7 @@ remote = \"10.0.0.2:443\"\n";
             "2.9.6 [brutal][batched-udp][transport]",
             Some(&counter),
         );
-        let mut supervisor = RealmSupervisor::new(&script, dir.path(), "127.0.0.1");
+        let mut supervisor = new_legacy_supervisor(&script, dir.path(), "127.0.0.1");
         assert_eq!(
             wait_for_supervisor_capability(&mut supervisor, TransportCapability::Supported).await,
             TransportCapability::Supported
@@ -4580,7 +6200,7 @@ esac
         let nft = fake_nft(dir.path());
         let realm = fake_realm(dir.path(), "2.9.6", None);
         let rule = realm_rule("r1", port, &[("127.0.0.1", closed_port)]);
-        let mut supervisor = RealmSupervisor::new(&realm, dir.path(), "127.0.0.1");
+        let mut supervisor = new_legacy_supervisor(&realm, dir.path(), "127.0.0.1");
         supervisor.set_nft_bin(&nft);
         supervisor.apply(&[rule]).await;
         wait_for_realm_ready(dir.path(), 1).await;
@@ -4644,7 +6264,7 @@ esac
         while new_port == old_port {
             new_port = free_port();
         }
-        let mut supervisor = RealmSupervisor::new(&realm, dir.path(), "127.0.0.1");
+        let mut supervisor = new_legacy_supervisor(&realm, dir.path(), "127.0.0.1");
         supervisor.set_nft_bin(&nft);
         supervisor
             .apply(&[realm_rule("r1", old_port, &[("127.0.0.1", target_port)])])
@@ -4714,7 +6334,7 @@ esac
         let realm = fake_realm(dir.path(), "2.9.6", None);
         let port = free_port();
         let target_port = free_port();
-        let mut supervisor = RealmSupervisor::new(&realm, dir.path(), "127.0.0.1");
+        let mut supervisor = new_legacy_supervisor(&realm, dir.path(), "127.0.0.1");
         supervisor.set_nft_bin(&nft);
         supervisor
             .apply(&[realm_rule("rule-a", port, &[("127.0.0.1", target_port)])])
@@ -4772,7 +6392,7 @@ esac
             new_port = free_port();
         }
         let target_port = free_port();
-        let mut supervisor = RealmSupervisor::new(&realm, dir.path(), "127.0.0.1");
+        let mut supervisor = new_legacy_supervisor(&realm, dir.path(), "127.0.0.1");
         supervisor.set_nft_bin(&nft);
         let rule = realm_rule("r1", port, &[("127.0.0.1", target_port)]);
         supervisor.apply(std::slice::from_ref(&rule)).await;
@@ -4867,7 +6487,7 @@ esac
         let port = free_port();
         let target_port = free_port();
         let rule = realm_rule("r1", port, &[("127.0.0.1", target_port)]);
-        let mut supervisor = RealmSupervisor::new(&realm, dir.path(), "127.0.0.1");
+        let mut supervisor = new_legacy_supervisor(&realm, dir.path(), "127.0.0.1");
         supervisor.set_nft_bin(&nft);
         supervisor.apply(std::slice::from_ref(&rule)).await;
         wait_for_realm_ready(dir.path(), 1).await;
@@ -4889,7 +6509,7 @@ esac
         supervisor.stop("测试模拟重启").await;
         drop(supervisor);
 
-        let mut restarted = RealmSupervisor::new(&realm, dir.path(), "127.0.0.1");
+        let mut restarted = new_legacy_supervisor(&realm, dir.path(), "127.0.0.1");
         restarted.set_nft_bin(&nft);
         restarted.apply(&[rule]).await;
         wait_for_realm_ready(dir.path(), 2).await;
@@ -4948,7 +6568,7 @@ esac
                 fake_legacy_counter("output", "tcp", port, 40),
             ]),
         );
-        let mut supervisor = RealmSupervisor::new(&realm, dir.path(), "127.0.0.1");
+        let mut supervisor = new_legacy_supervisor(&realm, dir.path(), "127.0.0.1");
         supervisor.set_nft_bin(&nft);
         supervisor
             .apply(&[realm_rule("r1", port, &[("127.0.0.1", target_port)])])
@@ -4978,7 +6598,7 @@ esac
         let port = free_port();
         let target_port = free_port();
         let rule = realm_rule("r1", port, &[("127.0.0.1", target_port)]);
-        let mut supervisor = RealmSupervisor::new(&realm, dir.path(), "127.0.0.1");
+        let mut supervisor = new_legacy_supervisor(&realm, dir.path(), "127.0.0.1");
         supervisor.set_nft_bin(&nft);
         supervisor.apply(std::slice::from_ref(&rule)).await;
         wait_for_realm_ready(dir.path(), 1).await;
@@ -5054,7 +6674,7 @@ esac
             let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
             i64::from(listener.local_addr().unwrap().port())
         };
-        let mut supervisor = RealmSupervisor::new(&realm, dir.path(), "127.0.0.1");
+        let mut supervisor = new_legacy_supervisor(&realm, dir.path(), "127.0.0.1");
         supervisor.set_nft_bin(dir.path().join("no-such-nft"));
         supervisor
             .apply(&[realm_rule("r1", port, &[("127.0.0.1", closed_port)])])
