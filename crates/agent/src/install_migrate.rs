@@ -65,6 +65,7 @@ pub const NEW_CONFIG_FIELDS: &str = r#"upgrade_state_dir = "/var/lib/pierwave-ag
 upgrade_restart_command = "systemctl restart pierwave-agent"
 upgrade_watchdog_secs = 120
 upgrade_systemd_run = "systemd-run"
+xray_unit = "xray"
 "#;
 
 /// 受管 unit 的迁移结论。
@@ -450,6 +451,7 @@ mod tests {
                 "upgrade_state_dir",
                 "upgrade_systemd_run",
                 "upgrade_watchdog_secs",
+                "xray_unit",
             ]
         );
         assert!(
@@ -478,10 +480,14 @@ mod tests {
         );
         let merged = merge_config(&existing, NEW_CONFIG_FIELDS)
             .unwrap()
-            .expect("还缺两个字段");
+            .expect("还缺三个字段");
         assert_eq!(
             merged.added,
-            vec!["upgrade_restart_command", "upgrade_systemd_run"]
+            vec![
+                "upgrade_restart_command",
+                "upgrade_systemd_run",
+                "xray_unit"
+            ]
         );
         assert!(merged.content.contains("upgrade_watchdog_secs = 7"));
         assert!(merged
@@ -515,6 +521,7 @@ mod tests {
                 "upgrade_state_dir".into(),
                 "upgrade_systemd_run".into(),
                 "upgrade_watchdog_secs".into(),
+                "xray_unit".into(),
             ])
         );
         assert_eq!(
@@ -524,6 +531,7 @@ mod tests {
         let migrated = std::fs::read_to_string(&config).unwrap();
         assert!(migrated.contains("token = \"tok-custom\""));
         assert!(migrated.contains("upgrade_watchdog_secs = 120"));
+        assert!(migrated.contains("xray_unit = \"xray\""));
 
         let second = migrate_files(&config, &unit).unwrap();
         assert_eq!(second.unit, UnitMigration::UpToDate);

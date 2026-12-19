@@ -591,6 +591,7 @@ async fn start_endpoint(spec: &DesiredForward) -> Result<StartedEndpoint> {
                 DialerRemote {
                     remote: &tunnel.remote,
                     pin: remote_pin.as_ref(),
+                    resolved_ip: tunnel.resolved_ip.as_deref(),
                 },
                 secret,
                 tunnel.security,
@@ -750,6 +751,9 @@ fn validate_downstream(spec: &TunnelSpec, downstream: &TunnelDownstream) -> Resu
 struct DialerRemote<'a> {
     remote: &'a str,
     pin: Option<&'a TargetPin>,
+    /// 协议 37 的专用 pin（`TunnelSpec.resolved_ip` / `TunnelDownstream.resolved_ip`）。
+    /// 只替换拨号地址；为空/非法时先回退协议 36 的 `TargetPin`，再本地解析 `remote`。
+    resolved_ip: Option<&'a str>,
 }
 
 async fn build_dialer(
@@ -763,11 +767,12 @@ async fn build_dialer(
 ) -> Result<BuiltDialer> {
     validate_hop_id(hop_id)?;
     let remote_pin = remote.pin;
+    let resolved_ip = remote.resolved_ip;
     let remote = remote.remote;
     if remote.trim().is_empty() {
         bail!("{label} 缺少 remote / {label} is missing the remote address");
     }
-    let (addr, server_name) = resolve_remote(remote, remote_pin).await?;
+    let (addr, server_name) = resolve_remote(remote, remote_pin, resolved_ip).await?;
     // Dialer 只允许连「本链下一跳」：remote 必须命中 allowed_targets。
     // 最后一条规则是每连接请求的目标（链目标），前面的规则用于约束 remote。
     let allowed = target_rules_from(allowed_targets);
@@ -830,6 +835,7 @@ async fn build_downstream(
         DialerRemote {
             remote: &downstream.remote,
             pin: remote_pin,
+            resolved_ip: downstream.resolved_ip.as_deref(),
         },
         secret,
         spec.security,
@@ -920,16 +926,23 @@ fn remote_as_target(remote: &str) -> Result<TargetAddr> {
 
 /// 解析 `remote`（`host:port`），并给出 TLS 校验用的 ServerName。
 ///
-/// 合法 DNS pin 且匹配原 host:port 时直接用 pin IP，不走本地 DNS；
+/// 优先协议 37 的专用 pin（严格 `IpAddr`，空/非法视为缺失），其次协议 36
+/// 合法且匹配原 host:port 的 `TargetPin`，两者都不可用时本地解析原 host。
 /// `ServerName` 始终按原 host 计算（域名→DnsName，IP 字面量→IpAddress），
 /// pin IP 绝不能改掉 TLS SNI / 证书校验目标。
 async fn resolve_remote(
     remote: &str,
     pin: Option<&TargetPin>,
+    resolved_ip: Option<&str>,
 ) -> Result<(SocketAddr, ServerName<'static>)> {
     let trimmed = remote.trim();
+    let resolved_ip = crate::dns_pin::pinned_ip(resolved_ip);
     if let Ok(addr) = trimmed.parse::<SocketAddr>() {
-        return Ok((addr, server_name_for(addr.ip())?));
+        let server_name = server_name_for(addr.ip())?;
+        let addr = resolved_ip
+            .map(|ip| SocketAddr::new(ip, addr.port()))
+            .unwrap_or(addr);
+        return Ok((addr, server_name));
     }
 
     // 域名 + 端口；IPv6 字面量在上面的 SocketAddr 分支已经处理。
@@ -950,6 +963,9 @@ async fn resolve_remote(
         Ok(ip) => server_name_for(ip)?,
         Err(_) => ServerName::try_from(host.to_string())?,
     };
+    if let Some(ip) = resolved_ip {
+        return Ok((SocketAddr::new(ip, port), server_name));
+    }
     if let Some(pin) = pin.filter(|pin| pin.covers(host, port)) {
         return Ok((SocketAddr::new(pin.ip(), port), server_name));
     }
@@ -1087,7 +1103,7 @@ mod tests {
     #[tokio::test]
     async fn resolve_remote_uses_pin_ip_but_keeps_domain_server_name() {
         let pin = TargetPin::new("tunnel.test", 443, "127.0.0.1".parse().unwrap());
-        let (addr, server_name) = resolve_remote("tunnel.test:443", Some(&pin))
+        let (addr, server_name) = resolve_remote("tunnel.test:443", Some(&pin), None)
             .await
             .expect("匹配的 pin 应直接给出地址，不解析 DNS");
         assert_eq!(addr, "127.0.0.1:443".parse::<SocketAddr>().unwrap());
@@ -1096,6 +1112,78 @@ mod tests {
             "tunnel.test",
             "TLS SNI 必须是原域名"
         );
+    }
+
+    /// 协议 37 的隧道 pin 优先于协议 36 的转发目标 pin，且同样只替换拨号地址：
+    /// ServerName/SNI 必须继续由 `remote` 原域名派生。
+    #[tokio::test]
+    async fn resolve_remote_prefers_tunnel_pin_and_keeps_domain_server_name() {
+        // 协议 36 的 pin 故意指向另一个地址，确保协议 37 的 pin 优先级更高。
+        let legacy_pin = TargetPin::new("tunnel.test", 443, "192.0.2.55".parse().unwrap());
+        let (addr, server_name) =
+            resolve_remote("tunnel.test:443", Some(&legacy_pin), Some("127.0.0.1"))
+                .await
+                .expect("协议 37 的合法 pin 应直接给出地址，不解析 DNS");
+        assert_eq!(addr, "127.0.0.1:443".parse::<SocketAddr>().unwrap());
+        assert_eq!(
+            server_name.to_str().as_ref(),
+            "tunnel.test",
+            "TLS SNI 不能变成 pin IP"
+        );
+
+        let (addr, server_name) = resolve_remote("tunnel.test:443", None, Some("2001:db8::37"))
+            .await
+            .expect("合法 IPv6 pin 应直接给出地址");
+        assert_eq!(addr, "[2001:db8::37]:443".parse::<SocketAddr>().unwrap());
+        assert_eq!(server_name.to_str().as_ref(), "tunnel.test");
+
+        // `remote` 本身是 IP 字面量时也优先专用 pin，但 ServerName 仍由原
+        // `remote` 的地址派生，不能变成 pin IP。
+        let (addr, server_name) = resolve_remote("192.0.2.10:443", None, Some("127.0.0.1"))
+            .await
+            .expect("IP 字面量 remote 也接受合法专用 pin");
+        assert_eq!(addr, "127.0.0.1:443".parse::<SocketAddr>().unwrap());
+        assert_eq!(server_name.to_str().as_ref(), "192.0.2.10");
+    }
+
+    /// 协议 37 pin 为空/空白/非法 IP 字面量时回退原 host 的本地解析；
+    /// 非法值不能让连接去拨一个奇怪的“地址”，也不能越过协议 36 的既有 pin。
+    #[tokio::test]
+    async fn resolve_remote_falls_back_to_local_host_for_missing_or_invalid_tunnel_pin() {
+        const PORT: u16 = 19443;
+        let remote = format!("localhost:{PORT}");
+        for invalid in [
+            None,
+            Some(""),
+            Some("   "),
+            Some("not-an-ip"),
+            Some("[2001:db8::37]"),
+            Some("127.0.0.1:443"),
+            Some("tunnel.test"),
+        ] {
+            let (addr, server_name) =
+                resolve_remote(&remote, None, invalid)
+                    .await
+                    .unwrap_or_else(|error| {
+                        panic!("pin {invalid:?} 应回退 localhost 的本地解析：{error:#}")
+                    });
+            assert!(
+                addr.ip().is_loopback(),
+                "pin {invalid:?} 应回退到 localhost 的本地解析结果，而不是 pin 值：{addr}"
+            );
+            assert_eq!(addr.port(), PORT);
+            assert_eq!(server_name.to_str().as_ref(), "localhost");
+        }
+
+        // None/非法 pin 不改变协议 36 的逻辑：匹配原 host:port 的旧 pin 仍生效。
+        let legacy_pin = TargetPin::new("tunnel.test", 443, "127.0.0.1".parse().unwrap());
+        for invalid in [None, Some("bad-ip")] {
+            let (addr, server_name) = resolve_remote("tunnel.test:443", Some(&legacy_pin), invalid)
+                .await
+                .expect("回退时协议 36 的匹配 pin 仍应生效");
+            assert_eq!(addr, "127.0.0.1:443".parse::<SocketAddr>().unwrap());
+            assert_eq!(server_name.to_str().as_ref(), "tunnel.test");
+        }
     }
 
     fn free_port() -> u16 {
@@ -1171,6 +1259,7 @@ mod tests {
                     .collect(),
                 udp: false,
                 downstream: None,
+                resolved_ip: None,
             }),
         }
     }
@@ -1729,6 +1818,217 @@ mod tests {
 
         supervisor.apply(&[]).await;
         echo_task.abort();
+    }
+
+    /// 协议 37：入口 Dialer 用 `TunnelSpec.resolved_ip` 直连 `.test` 保留域名
+    /// 的 remote（不走本地 DNS），`remote`/白名单/SNI 仍是原域名。
+    #[tokio::test]
+    async fn protocol_37_dialer_uses_tunnel_resolved_ip_without_dns() {
+        let (echo_addr, echo_task) = spawn_echo().await;
+        let (_dir, cert, key, ca) = certs();
+        let listener_port = free_port();
+        let dialer_port = free_port();
+        let cert = cert.display().to_string();
+        let key = key.display().to_string();
+        let ca = ca.display().to_string();
+        let final_rule = proto_rule(echo_addr);
+        let next_rule = TunnelTargetRule {
+            host: "tunnel.test".into(),
+            ports: Some((listener_port, listener_port)),
+        };
+
+        let listener = tunnel_forward(
+            "v37-listener",
+            TunnelRole::Listener,
+            listener_port,
+            "chain-37:1",
+            &SEG_1,
+            "",
+            &cert,
+            &key,
+            "",
+            std::slice::from_ref(&final_rule),
+            None,
+        );
+        let mut dialer = tunnel_forward(
+            "v37-dialer",
+            TunnelRole::Dialer,
+            dialer_port,
+            "chain-37:1",
+            &SEG_1,
+            &format!("tunnel.test:{listener_port}"),
+            "",
+            "",
+            &ca,
+            &[next_rule, final_rule],
+            None,
+        );
+        let tunnel = dialer.tunnel.as_mut().expect("dialer 必须带 tunnel 段");
+        assert_eq!(tunnel.remote, format!("tunnel.test:{listener_port}"));
+        tunnel.resolved_ip = Some("127.0.0.1".into());
+
+        let mut supervisor = TunnelSupervisor::new();
+        supervisor.apply(&[listener, dialer]).await;
+        for id in ["v37-listener", "v37-dialer"] {
+            let status = status_of(&supervisor, id);
+            assert!(status.listening, "{id}: {status:?}");
+            assert!(status.error.is_empty(), "{id}: {status:?}");
+        }
+        assert_eq!(roundtrip(dialer_port, b"v37-pin").await, b"v37-pin");
+
+        supervisor.apply(&[]).await;
+        echo_task.abort();
+    }
+
+    /// 协议 37：3 跳链的入口 remote 与中间跳 `downstream.remote` 都用 `.test`
+    /// 保留域名 + 回环 pin，两段都不得走本地 DNS，数据必须真实穿过两段隧道。
+    #[tokio::test]
+    async fn protocol_37_three_hop_tunnel_pins_entry_and_downstream_remotes() {
+        let (echo_addr, echo_task) = spawn_echo().await;
+        let (_dir, cert, key, ca) = certs();
+        let cert = cert.display().to_string();
+        let key = key.display().to_string();
+        let ca = ca.display().to_string();
+        let entry_port = free_port();
+        let middle_port = free_port();
+        let exit_port = free_port();
+        let target_rule = proto_rule(echo_addr);
+        let next_middle = TunnelTargetRule {
+            host: "tunnel.test".into(),
+            ports: Some((middle_port, middle_port)),
+        };
+        let next_exit = TunnelTargetRule {
+            host: "tunnel.test".into(),
+            ports: Some((exit_port, exit_port)),
+        };
+
+        let mut entry = tunnel_forward(
+            "v37-three-entry",
+            TunnelRole::Dialer,
+            entry_port,
+            "chain-37-3:1",
+            &SEG_1,
+            &format!("tunnel.test:{middle_port}"),
+            "",
+            "",
+            &ca,
+            &[next_middle, target_rule.clone()],
+            None,
+        );
+        entry
+            .tunnel
+            .as_mut()
+            .expect("entry 必须带 tunnel 段")
+            .resolved_ip = Some("127.0.0.1".into());
+        let middle = tunnel_forward(
+            "v37-three-middle",
+            TunnelRole::Listener,
+            middle_port,
+            "chain-37-3:1",
+            &SEG_1,
+            "",
+            &cert,
+            &key,
+            "",
+            std::slice::from_ref(&target_rule),
+            Some(TunnelDownstream {
+                hop_id: "chain-37-3:2".into(),
+                remote: format!("tunnel.test:{exit_port}"),
+                hop_secret: base64_secret(&SEG_2),
+                ca_pem_path: ca.clone(),
+                allowed_targets: vec![next_exit, target_rule.clone()],
+                resolved_ip: Some("127.0.0.1".into()),
+            }),
+        );
+        let exit = tunnel_forward(
+            "v37-three-exit",
+            TunnelRole::Listener,
+            exit_port,
+            "chain-37-3:2",
+            &SEG_2,
+            "",
+            &cert,
+            &key,
+            "",
+            &[target_rule],
+            None,
+        );
+
+        let mut supervisor = TunnelSupervisor::new();
+        supervisor.apply(&[entry, middle, exit]).await;
+        for id in ["v37-three-entry", "v37-three-middle", "v37-three-exit"] {
+            let status = status_of(&supervisor, id);
+            assert!(status.listening, "{id}: {status:?}");
+            assert!(status.error.is_empty(), "{id}: {status:?}");
+        }
+
+        let payload = b"v37-three-hop-payload";
+        assert_eq!(roundtrip(entry_port, payload).await, payload.as_slice());
+        let expected = payload.len() as u64;
+        for id in ["v37-three-entry", "v37-three-middle", "v37-three-exit"] {
+            wait_for_tunnel_traffic(&supervisor, id, expected, expected).await;
+        }
+
+        supervisor.apply(&[]).await;
+        echo_task.abort();
+    }
+
+    /// 协议 37 的 pin 只替换拨号地址：白名单仍按 `remote` 原域名匹配，
+    /// 不能因为 pin 是 127.0.0.1 就放行未列入白名单的域名；状态仍用原域名。
+    #[tokio::test]
+    async fn protocol_37_downstream_pin_does_not_bypass_domain_allowlist() {
+        let (_dir, cert, key, ca) = certs();
+        let cert = cert.display().to_string();
+        let key = key.display().to_string();
+        let ca = ca.display().to_string();
+        let port = free_port();
+        let target = proto_rule("127.0.0.1:1".parse().unwrap());
+
+        let middle = tunnel_forward(
+            "v37-downstream-deny",
+            TunnelRole::Listener,
+            port,
+            "chain-37-deny:1",
+            &SEG_1,
+            "",
+            &cert,
+            &key,
+            "",
+            std::slice::from_ref(&target),
+            Some(TunnelDownstream {
+                hop_id: "chain-37-deny:2".into(),
+                remote: "tunnel.test:19403".into(),
+                hop_secret: base64_secret(&SEG_2),
+                ca_pem_path: ca,
+                // 只含 pin IP 的规则不足以放行原域名 remote。
+                allowed_targets: vec![
+                    TunnelTargetRule {
+                        host: "127.0.0.1".into(),
+                        ports: Some((19403, 19403)),
+                    },
+                    target.clone(),
+                ],
+                resolved_ip: Some("127.0.0.1".into()),
+            }),
+        );
+
+        let mut supervisor = TunnelSupervisor::new();
+        supervisor.apply(&[middle]).await;
+        let status = status_of(&supervisor, "v37-downstream-deny");
+        assert!(!status.listening, "{status:?}");
+        assert!(
+            status.error.contains("tunnel.test")
+                && status.error.contains("不在允许的目标列表内")
+                && status.error.contains("not allowlisted"),
+            "白名单必须按 remote 原域名匹配并保留原字符串：{}",
+            status.error
+        );
+        assert!(
+            !status.error.contains("127.0.0.1"),
+            "错误状态仍应使用原域名，而不是 pin IP：{}",
+            status.error
+        );
+        supervisor.apply(&[]).await;
     }
 
     /// 规则从期望集合移除后，reconcile 必须关掉监听并真正释放端口。
@@ -2622,6 +2922,7 @@ mod tests {
                 allowed_targets: allowed.to_vec(),
                 udp: false,
                 downstream: downstream.map(Box::new),
+                resolved_ip: None,
             }),
         }
     }
@@ -2682,6 +2983,7 @@ mod tests {
                 hop_secret: base64_secret(&SEG_2),
                 ca_pem_path: ca.clone(),
                 allowed_targets: vec![proto_rule(next2), target.clone()],
+                resolved_ip: None,
             }),
         );
         let exit = tunnel_forward(
@@ -2977,6 +3279,7 @@ mod tests {
                 hop_secret: base64_secret(&SEG_2),
                 ca_pem_path: ca.clone(),
                 allowed_targets: vec![proto_rule(next2), target.clone()],
+                resolved_ip: None,
             }),
         );
         let hop2 = tunnel_forward(
@@ -2996,6 +3299,7 @@ mod tests {
                 hop_secret: base64_secret(&SEG_3),
                 ca_pem_path: ca.clone(),
                 allowed_targets: vec![proto_rule(next3), target.clone()],
+                resolved_ip: None,
             }),
         );
         let exit = tunnel_forward(
@@ -3089,6 +3393,7 @@ mod tests {
                     },
                     target.clone(),
                 ],
+                resolved_ip: None,
             }),
         );
 
@@ -3160,6 +3465,7 @@ mod tests {
                     },
                     target.clone(),
                 ],
+                resolved_ip: None,
             }),
         );
 
@@ -3210,6 +3516,7 @@ mod tests {
                     },
                     target.clone(),
                 ],
+                resolved_ip: None,
             }),
         );
 
@@ -3253,6 +3560,7 @@ mod tests {
                 ca_pem_path: ca,
                 // 白名单只含链目标，不含下一跳 127.0.0.1:2。
                 allowed_targets: vec![target.clone()],
+                resolved_ip: None,
             }),
         );
 

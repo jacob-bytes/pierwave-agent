@@ -19,6 +19,7 @@ mod traffic;
 mod tunnel;
 mod udp;
 mod upgrade;
+mod xray_ports;
 
 use std::future::Future;
 use std::path::{Path, PathBuf};
@@ -807,7 +808,8 @@ impl ForwardEngines {
                 cfg.nft_bin.clone(),
                 cfg.state_dir.clone(),
                 cfg.forward_bind.clone(),
-            ),
+            )
+            .with_conntrack_bin(cfg.conntrack_bin.clone()),
             tunnel: tunnel::TunnelSupervisor::new(),
         }
     }
@@ -1996,7 +1998,7 @@ async fn run_once(
                             // 配置指纹一致只说明「不需要换配置」，不说明「进程还活着」。
                             // 跳过 restart 前先做一次轻量健康检查；不健康就按现有
                             // 重启 + 回滚逻辑重新应用，但**不改指纹/版本判断**。
-                            match check_xray_health(
+                            match check_xray_health_recovery(
                                 &health_command(&cfg.stats_query_command),
                                 HealthPolicy::from_config(cfg),
                             ) {
@@ -2097,7 +2099,7 @@ async fn run_once(
                             "mem_total": 0,
                             "disk_used": 0,
                             "disk_total": 0,
-                            "xray_running": false,
+                            "xray_running": unit_active(cfg.xray_unit_name()),
                             "nginx_running": false,
                             "agent_version": env!("CARGO_PKG_VERSION"),
                             "arch": std::env::consts::ARCH,
@@ -2201,6 +2203,7 @@ async fn run_once(
                         nftables_available,
                         tunnel_available: true,
                     },
+                    cfg.xray_unit_name(),
                 ));
                 ws.send(Message::Text(serde_json::to_string(&hb)?)).await?;
                 tc_manager
@@ -2317,6 +2320,32 @@ async fn apply_state_with_reporter(
     force_restart: bool,
     early: &mut EarlyApplyReporter<'_>,
 ) -> ApplyOutcome {
+    // 第九轮：写配置 / 重启 xray 之前先预检新配置的入站监听端口。外部占用的
+    // 新端口在这里直接失败：不写配置、不重启、不回滚（线上文件与运行中的
+    // 旧节点都没被碰过），主控按 `port_preflight` 标记判定确定性失败不重试。
+    // 放在 apply_files 之前，连受管文件也不会被这次失败改动。
+    if let Err(message) = xray_ports::preflight_path(Path::new(&cfg.xray_config_path), &state.xray)
+    {
+        tracing::error!(
+            version = state.version,
+            error = %message,
+            "xray 入站端口预检失败 / xray inbound port preflight failed"
+        );
+        report_early_apply_failure(
+            early,
+            state.version,
+            XrayApplyStage::PortPreflight,
+            &message,
+        )
+        .await;
+        return ApplyOutcome {
+            result: ApplyResult {
+                version: state.version,
+                ok: false,
+                error: Some(truncate_apply_error(&message)),
+            },
+        };
+    }
     if let Err(e) = apply_files(state, cfg) {
         match e.downcast_ref::<ApplyFilesError>() {
             Some(failure) => tracing::error!(
@@ -2373,7 +2402,7 @@ async fn apply_state_with_reporter(
     // 检查。失败只把本轮降级为「需要重新应用」，不改缓存指纹，也不据此判定
     // 配置发生了变化。
     if unchanged {
-        match check_xray_health(
+        match check_xray_health_recovery(
             &health_command(&cfg.stats_query_command),
             HealthPolicy::from_config(cfg),
         ) {
@@ -2920,12 +2949,116 @@ impl Default for HealthPolicy {
     }
 }
 
+/// 单次健康探测的稳定失败分类。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum HealthFailureKind {
+    /// 探针输出明确包含 connection refused：xray 的 API 端口没有进程监听，
+    /// 通常就是进程没在跑。
+    ConnectionRefused,
+    /// 单次探针命令超时：可能只是启动慢或命令卡住，需要继续重试。
+    Timeout,
+    /// 其它失败（非零退出但没有 refused、命令缺失、被停止等）。
+    Other,
+}
+
+impl HealthFailureKind {
+    fn label(self) -> &'static str {
+        match self {
+            Self::ConnectionRefused => "connection refused",
+            Self::Timeout => "timeout",
+            Self::Other => "other",
+        }
+    }
+}
+
+/// 健康检查重试模式。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum HealthCheckMode {
+    /// 刚重启/刚应用后的启动宽限：任何失败都按 attempts 重试，避免误判慢启动。
+    StartupGrace,
+    /// 看门狗 / 配置未变时的恢复探测：connection refused 说明进程没在跑，
+    /// 立即失败交给调用方重启；timeout / 其它失败仍按 attempts 重试。
+    Recovery,
+}
+
+/// 一次健康检查失败（稳定分类 + 实际尝试次数 + 最后一次输出）。
+#[derive(Debug, Clone)]
+struct HealthCheckFailure {
+    kind: HealthFailureKind,
+    attempts: u32,
+    detail: String,
+}
+
+impl HealthCheckFailure {
+    fn into_anyhow(self, command: &str) -> anyhow::Error {
+        anyhow::anyhow!(
+            "xray 健康检查失败 / xray health check failed（`{command}`，{} 次尝试 / attempts，分类 / kind: {}）：{}",
+            self.attempts,
+            self.kind.label(),
+            self.detail
+        )
+    }
+}
+
+/// 从健康探针输出中提取稳定分类：只有明确出现 connection refused 才走快速
+/// 恢复路径，其余非零退出保持保守的重试语义。
+fn classify_health_failure(detail: &str) -> HealthFailureKind {
+    if detail.to_ascii_lowercase().contains("connection refused") {
+        HealthFailureKind::ConnectionRefused
+    } else {
+        HealthFailureKind::Other
+    }
+}
+
+/// 单次健康探针（带超时）。超时是类型化的 `ProgramWait::TimedOut`，不依赖
+/// 错误文案判断；connection refused 则从命令 stdout/stderr 中稳定识别。
+fn probe_xray_health_once(command: &str, timeout: Duration) -> Result<(), HealthCheckFailure> {
+    match run_program_wait(command, None, Some(timeout), None) {
+        Ok(ProgramWait::Exited(out)) if out.status.success() => Ok(()),
+        Ok(ProgramWait::Exited(out)) => {
+            let output = command_output(&out);
+            let detail = if output.is_empty() {
+                format!("退出码 {} / exit code {}", out.status, out.status)
+            } else {
+                format!("退出码 {}：{output}", out.status)
+            };
+            let kind = classify_health_failure(&detail);
+            Err(HealthCheckFailure {
+                kind,
+                attempts: 1,
+                detail,
+            })
+        }
+        Ok(ProgramWait::TimedOut { limit }) => Err(HealthCheckFailure {
+            kind: HealthFailureKind::Timeout,
+            attempts: 1,
+            detail: format!(
+                "命令超时（{}ms），已终止 / command timed out after {}ms and was killed",
+                limit.as_millis(),
+                limit.as_millis()
+            ),
+        }),
+        Ok(ProgramWait::Stopped) => Err(HealthCheckFailure {
+            kind: HealthFailureKind::Other,
+            attempts: 1,
+            detail: "健康探针被停止 / health probe stopped".to_string(),
+        }),
+        Err(error) => Err(HealthCheckFailure {
+            kind: HealthFailureKind::Other,
+            attempts: 1,
+            detail: format!("{error:#}"),
+        }),
+    }
+}
+
 /// 一次 xray 配置应用的命令与超时参数。
 struct XrayApplyPolicy<'a> {
     test_command: &'a str,
     backup_suffix: &'a str,
     restart_command: &'a str,
     health_command: &'a str,
+    /// `stats_query_command` 为空时回退的 `systemctl is-active` 单元名。
+    xray_unit: &'a str,
     /// 启动 / 健康检查失败时采集最近日志的可选命令；空 = 不采集。
     log_command: &'a str,
     restart_timeout: Duration,
@@ -2944,6 +3077,7 @@ impl<'a> XrayApplyPolicy<'a> {
             backup_suffix,
             restart_command: &cfg.restart_command,
             health_command: &cfg.stats_query_command,
+            xray_unit: cfg.xray_unit_name(),
             log_command: &cfg.xray_log_command,
             restart_timeout: Duration::from_secs(restart_timeout_secs),
             health: HealthPolicy::from_config(cfg),
@@ -2976,6 +3110,7 @@ fn apply_xray_atomic(
         backup_suffix,
         restart_command,
         health_command,
+        xray_unit: "xray",
         log_command: "",
         restart_timeout: DEFAULT_RESTART_TIMEOUT,
         health: HealthPolicy::default(),
@@ -2989,6 +3124,7 @@ fn apply_xray_atomic(
 /// 不改协议字段（复用现有字符串）。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum XrayApplyStage {
+    PortPreflight,
     Validate,
     Write,
     Backup,
@@ -3001,6 +3137,7 @@ enum XrayApplyStage {
 impl XrayApplyStage {
     fn label(self) -> &'static str {
         match self {
+            Self::PortPreflight => "端口预检 / port preflight",
             Self::Validate => "校验 / validate",
             Self::Write => "写临时配置 / write",
             Self::Backup => "备份 / backup",
@@ -3023,6 +3160,7 @@ struct PendingXrayRollback {
     has_backup: bool,
     restart_command: String,
     health_command: String,
+    xray_unit: String,
     log_command: String,
     restart_timeout: Duration,
     health: HealthPolicy,
@@ -3047,6 +3185,7 @@ impl PendingXrayRollback {
             has_backup,
             restart_command: policy.restart_command.to_string(),
             health_command: policy.health_command.to_string(),
+            xray_unit: policy.xray_unit.to_string(),
             log_command: policy.log_command.to_string(),
             restart_timeout: policy.restart_timeout,
             health: policy.health,
@@ -3067,6 +3206,7 @@ impl PendingXrayRollback {
             backup_suffix: "",
             restart_command: &self.restart_command,
             health_command: &self.health_command,
+            xray_unit: &self.xray_unit,
             log_command: &self.log_command,
             restart_timeout: self.restart_timeout,
             health: self.health,
@@ -3170,14 +3310,14 @@ fn apply_xray_attempt(
     let restarted = match restart_xray(policy.restart_command, policy.restart_timeout) {
         Ok(restarted) => restarted,
         Err(restart_err) => {
-            return XrayApplyAttempt::Rollback(PendingXrayRollback::new(
+            return XrayApplyAttempt::Rollback(Box::new(PendingXrayRollback::new(
                 path,
                 backup_path,
                 has_backup,
                 policy,
                 XrayApplyStage::Restart,
                 format!("重启 xray 失败 / restarting xray failed: {restart_err:#}"),
-            ));
+            )));
         }
     };
 
@@ -3186,7 +3326,7 @@ fn apply_xray_attempt(
         if let Err(health_err) =
             check_xray_health(&health_command(policy.health_command), policy.health)
         {
-            return XrayApplyAttempt::Rollback(PendingXrayRollback::new(
+            return XrayApplyAttempt::Rollback(Box::new(PendingXrayRollback::new(
                 path,
                 backup_path,
                 has_backup,
@@ -3195,16 +3335,18 @@ fn apply_xray_attempt(
                 format!(
                     "xray 重启后健康检查失败 / xray health check failed after restart: {health_err:#}"
                 ),
-            ));
+            )));
         }
     } else {
         // restart_command 为空：配置已经写盘，但 Agent 不会拉起 xray。这里
         // 只确认「旧进程还在运行」，绝不把它当成「新配置已重启成功」；
         // 调用方会记录 restart_pending，等重启命令可用时再真正重启。
-        if let Err(alive_err) =
-            require_process_running(&health_command(policy.health_command), policy.health)
-        {
-            return XrayApplyAttempt::Rollback(PendingXrayRollback::new(
+        if let Err(alive_err) = require_process_running(
+            &health_command(policy.health_command),
+            policy.health,
+            policy.xray_unit,
+        ) {
+            return XrayApplyAttempt::Rollback(Box::new(PendingXrayRollback::new(
                 path,
                 backup_path,
                 has_backup,
@@ -3213,7 +3355,7 @@ fn apply_xray_attempt(
                 format!(
                     "restart_command 为空，未重启 xray / restart_command is empty; xray was not restarted: {alive_err:#}"
                 ),
-            ));
+            )));
         }
         tracing::warn!(
             "restart_command 为空：配置已写入，但未重启 xray；现有进程仍健康 / restart_command is empty; config written without restarting xray and the existing process is still healthy"
@@ -3233,7 +3375,7 @@ enum XrayApplyAttempt {
         error: anyhow::Error,
     },
     /// 新配置已落盘但重启 / 健康检查失败；调用方先上报再 `rollback()`。
-    Rollback(PendingXrayRollback),
+    Rollback(Box<PendingXrayRollback>),
 }
 
 /// 同步兼容入口（既有测试与单测）：失败立即回滚，不提前上报。
@@ -3295,7 +3437,11 @@ fn rollback_xray(
         }
     } else if policy.restart_command.trim().is_empty() {
         // 没有重启命令时，至少确认旧进程还活着；这仍然不是「重启成功」。
-        match require_process_running(&health_command(policy.health_command), policy.health) {
+        match require_process_running(
+            &health_command(policy.health_command),
+            policy.health,
+            policy.xray_unit,
+        ) {
             Ok(()) => {
                 "未重启；现有进程健康检查通过 / not restarted; the existing process is healthy"
                     .to_string()
@@ -3317,52 +3463,75 @@ fn rollback_xray(
 /// 否则必须成功退出才算健康。每次命令都有独立超时，短暂启动延迟用有限次
 /// 重试吸收；总预算见 [`HealthPolicy`]。
 fn check_xray_health(command: &str, policy: HealthPolicy) -> Result<()> {
+    check_xray_health_with_mode(command, policy, HealthCheckMode::StartupGrace)
+        .map_err(|failure| failure.into_anyhow(command))
+}
+
+/// 看门狗 / 配置未变时的恢复探测：connection refused 立即失败（调用方马上
+/// 重启），timeout 等其它失败继续按 [`HealthPolicy`] 重试。
+fn check_xray_health_recovery(command: &str, policy: HealthPolicy) -> Result<()> {
+    check_xray_health_with_mode(command, policy, HealthCheckMode::Recovery)
+        .map_err(|failure| failure.into_anyhow(command))
+}
+
+fn check_xray_health_with_mode(
+    command: &str,
+    policy: HealthPolicy,
+    mode: HealthCheckMode,
+) -> Result<(), HealthCheckFailure> {
     if command.trim().is_empty() {
         tracing::warn!(
             "stats_query_command 为空，跳过 xray 健康检查 / stats_query_command is empty; skipping the xray health check"
         );
         return Ok(());
     }
-    let mut last = String::from("没有可用的输出 / no output");
+    let mut last: Option<HealthCheckFailure> = None;
     for attempt in 1..=policy.attempts {
-        match run_program_bounded(command, None, policy.command_timeout) {
-            Ok(out) if out.status.success() => return Ok(()),
-            Ok(out) => {
-                let detail = command_output(&out);
-                last = if detail.is_empty() {
-                    format!("退出码 {} / exit code {}", out.status, out.status)
-                } else {
-                    format!("退出码 {}：{detail}", out.status)
-                };
+        match probe_xray_health_once(command, policy.command_timeout) {
+            Ok(()) => return Ok(()),
+            Err(mut failure) => {
+                failure.attempts = attempt;
+                let fast_fail = mode == HealthCheckMode::Recovery
+                    && failure.kind == HealthFailureKind::ConnectionRefused;
+                last = Some(failure);
+                if fast_fail {
+                    break;
+                }
             }
-            Err(error) => last = error.to_string(),
         }
         if attempt < policy.attempts {
             std::thread::sleep(policy.interval);
         }
     }
-    anyhow::bail!(
-        "xray 健康检查失败 / xray health check failed（`{command}`，{} 次尝试 / attempts）：{last}",
-        policy.attempts
-    )
+    Err(last.unwrap_or_else(|| HealthCheckFailure {
+        kind: HealthFailureKind::Other,
+        attempts: 0,
+        detail: "没有可用的输出 / no output".to_string(),
+    }))
 }
 
 /// `restart_command` 为空时，要求旧进程确实还在运行。
 ///
-/// 有 health 命令就用它探测 API；没有则退回 `systemctl is-active xray`。
+/// 有 health 命令就用它探测 API；没有则退回 `systemctl is-active <xray_unit>`。
 /// 两者都失败时返回错误：此时不能假装「配置已生效」。
-fn require_process_running(health_command: &str, policy: HealthPolicy) -> Result<()> {
+fn require_process_running(
+    health_command: &str,
+    policy: HealthPolicy,
+    xray_unit: &str,
+) -> Result<()> {
     if !health_command.trim().is_empty() {
         return check_xray_health(health_command, policy);
     }
-    if unit_active("xray") {
+    let check = format!("systemctl is-active {xray_unit}");
+    if unit_active(xray_unit) {
         tracing::warn!(
-            "stats_query_command 为空，改用 systemctl is-active xray 确认进程在运行 / stats_query_command is empty; using systemctl is-active xray to confirm the process is running"
+            %check,
+            "stats_query_command 为空，改用 systemctl is-active 确认进程在运行 / stats_query_command is empty; using systemctl is-active to confirm the process is running"
         );
         return Ok(());
     }
     anyhow::bail!(
-        "stats_query_command 为空，且 systemctl is-active xray 显示进程未运行 / stats_query_command is empty and systemctl is-active xray reports the process is not running"
+        "stats_query_command 为空，且 `{check}` 显示进程未运行 / stats_query_command is empty and `{check}` reports the process is not running"
     )
 }
 
@@ -3392,21 +3561,24 @@ impl WatchdogCheck {
 fn xray_watchdog_check(cfg: &Config) -> WatchdogCheck {
     let health = health_command(&cfg.stats_query_command);
     let policy = HealthPolicy::from_config(cfg);
-    let probe = || -> Result<()> {
+    let xray_unit = cfg.xray_unit_name();
+    let probe = |recovery: bool| -> Result<()> {
         if health.trim().is_empty() {
-            if unit_active("xray") {
+            if unit_active(xray_unit) {
                 Ok(())
             } else {
                 anyhow::bail!(
-                    "systemctl is-active xray 显示进程未运行 / systemctl is-active xray reports the process is not running"
+                    "systemctl is-active {xray_unit} 显示进程未运行 / systemctl is-active {xray_unit} reports the process is not running"
                 )
             }
+        } else if recovery {
+            check_xray_health_recovery(&health, policy)
         } else {
             check_xray_health(&health, policy)
         }
     };
 
-    let Err(error) = probe() else {
+    let Err(error) = probe(true) else {
         return WatchdogCheck::Healthy;
     };
     if cfg.restart_command.trim().is_empty() {
@@ -3427,7 +3599,7 @@ fn xray_watchdog_check(cfg: &Config) -> WatchdogCheck {
         "xray 看门狗检测到进程不可用，正在重启 / xray watchdog found an unhealthy process; restarting"
     );
     match restart_xray(&cfg.restart_command, timeout) {
-        Ok(true) => match probe() {
+        Ok(true) => match probe(false) {
             Ok(()) => {
                 tracing::info!(
                     "xray 看门狗重启后健康检查通过 / xray is healthy after the watchdog restart"
@@ -4186,6 +4358,7 @@ fn sample_heartbeat(
     system_info: &system_info::SystemInfo,
     interfaces: Vec<NetworkInterface>,
     engines: EngineCapabilities,
+    xray_unit: &str,
 ) -> Heartbeat {
     let (load1, mem_used, mem_total) = read_load_and_mem();
     let disk = read_disk();
@@ -4222,7 +4395,7 @@ fn sample_heartbeat(
         mem_total,
         disk_used: disk.0,
         disk_total: disk.1,
-        xray_running: unit_active("xray"),
+        xray_running: unit_active(xray_unit),
         nginx_running: unit_active("nginx"),
     }
 }
@@ -4233,13 +4406,37 @@ fn sample_heartbeat(
 /// 没有区别，都是「该服务不可用」。带 2s 超时：心跳每轮都会调用，不能让
 /// systemctl 卡住整个心跳。
 fn unit_active(unit: &str) -> bool {
-    run_program_bounded(
-        &format!("systemctl is-active {unit}"),
-        None,
-        UNIT_CHECK_TIMEOUT,
-    )
-    .map(|out| out.status.success())
-    .unwrap_or(false)
+    #[cfg(test)]
+    if let Some(active) = unit_active_override(unit) {
+        return active;
+    }
+    run_program_bounded(&unit_active_command(unit), None, UNIT_CHECK_TIMEOUT)
+        .map(|out| out.status.success())
+        .unwrap_or(false)
+}
+
+/// `systemctl is-active <unit>` 的完整命令行；拆出来便于单测确认自定义 unit
+/// 名被原样传给 systemctl。
+fn unit_active_command(unit: &str) -> String {
+    format!("systemctl is-active {unit}")
+}
+
+/// 单测注入点：并行跑全量测试时真的 spawn `systemctl` 可能撞上 2s 超时，
+/// 改 PATH 还会污染同进程的其它测试。按线程注入 unit 的活跃状态，生产构建
+/// 没有这个分支。
+#[cfg(test)]
+fn unit_active_override(unit: &str) -> Option<bool> {
+    UNIT_ACTIVE_OVERRIDE.with(|cell| {
+        cell.borrow()
+            .as_ref()
+            .map(|states| states.get(unit).copied().unwrap_or(false))
+    })
+}
+
+#[cfg(test)]
+std::thread_local! {
+    static UNIT_ACTIVE_OVERRIDE: std::cell::RefCell<Option<std::collections::HashMap<String, bool>>> =
+        const { std::cell::RefCell::new(None) };
 }
 
 /// 根分区用量，返回 (已用, 总量)，单位字节。
@@ -4366,6 +4563,29 @@ mod tests {
 
     fn read(path: &Path) -> String {
         std::fs::read_to_string(path).unwrap()
+    }
+
+    /// 临时拿一个当前空闲的 TCP 端口（给 xray 入站预检用）。测试不能再写死
+    /// 443 / 8443：低端口可能被系统占用或非 root 无法绑定，而且真被占用时
+    /// 新的端口预检会（正确地）直接失败。
+    fn free_tcp_port() -> u16 {
+        let listener = std::net::TcpListener::bind(("0.0.0.0", 0)).unwrap();
+        let port = listener.local_addr().unwrap().port();
+        drop(listener);
+        port
+    }
+
+    /// 占住一个 UDP 端口、同时保证同端口 TCP 空闲（UDP 预检测试用）。
+    fn occupied_udp_port() -> (u16, std::net::UdpSocket) {
+        for _ in 0..64 {
+            let tcp = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
+            let port = tcp.local_addr().unwrap().port();
+            drop(tcp);
+            if let Ok(socket) = std::net::UdpSocket::bind(("127.0.0.1", port)) {
+                return (port, socket);
+            }
+        }
+        panic!("找不到 UDP 可占用而 TCP 空闲的测试端口");
     }
 
     /// 协议 35 起才等 `TrafficAck`；旧主控（34 及更早）必须回退到发送成功即
@@ -4626,6 +4846,7 @@ mod tests {
             &system_info::SystemInfo::default(),
             Vec::new(),
             caps(Path::new(realm::DEFAULT_BIN), None, false),
+            "xray",
         );
         assert_eq!(hb.net_rx_bytes, Some(7_654_321));
         assert_eq!(hb.net_tx_bytes, Some(1_234_567));
@@ -4675,6 +4896,7 @@ mod tests {
                 addresses: vec!["10.0.0.2".into()],
             }],
             caps(Path::new(realm::DEFAULT_BIN), None, false),
+            "xray",
         );
         assert_eq!(hb.arch, std::env::consts::ARCH);
         assert!(!hb.arch.is_empty(), "主控靠心跳里的 arch 选升级产物");
@@ -4718,6 +4940,7 @@ mod tests {
             &system_info,
             Vec::new(),
             caps(Path::new(realm::DEFAULT_BIN), None, false),
+            "xray",
         );
         assert_eq!(hb.cpu_percent, Some(37.5));
         assert_eq!(hb.conn_count, Some(0), "0 条连接是真实读数，不是未知");
@@ -4729,6 +4952,7 @@ mod tests {
             &system_info::SystemInfo::default(),
             Vec::new(),
             caps(Path::new(realm::DEFAULT_BIN), None, false),
+            "xray",
         );
         assert_eq!(missing.latency_ms, None, "探测失败必须上报 null");
         assert_eq!(missing.os_name, None, "读不到 os-release 时必须上报 null");
@@ -4750,6 +4974,7 @@ mod tests {
             &system_info,
             Vec::new(),
             caps(&bin, None, false),
+            "xray",
         );
         assert_eq!(
             absent.realm_available,
@@ -4769,6 +4994,7 @@ mod tests {
             &system_info,
             Vec::new(),
             caps(&bin, Some(true), true),
+            "xray",
         );
         assert_eq!(installed.realm_available, Some(true));
         assert_eq!(
@@ -4784,6 +5010,7 @@ mod tests {
             &system_info,
             Vec::new(),
             caps(&bin, None, false),
+            "xray",
         );
         assert_eq!(
             removed.realm_available,
@@ -4872,6 +5099,7 @@ mod tests {
             &system_info::SystemInfo::default(),
             Vec::new(),
             caps(&script, engines.realm_transport().await, false),
+            "xray",
         );
         assert_eq!(hb.realm_transport, Some(false));
         assert_eq!(hb.realm_available, Some(true));
@@ -5489,10 +5717,11 @@ mod tests {
                         if results.len() == 1 {
                             // 第二次应用前把计数器从 1500/700 推到 1800/900。
                             std::fs::write(&stats_for_server, &second_stats).unwrap();
+                            let xray_port = free_tcp_port();
                             ws.send(Message::Text(
                                 serde_json::to_string(&desired(
                                     2,
-                                    serde_json::json!({"inbounds": [{"port": 443}]}),
+                                    serde_json::json!({"inbounds": [{"port": xray_port}]}),
                                 ))
                                 .unwrap(),
                             ))
@@ -5671,9 +5900,10 @@ mod tests {
             ws.send(Message::Text(serde_json::to_string(&ack).unwrap()))
                 .await
                 .unwrap();
+            let xray_port = free_tcp_port();
             let desired = MasterMessage::Desired(DesiredState {
                 version: 1,
-                xray: serde_json::json!({"inbounds": [{"port": 443}]}),
+                xray: serde_json::json!({"inbounds": [{"port": xray_port}]}),
                 files: Vec::new(),
                 agent_upgrade: None,
                 forwards: Vec::new(),
@@ -6156,7 +6386,8 @@ mod tests {
             "撤销清理后配置必须不存在，systemd 拉起 xray 也没有可用配置"
         );
 
-        let first = desired_with_xray(1, serde_json::json!({"inbounds": [{"port": 443}]}));
+        let first_port = free_tcp_port();
+        let first = desired_with_xray(1, serde_json::json!({"inbounds": [{"port": first_port}]}));
         let mut engines = test_engines(dir.path());
         let local = LocalState::load(&cfg);
         assert!(
@@ -6182,7 +6413,8 @@ mod tests {
         );
 
         // 再次应用新版本：备份机制照常工作，说明清理没有破坏后续收敛。
-        let second = desired_with_xray(2, serde_json::json!({"inbounds": [{"port": 8443}]}));
+        let second_port = free_tcp_port();
+        let second = desired_with_xray(2, serde_json::json!({"inbounds": [{"port": second_port}]}));
         let outcome = apply_state(&second, &cfg, &mut engines, &local, false).await;
         assert!(outcome.result.ok, "{:?}", outcome.result.error);
         assert_eq!(
@@ -6371,9 +6603,10 @@ mod tests {
             dir.path().display()
         );
         let cfg: Config = toml::from_str(&toml).unwrap();
+        let xray_port = free_tcp_port();
         let state = DesiredState {
             version: 7,
-            xray: serde_json::json!({"inbounds": [{"port": 443}]}),
+            xray: serde_json::json!({"inbounds": [{"port": xray_port}]}),
             files: vec![pierwave_proto::ManagedFile {
                 path: cert.display().to_string(),
                 content: "CERT-A".into(),
@@ -6424,8 +6657,9 @@ mod tests {
         assert_eq!(restarts(), 2, "受管文件变化必须 restart");
 
         // 同一版本的 xray 配置变化：同样必须重启。
+        let changed_port = free_tcp_port();
         let changed = DesiredState {
-            xray: serde_json::json!({"inbounds": [{"port": 8443}]}),
+            xray: serde_json::json!({"inbounds": [{"port": changed_port}]}),
             ..state.clone()
         };
         let mut engines = test_engines(dir.path());
@@ -6582,7 +6816,8 @@ mod tests {
             dir.path().display(),
         );
         let cfg: Config = toml::from_str(&toml).unwrap();
-        let state = desired_with_xray(3, serde_json::json!({"inbounds": [{"port": 443}]}));
+        let xray_port = free_tcp_port();
+        let state = desired_with_xray(3, serde_json::json!({"inbounds": [{"port": xray_port}]}));
         let local = test_local(dir.path());
         let mut engines = test_engines(dir.path());
 
@@ -6655,7 +6890,8 @@ mod tests {
             dir.path().display(),
         );
         let cfg: Config = toml::from_str(&toml).unwrap();
-        let state = desired_with_xray(3, serde_json::json!({"inbounds": [{"port": 443}]}));
+        let xray_port = free_tcp_port();
+        let state = desired_with_xray(3, serde_json::json!({"inbounds": [{"port": xray_port}]}));
         let local = test_local(dir.path());
         let mut engines = test_engines(dir.path());
 
@@ -6774,7 +7010,8 @@ mod tests {
             dir.path().display(),
         );
         let cfg: Config = toml::from_str(&toml).unwrap();
-        let state = desired_with_xray(3, serde_json::json!({"inbounds": [{"port": 443}]}));
+        let xray_port = free_tcp_port();
+        let state = desired_with_xray(3, serde_json::json!({"inbounds": [{"port": xray_port}]}));
         let local = test_local(dir.path());
         let mut engines = test_engines(dir.path());
         let restart_count = |path: &Path| {
@@ -6915,7 +7152,8 @@ mod tests {
             dir.path().display(),
         );
         let cfg: Config = toml::from_str(&toml).unwrap();
-        let state = desired_with_xray(5, serde_json::json!({"inbounds": [{"port": 443}]}));
+        let xray_port = free_tcp_port();
+        let state = desired_with_xray(5, serde_json::json!({"inbounds": [{"port": xray_port}]}));
         let local = test_local(dir.path());
         let mut engines = test_engines(dir.path());
 
@@ -7028,6 +7266,389 @@ mod tests {
         assert!(final_error.contains("已恢复上一版配置"), "{final_error}");
         assert_eq!(read(&xray_path), "old-config");
         assert_eq!(local.applied_version(), 0);
+    }
+
+    /// 第九轮：新节点端口被外部占用 → 写配置 / 重启 xray 之前就失败。
+    /// 不写新配置、不重启、不回滚，旧节点（旧端口监听）继续可用；错误带
+    /// 稳定 `port_preflight` 标记、端口与 `address in use`，并走现有早期
+    /// ApplyResult（主控据此判定确定性失败、不自动重试）。
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn occupied_new_port_fails_preflight_without_restart_or_rollback() {
+        let dir = TempDir::new();
+        let counter = dir.path().join("restarts");
+        let restart = dir.path().join("restart.sh");
+        write_exec_script(
+            &restart,
+            &format!("#!/bin/sh\necho x >> \"{}\"\nexit 0\n", counter.display()),
+        );
+        let xray_path = dir.path().join("config.json");
+        let old_port = free_tcp_port();
+        let old_text = serde_json::to_string_pretty(&serde_json::json!({
+            "inbounds": [
+                {"listen": "127.0.0.1", "port": old_port, "protocol": "vless", "settings": {}}
+            ]
+        }))
+        .unwrap();
+        std::fs::write(&xray_path, &old_text).unwrap();
+        // 旧节点仍在监听；新端口被外部进程占住。
+        let old_listener = std::net::TcpListener::bind(("127.0.0.1", old_port)).unwrap();
+        let occupied = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let occupied_port = occupied.local_addr().unwrap().port();
+
+        let toml = format!(
+            "master_url = \"http://127.0.0.1:8787\"\n\
+             token = \"t\"\n\
+             xray_config_path = \"{}\"\n\
+             xray_test_command = \"true\"\n\
+             restart_command = \"{}\"\n\
+             stats_query_command = \"true\"\n\
+             state_dir = \"{}\"\n",
+            xray_path.display(),
+            restart.display(),
+            dir.path().display(),
+        );
+        let cfg: Config = toml::from_str(&toml).unwrap();
+        let state = desired_with_xray(
+            3,
+            serde_json::json!({"inbounds": [
+                {"listen": "127.0.0.1", "port": old_port, "protocol": "vless", "settings": {}},
+                {"listen": "127.0.0.1", "port": occupied_port, "protocol": "vless", "settings": {}}
+            ]}),
+        );
+        let local = test_local(dir.path());
+        let mut engines = test_engines(dir.path());
+        let mut early = Vec::new();
+        let mut inspect = |result: ApplyResult| early.push(result);
+        let outcome = apply_state_with_reporter(
+            &state,
+            &cfg,
+            &mut engines,
+            &local,
+            false,
+            &mut EarlyApplyReporter::Callback(&mut inspect),
+        )
+        .await;
+
+        assert!(!outcome.result.ok, "端口被占用必须失败");
+        assert_eq!(early.len(), 1, "端口预检失败只应早报一次：{early:?}");
+        let early_error = early[0].error.as_deref().expect("早期失败必须带 error");
+        assert!(
+            early_error.starts_with("[agent.apply.early]"),
+            "{early_error}"
+        );
+        assert!(
+            early_error.contains("阶段 / stage: 端口预检 / port preflight"),
+            "{early_error}"
+        );
+        assert!(
+            early_error.contains("[agent.apply.port_preflight]"),
+            "{early_error}"
+        );
+        assert!(
+            early_error.contains(&occupied_port.to_string()),
+            "{early_error}"
+        );
+        assert!(early_error.contains("address in use"), "{early_error}");
+
+        let final_error = outcome
+            .result
+            .error
+            .as_deref()
+            .expect("最终失败必须带 error");
+        assert!(final_error.contains("port_preflight"), "{final_error}");
+        assert!(
+            final_error.contains(&occupied_port.to_string()),
+            "{final_error}"
+        );
+        assert!(final_error.contains("address in use"), "{final_error}");
+        assert!(
+            !final_error.contains("已恢复上一版配置"),
+            "端口预检失败没有改配置，不能触发回滚：{final_error}"
+        );
+        assert_eq!(read(&xray_path), old_text, "预检失败不能写线上配置");
+        assert_eq!(
+            std::fs::read_to_string(&counter)
+                .unwrap_or_default()
+                .lines()
+                .count(),
+            0,
+            "预检失败不能重启 xray"
+        );
+        assert!(
+            !xray_staging_path(&xray_path).exists(),
+            "预检失败不能写临时配置"
+        );
+        assert!(
+            !with_suffix(&xray_path, ".bak").exists(),
+            "预检失败不能产生备份"
+        );
+        assert_eq!(local.applied_version(), 0);
+        // 旧节点仍在监听，旧配置没有被换掉。
+        std::net::TcpStream::connect(("127.0.0.1", old_port)).expect("旧节点必须持续可用");
+        drop(old_listener);
+        drop(occupied);
+    }
+
+    /// 第九轮：旧配置里已在监听的同端口（含 listen 从 127.0.0.1 改成
+    /// 0.0.0.0、以及 API 10085）必须跳过，不能把运行中的 xray 误报成冲突。
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn same_port_used_by_current_xray_is_not_a_preflight_conflict() {
+        let dir = TempDir::new();
+        let counter = dir.path().join("restarts");
+        let restart = dir.path().join("restart.sh");
+        write_exec_script(
+            &restart,
+            &format!("#!/bin/sh\necho x >> \"{}\"\nexit 0\n", counter.display()),
+        );
+        let xray_path = dir.path().join("config.json");
+        let port = free_tcp_port();
+        let old_config = serde_json::json!({"inbounds": [
+            {"listen": "127.0.0.1", "port": port, "protocol": "vless", "settings": {}},
+            {
+                "tag": "api", "listen": "127.0.0.1", "port": 10085,
+                "protocol": "dokodemo-door", "settings": {"network": "tcp"}
+            }
+        ]});
+        std::fs::write(&xray_path, serde_json::to_string(&old_config).unwrap()).unwrap();
+        // 模拟当前 xray 还占着这个端口。
+        let current = std::net::TcpListener::bind(("127.0.0.1", port)).unwrap();
+        let toml = format!(
+            "master_url = \"http://127.0.0.1:8787\"\n\
+             token = \"t\"\n\
+             xray_config_path = \"{}\"\n\
+             xray_test_command = \"true\"\n\
+             restart_command = \"{}\"\n\
+             stats_query_command = \"true\"\n\
+             state_dir = \"{}\"\n",
+            xray_path.display(),
+            restart.display(),
+            dir.path().display(),
+        );
+        let cfg: Config = toml::from_str(&toml).unwrap();
+        let state = desired_with_xray(
+            4,
+            serde_json::json!({"inbounds": [
+                {"listen": "0.0.0.0", "port": port, "protocol": "vless", "settings": {}},
+                {
+                    "tag": "api", "listen": "127.0.0.1", "port": 10085,
+                    "protocol": "dokodemo-door", "settings": {"network": "tcp"}
+                }
+            ]}),
+        );
+        let local = test_local(dir.path());
+        let mut engines = test_engines(dir.path());
+        let outcome = apply_state(&state, &cfg, &mut engines, &local, false).await;
+
+        assert!(outcome.result.ok, "{:?}", outcome.result.error);
+        assert_eq!(
+            std::fs::read_to_string(&counter)
+                .unwrap_or_default()
+                .lines()
+                .count(),
+            1,
+            "同端口已由当前 xray 使用，不是端口冲突，应正常应用并重启"
+        );
+        assert_eq!(local.applied_version(), 4);
+        drop(current);
+    }
+
+    /// 第九轮：新端口空闲时预检通过并立即释放探测绑定；应用成功，之后同地址
+    /// 仍可重新绑定（证明预检没有把 socket 留到 xray 启动时）。
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn free_new_port_passes_preflight_and_probe_binding_is_released() {
+        let dir = TempDir::new();
+        let counter = dir.path().join("restarts");
+        let restart = dir.path().join("restart.sh");
+        write_exec_script(
+            &restart,
+            &format!("#!/bin/sh\necho x >> \"{}\"\nexit 0\n", counter.display()),
+        );
+        let xray_path = dir.path().join("config.json");
+        let old_port = free_tcp_port();
+        let new_port = loop {
+            let port = free_tcp_port();
+            if port != old_port {
+                break port;
+            }
+        };
+        std::fs::write(
+            &xray_path,
+            serde_json::to_string(&serde_json::json!({"inbounds": [
+                {"listen": "127.0.0.1", "port": old_port, "protocol": "vless", "settings": {}}
+            ]}))
+            .unwrap(),
+        )
+        .unwrap();
+        let toml = format!(
+            "master_url = \"http://127.0.0.1:8787\"\n\
+             token = \"t\"\n\
+             xray_config_path = \"{}\"\n\
+             xray_test_command = \"true\"\n\
+             restart_command = \"{}\"\n\
+             stats_query_command = \"true\"\n\
+             state_dir = \"{}\"\n",
+            xray_path.display(),
+            restart.display(),
+            dir.path().display(),
+        );
+        let cfg: Config = toml::from_str(&toml).unwrap();
+        let state = desired_with_xray(
+            5,
+            serde_json::json!({"inbounds": [
+                {"listen": "127.0.0.1", "port": old_port, "protocol": "vless", "settings": {}},
+                {"listen": "127.0.0.1", "port": new_port, "protocol": "vless", "settings": {}}
+            ]}),
+        );
+        let local = test_local(dir.path());
+        let mut engines = test_engines(dir.path());
+        let outcome = apply_state(&state, &cfg, &mut engines, &local, false).await;
+
+        assert!(outcome.result.ok, "{:?}", outcome.result.error);
+        assert_eq!(local.applied_version(), 5);
+        assert_eq!(
+            std::fs::read_to_string(&counter)
+                .unwrap_or_default()
+                .lines()
+                .count(),
+            1
+        );
+        let rebound = std::net::TcpListener::bind(("127.0.0.1", new_port))
+            .expect("预检绑定必须立即释放，端口应可再次绑定");
+        drop(rebound);
+    }
+
+    /// 第九轮：UDP 入站（`settings.network` 含 udp）的端口被占也要在写入 /
+    /// 重启前失败；错误要带端口、udp 与 `address in use`。
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn occupied_udp_inbound_port_fails_preflight_before_restart() {
+        let dir = TempDir::new();
+        let counter = dir.path().join("restarts");
+        let restart = dir.path().join("restart.sh");
+        write_exec_script(
+            &restart,
+            &format!("#!/bin/sh\necho x >> \"{}\"\nexit 0\n", counter.display()),
+        );
+        let xray_path = dir.path().join("config.json");
+        let old_port = free_tcp_port();
+        let old_text = serde_json::to_string(&serde_json::json!({"inbounds": [
+            {"listen": "127.0.0.1", "port": old_port, "protocol": "vless", "settings": {}}
+        ]}))
+        .unwrap();
+        std::fs::write(&xray_path, &old_text).unwrap();
+        let (udp_port, _udp_socket) = occupied_udp_port();
+        let toml = format!(
+            "master_url = \"http://127.0.0.1:8787\"\n\
+             token = \"t\"\n\
+             xray_config_path = \"{}\"\n\
+             xray_test_command = \"true\"\n\
+             restart_command = \"{}\"\n\
+             stats_query_command = \"true\"\n\
+             state_dir = \"{}\"\n",
+            xray_path.display(),
+            restart.display(),
+            dir.path().display(),
+        );
+        let cfg: Config = toml::from_str(&toml).unwrap();
+        let state = desired_with_xray(
+            6,
+            serde_json::json!({"inbounds": [
+                {"listen": "127.0.0.1", "port": old_port, "protocol": "vless", "settings": {}},
+                {
+                    "listen": "127.0.0.1", "port": udp_port, "protocol": "shadowsocks",
+                    "settings": {"network": "tcp,udp"}
+                }
+            ]}),
+        );
+        let local = test_local(dir.path());
+        let mut engines = test_engines(dir.path());
+        let outcome = apply_state(&state, &cfg, &mut engines, &local, false).await;
+
+        assert!(!outcome.result.ok);
+        let error = outcome.result.error.as_deref().expect("必须带 error");
+        assert!(error.contains("port_preflight"), "{error}");
+        assert!(error.contains(&udp_port.to_string()), "{error}");
+        assert!(error.contains("address in use"), "{error}");
+        assert!(error.contains("udp"), "{error}");
+        assert_eq!(read(&xray_path), old_text, "UDP 预检失败不能写配置");
+        assert_eq!(
+            std::fs::read_to_string(&counter)
+                .unwrap_or_default()
+                .lines()
+                .count(),
+            0,
+            "UDP 预检失败不能重启 xray"
+        );
+        assert_eq!(local.applied_version(), 0);
+    }
+
+    /// 第九轮：API 入站端口（与业务节点一样参与预检）被占时提前失败，
+    /// 不写配置、不重启；错误含端口与 `address in use`。
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn occupied_api_inbound_port_fails_preflight_before_restart() {
+        let dir = TempDir::new();
+        let counter = dir.path().join("restarts");
+        let restart = dir.path().join("restart.sh");
+        write_exec_script(
+            &restart,
+            &format!("#!/bin/sh\necho x >> \"{}\"\nexit 0\n", counter.display()),
+        );
+        let xray_path = dir.path().join("config.json");
+        let old_port = free_tcp_port();
+        let old_text = serde_json::to_string(&serde_json::json!({"inbounds": [
+            {"listen": "127.0.0.1", "port": old_port, "protocol": "vless", "settings": {}}
+        ]}))
+        .unwrap();
+        std::fs::write(&xray_path, &old_text).unwrap();
+        let occupied = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let api_port = occupied.local_addr().unwrap().port();
+        let toml = format!(
+            "master_url = \"http://127.0.0.1:8787\"\n\
+             token = \"t\"\n\
+             xray_config_path = \"{}\"\n\
+             xray_test_command = \"true\"\n\
+             restart_command = \"{}\"\n\
+             stats_query_command = \"true\"\n\
+             state_dir = \"{}\"\n",
+            xray_path.display(),
+            restart.display(),
+            dir.path().display(),
+        );
+        let cfg: Config = toml::from_str(&toml).unwrap();
+        let state = desired_with_xray(
+            7,
+            serde_json::json!({"inbounds": [
+                {"listen": "127.0.0.1", "port": old_port, "protocol": "vless", "settings": {}},
+                {
+                    "tag": "api", "listen": "127.0.0.1", "port": api_port,
+                    "protocol": "dokodemo-door", "settings": {"network": "tcp"}
+                }
+            ]}),
+        );
+        let local = test_local(dir.path());
+        let mut engines = test_engines(dir.path());
+        let outcome = apply_state(&state, &cfg, &mut engines, &local, false).await;
+
+        assert!(!outcome.result.ok);
+        let error = outcome.result.error.as_deref().expect("必须带 error");
+        assert!(error.contains("port_preflight"), "{error}");
+        assert!(error.contains(&api_port.to_string()), "{error}");
+        assert!(error.contains("address in use"), "{error}");
+        assert_eq!(read(&xray_path), old_text, "API 预检失败不能写配置");
+        assert_eq!(
+            std::fs::read_to_string(&counter)
+                .unwrap_or_default()
+                .lines()
+                .count(),
+            0,
+            "API 预检失败不能重启 xray"
+        );
+        assert_eq!(local.applied_version(), 0);
+        drop(occupied);
     }
 
     /// 第八轮：成功路径只报一次 `ok = true`（error=null），绝不产生早期失败；
@@ -7278,7 +7899,8 @@ mod tests {
                 state_dir.join("no-such-nft"),
                 state_dir,
                 "127.0.0.1",
-            ),
+            )
+            .with_conntrack_bin(state_dir.join("no-such-conntrack")),
             tunnel: tunnel::TunnelSupervisor::new(),
         }
     }
@@ -7779,6 +8401,191 @@ mod tests {
         std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o755)).unwrap();
     }
 
+    /// 在本线程注入 `unit_active` 的返回值；离开作用域（包括 panic 展开）时
+    /// 自动清空，避免影响同一线程后面的测试。
+    struct UnitStateGuard;
+
+    impl Drop for UnitStateGuard {
+        fn drop(&mut self) {
+            super::UNIT_ACTIVE_OVERRIDE.with(|cell| *cell.borrow_mut() = None);
+        }
+    }
+
+    fn with_unit_states<T>(states: &[(&str, bool)], f: impl FnOnce() -> T) -> T {
+        super::UNIT_ACTIVE_OVERRIDE.with(|cell| {
+            *cell.borrow_mut() = Some(
+                states
+                    .iter()
+                    .map(|(unit, active)| ((*unit).to_string(), *active))
+                    .collect(),
+            );
+        });
+        let _guard = UnitStateGuard;
+        f()
+    }
+
+    /// 心跳的 `xray_running` 必须跟随配置的 `xray_unit`：默认 `xray`、自定义
+    /// unit，以及空值回落 `xray`；不能只看默认 unit 的状态。
+    #[test]
+    fn heartbeat_xray_running_follows_configured_unit() {
+        let system_info = system_info::SystemInfo::default();
+        let cfg = |extra: &str| -> Config {
+            toml::from_str(&format!(
+                "master_url = \"http://127.0.0.1:8787\"\ntoken = \"t\"\n{extra}"
+            ))
+            .unwrap()
+        };
+        let heartbeat = |cfg: &Config| {
+            sample_heartbeat(
+                sample(1, 0, None),
+                Vec::new(),
+                &system_info,
+                Vec::new(),
+                caps(Path::new(realm::DEFAULT_BIN), None, false),
+                cfg.xray_unit_name(),
+            )
+        };
+        let default_cfg = cfg("");
+        let custom_cfg = cfg("xray_unit = \"xray@node\"\n");
+        let empty_cfg = cfg("xray_unit = \"\"\n");
+
+        with_unit_states(&[("xray", true), ("xray@node", false)], || {
+            assert!(
+                heartbeat(&default_cfg).xray_running,
+                "默认 xray unit active 时心跳必须上报 true"
+            );
+            assert!(
+                !heartbeat(&custom_cfg).xray_running,
+                "只看默认 xray active 时，自定义 unit 的心跳必须是 false"
+            );
+            assert!(
+                heartbeat(&empty_cfg).xray_running,
+                "xray_unit 为空必须回落默认 xray"
+            );
+        });
+        with_unit_states(&[("xray", false), ("xray@node", true)], || {
+            assert!(
+                !heartbeat(&default_cfg).xray_running,
+                "默认 xray unit inactive 时心跳必须上报 false"
+            );
+            assert!(
+                heartbeat(&custom_cfg).xray_running,
+                "自定义 unit active 时 xray_running 必须是 true"
+            );
+            assert!(
+                !heartbeat(&empty_cfg).xray_running,
+                "xray_unit 为空时仍应按 xray 的状态上报"
+            );
+        });
+        assert_eq!(
+            unit_active_command("xray@node"),
+            "systemctl is-active xray@node",
+            "自定义 unit 名必须原样传给 systemctl"
+        );
+    }
+
+    /// `restart_command` 为空时的进程检查必须检查配置的 xray unit，
+    /// 不能写死默认 `xray`。
+    #[test]
+    fn require_process_running_uses_configured_xray_unit() {
+        let policy = HealthPolicy::default();
+        with_unit_states(&[("xray@node", true)], || {
+            assert!(
+                require_process_running("", policy, "xray@node").is_ok(),
+                "自定义 unit active 时必须判定旧进程仍在运行"
+            );
+        });
+        with_unit_states(&[("xray", true)], || {
+            let error = require_process_running("", policy, "xray@node").unwrap_err();
+            let message = format!("{error:#}");
+            assert!(
+                message.contains("systemctl is-active xray@node"),
+                "失败信息必须指出检查的是自定义 unit：{message}"
+            );
+            assert!(
+                require_process_running("", policy, "xray").is_ok(),
+                "默认 unit 行为不变"
+            );
+        });
+        let empty_cfg: Config = toml::from_str(
+            "master_url = \"http://127.0.0.1:8787\"\ntoken = \"t\"\nxray_unit = \"\"\n",
+        )
+        .unwrap();
+        with_unit_states(&[("xray", true)], || {
+            assert!(
+                require_process_running("", policy, empty_cfg.xray_unit_name()).is_ok(),
+                "空 xray_unit 必须回落默认 xray"
+            );
+        });
+    }
+
+    /// 看门狗在 `stats_query_command` 为空时用配置的 xray unit 做健康回退：
+    /// 默认 unit active 不能算自定义 unit 健康，必须按自定义 unit 的状态判断。
+    #[cfg(unix)]
+    #[test]
+    fn watchdog_health_fallback_uses_configured_xray_unit() {
+        let dir = TempDir::new();
+        let counter = dir.path().join("watchdog-restarts");
+        let restart = dir.path().join("restart.sh");
+        write_exec_script(
+            &restart,
+            &format!("#!/bin/sh\necho x >> \"{}\"\nexit 0\n", counter.display()),
+        );
+        let cfg = |unit_line: &str| -> Config {
+            let toml = format!(
+                "master_url = \"http://127.0.0.1:8787\"\n\
+                 token = \"t\"\n\
+                 state_dir = \"{}\"\n\
+                 restart_command = \"{}\"\n\
+                 stats_query_command = \"\"\n\
+                 health_check_attempts = 1\n\
+                 health_check_interval_ms = 0\n\
+                 health_check_timeout_ms = 100\n\
+                 {unit_line}",
+                dir.path().display(),
+                restart.display()
+            );
+            toml::from_str(&toml).unwrap()
+        };
+        let restarts = || {
+            std::fs::read_to_string(&counter)
+                .unwrap_or_default()
+                .lines()
+                .count()
+        };
+
+        let custom = cfg("xray_unit = \"xray@node\"\n");
+        with_unit_states(&[("xray@node", true)], || {
+            assert_eq!(xray_watchdog_check(&custom), WatchdogCheck::Healthy);
+        });
+        assert_eq!(restarts(), 0, "自定义 unit 健康时看门狗不能重启");
+
+        with_unit_states(&[("xray", true)], || {
+            assert_eq!(
+                xray_watchdog_check(&custom),
+                WatchdogCheck::RestartAttempted { recovered: false },
+                "默认 unit active 不能算自定义 unit 健康，必须尝试重启"
+            );
+        });
+        assert_eq!(restarts(), 1);
+
+        let default = cfg("");
+        let empty = cfg("xray_unit = \"\"\n");
+        with_unit_states(&[("xray", true)], || {
+            assert_eq!(
+                xray_watchdog_check(&default),
+                WatchdogCheck::Healthy,
+                "默认配置仍按 xray unit 判断"
+            );
+            assert_eq!(
+                xray_watchdog_check(&empty),
+                WatchdogCheck::Healthy,
+                "空 xray_unit 必须回落默认 xray"
+            );
+        });
+        assert_eq!(restarts(), 1);
+    }
+
     /// 接线测试：期望态里的 forwards 要经 apply_state 落到 supervisor，
     /// 空列表要停掉监听，心跳从状态句柄读到同一份结果。
     #[tokio::test]
@@ -7840,6 +8647,7 @@ mod tests {
             &system_info::SystemInfo::default(),
             Vec::new(),
             caps(Path::new(realm::DEFAULT_BIN), None, false),
+            "xray",
         );
         assert_eq!(hb.forwards, status, "心跳必须带上 supervisor 的监听状态");
 
@@ -8720,7 +9528,8 @@ mod tests {
             dir.path().display(),
         );
         let cfg: Config = toml::from_str(&toml).unwrap();
-        let state = desired_with_xray(7, serde_json::json!({"inbounds": [{"port": 443}]}));
+        let xray_port = free_tcp_port();
+        let state = desired_with_xray(7, serde_json::json!({"inbounds": [{"port": xray_port}]}));
         let restarts = || {
             std::fs::read_to_string(&counter)
                 .unwrap_or_default()
@@ -9206,6 +10015,7 @@ mod tests {
             backup_suffix: ".bak",
             restart_command: "sleep 30",
             health_command: "true",
+            xray_unit: "xray",
             log_command: "",
             restart_timeout: Duration::from_millis(100),
             health: HealthPolicy {
@@ -9239,6 +10049,7 @@ mod tests {
             backup_suffix: ".bak",
             restart_command: "true",
             health_command: "sleep 30",
+            xray_unit: "xray",
             log_command: "",
             restart_timeout: Duration::from_millis(100),
             health: HealthPolicy {
@@ -9305,6 +10116,192 @@ mod tests {
             HealthPolicy::from_config(&zero).command_timeout,
             Duration::from_secs(2)
         );
+    }
+
+    /// 健康失败分类必须稳定：只有明确的 connection refused 算快速路径，
+    /// 其它文本（包括 timeout）不能被误分。
+    #[test]
+    fn health_failure_classification_is_stable() {
+        assert_eq!(
+            classify_health_failure(
+                "rpc error: dial tcp 127.0.0.1:10085: connect: connection refused"
+            ),
+            HealthFailureKind::ConnectionRefused
+        );
+        assert_eq!(
+            classify_health_failure("Connection refused (os error 111)"),
+            HealthFailureKind::ConnectionRefused
+        );
+        assert_eq!(
+            classify_health_failure("i/o timeout"),
+            HealthFailureKind::Other
+        );
+        assert_eq!(classify_health_failure(""), HealthFailureKind::Other);
+    }
+
+    /// 恢复探测（看门狗 / 配置未变）遇到 connection refused 时只能尝试一次，
+    /// 不能等满 attempts × interval；否则进程已停的节点恢复很慢。
+    #[cfg(unix)]
+    #[test]
+    fn recovery_health_check_fast_fails_on_connection_refused() {
+        let dir = TempDir::new();
+        let log = dir.path().join("health.calls");
+        let health = dir.path().join("health.sh");
+        write_exec_script(
+            &health,
+            &format!(
+                "#!/bin/sh\necho h >> \"{}\"\nprintf 'rpc error: dial tcp 127.0.0.1:10085: connect: connection refused\\n' >&2\nexit 1\n",
+                log.display()
+            ),
+        );
+        let policy = HealthPolicy {
+            attempts: 5,
+            interval: Duration::from_secs(1),
+            command_timeout: Duration::from_secs(5),
+        };
+        let failure = check_xray_health_with_mode(
+            health.to_str().unwrap(),
+            policy,
+            HealthCheckMode::Recovery,
+        )
+        .unwrap_err();
+        assert_eq!(failure.kind, HealthFailureKind::ConnectionRefused);
+        assert_eq!(failure.attempts, 1, "connection refused 必须立即失败");
+        assert_eq!(
+            std::fs::read_to_string(&log)
+                .unwrap_or_default()
+                .lines()
+                .count(),
+            1,
+            "不能等待后续重试"
+        );
+        let message = failure.into_anyhow(health.to_str().unwrap()).to_string();
+        assert!(message.contains("connection refused"), "{message}");
+    }
+
+    /// apply 刚重启后的启动宽限不能回归：connection refused 仍要按 attempts
+    /// 重试，避免刚启动还没监听 API 的 xray 被误判。
+    #[cfg(unix)]
+    #[test]
+    fn startup_grace_health_check_still_retries_connection_refused() {
+        let dir = TempDir::new();
+        let log = dir.path().join("health.calls");
+        let health = dir.path().join("health.sh");
+        write_exec_script(
+            &health,
+            &format!(
+                "#!/bin/sh\necho h >> \"{}\"\nprintf 'rpc error: dial tcp 127.0.0.1:10085: connect: connection refused\\n' >&2\nexit 1\n",
+                log.display()
+            ),
+        );
+        let policy = HealthPolicy {
+            attempts: 3,
+            interval: Duration::from_millis(1),
+            command_timeout: Duration::from_secs(5),
+        };
+        let failure = check_xray_health_with_mode(
+            health.to_str().unwrap(),
+            policy,
+            HealthCheckMode::StartupGrace,
+        )
+        .unwrap_err();
+        assert_eq!(failure.kind, HealthFailureKind::ConnectionRefused);
+        assert_eq!(failure.attempts, 3, "启动宽限必须用满 attempts");
+        assert_eq!(
+            std::fs::read_to_string(&log)
+                .unwrap_or_default()
+                .lines()
+                .count(),
+            3
+        );
+    }
+
+    /// timeout 不参与 refused 快速路径，即使在看门狗/恢复模式下也要按
+    /// attempts 重试。
+    #[cfg(unix)]
+    #[test]
+    fn recovery_health_check_still_retries_timeout() {
+        let policy = HealthPolicy {
+            attempts: 3,
+            interval: Duration::from_millis(1),
+            command_timeout: Duration::from_millis(500),
+        };
+        let started = Instant::now();
+        let failure =
+            check_xray_health_with_mode("sleep 30", policy, HealthCheckMode::Recovery).unwrap_err();
+        assert_eq!(failure.kind, HealthFailureKind::Timeout);
+        assert_eq!(failure.attempts, 3, "timeout 必须仍按 attempts 重试");
+        assert!(failure.detail.contains("超时"), "{}", failure.detail);
+        assert!(
+            started.elapsed() < Duration::from_secs(10),
+            "超时后必须杀掉探针子进程"
+        );
+    }
+
+    /// 看门狗发现 connection refused（xray 已停）时只探一次就重启；重启后的
+    /// 健康检查仍走启动宽限并能通过。
+    #[cfg(unix)]
+    #[test]
+    fn watchdog_restarts_quickly_on_connection_refused() {
+        let dir = TempDir::new();
+        let healthy = dir.path().join("xray-alive");
+        let restart_log = dir.path().join("restarts");
+        let health_log = dir.path().join("health.calls");
+        let restart = dir.path().join("restart.sh");
+        write_exec_script(
+            &restart,
+            &format!(
+                "#!/bin/sh\necho r >> \"{}\"\ntouch \"{}\"\nexit 0\n",
+                restart_log.display(),
+                healthy.display()
+            ),
+        );
+        let health = dir.path().join("health.sh");
+        write_exec_script(
+            &health,
+            &format!(
+                "#!/bin/sh\necho h >> \"{}\"\nif [ -f \"{}\" ]; then exit 0; fi\nprintf 'rpc error: dial tcp 127.0.0.1:10085: connect: connection refused\\n' >&2\nexit 1\n",
+                health_log.display(),
+                healthy.display()
+            ),
+        );
+        let toml = format!(
+            "master_url = \"http://127.0.0.1:8787\"\n\
+             token = \"t\"\n\
+             xray_config_path = \"{}\"\n\
+             restart_command = \"{}\"\n\
+             stats_query_command = \"{}\"\n\
+             restart_timeout_secs = 30\n\
+             health_check_attempts = 5\n\
+             health_check_interval_ms = 500\n\
+             health_check_timeout_ms = 5000\n\
+             state_dir = \"{}\"\n",
+            dir.path().join("config.json").display(),
+            restart.display(),
+            health.display(),
+            dir.path().display(),
+        );
+        let cfg: Config = toml::from_str(&toml).unwrap();
+        assert_eq!(
+            xray_watchdog_check(&cfg),
+            WatchdogCheck::RestartAttempted { recovered: true }
+        );
+        assert_eq!(
+            std::fs::read_to_string(&health_log)
+                .unwrap_or_default()
+                .lines()
+                .count(),
+            2,
+            "重启前只探一次（refused 立即失败），重启后再探一次成功"
+        );
+        assert_eq!(
+            std::fs::read_to_string(&restart_log)
+                .unwrap_or_default()
+                .lines()
+                .count(),
+            1
+        );
+        assert!(healthy.exists());
     }
 
     /// restart_command 为空时只写配置、不重启；不能把旧进程健康当成重启成功。
@@ -9379,6 +10376,7 @@ mod tests {
             backup_suffix: ".bak",
             restart_command: "",
             health_command: "false",
+            xray_unit: "xray",
             log_command: "",
             restart_timeout: Duration::from_millis(100),
             health: HealthPolicy {

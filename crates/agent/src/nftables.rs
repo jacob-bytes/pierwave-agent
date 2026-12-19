@@ -25,8 +25,19 @@
 //! 能力判定：`nft list tables` 必须成功（二进制存在 + CAP_NET_ADMIN），并且
 //! `nft -c` 能解析多目标探针脚本（numgen / vmap / jhash 语法可用）。
 //! 失败时所有 nftables 规则上报 `listening=false`，native / realm 规则不受影响。
+//!
+//! 规则删除、监听端口变化或目标变化后，已建立的连接仍被旧 conntrack 条目钉在
+//! 旧 DNAT 目标上。表重建成功后，Agent 只对**之前确实成功生效、且本次被删除/
+//! 修改的旧规则**清理入站方向的旧连接：当旧规则实际匹配的是一个具体监听地址
+//! 时，调用 `conntrack -D -f ipv4|ipv6 -p tcp|udp --dport <port> --orig-dst
+//! <listen_ip>`，地址族由监听地址决定；绝不使用 `--sport`，因此不会误伤本机
+//! 源端口相同的出站连接或其它服务。监听地址是通配 `0.0.0.0` / `::`（或不是
+//! 可解析的 IP）时无法安全限定 `--orig-dst`，跳过清理并记 warn。新增规则与
+//! 重复下发同一份期望态不清理。`conntrack` 不存在、无权限或执行失败只 warn，
+//! 不改变规则 apply 结果；清理仍依赖「一个监听地址 + 端口」上的旧规则唯一性，
+//! 可能同时删掉发往同一监听地址/端口、与旧规则无关的连接。
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::ffi::OsStr;
 use std::io;
 use std::net::{IpAddr, SocketAddr};
@@ -37,10 +48,15 @@ use std::time::{Duration, Instant};
 
 use tokio::io::AsyncWriteExt;
 
-use pierwave_proto::{DesiredForward, ForwardEngine, ForwardStatus, ForwardStrategy};
+use pierwave_proto::{
+    DesiredForward, ForwardEngine, ForwardProtocol, ForwardStatus, ForwardStrategy,
+};
 
 /// 默认的 nft 可执行文件；安装脚本不打包 nft，使用发行版包管理器安装。
 pub const DEFAULT_BIN: &str = "nft";
+
+/// 默认的 conntrack 可执行文件；缺失时只告警，不影响 nftables 规则本身。
+pub const DEFAULT_CONNTRACK_BIN: &str = "conntrack";
 
 /// 自有表名；删除时只删这一张表。
 pub const TABLE: &str = "pierwave";
@@ -119,6 +135,121 @@ impl ResolvedEndpoint {
     }
 }
 
+/// 一条**已经成功写入内核表**的规则的完整 DNAT 语义。
+///
+/// 只有成功 apply 后才记录，用于下一次 apply 判断哪些旧规则被删除或改变：
+/// 从未生效的规则没有条目，因此不会误清理 conntrack。端点来自解析结果，
+/// 所以域名解析到新地址 / 多目标增删都会体现为目标变化。
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct AppliedRule {
+    listen_port: i64,
+    /// 实际参与匹配的监听地址（规则自己的 `listen_host` 优先，否则回退到
+    /// 全局 `forward_bind`）。清理时只有它是具体 IPv4/IPv6 地址才执行；
+    /// 通配地址或非 IP 字符串无法安全用 `--orig-dst` 限定。
+    listen_host: Option<String>,
+    protocol: ForwardProtocol,
+    strategy: ForwardStrategy,
+    targets: Vec<ResolvedEndpoint>,
+}
+
+impl AppliedRule {
+    fn from_resolved(rule: &DesiredForward, targets: &[ResolvedEndpoint], bind_host: &str) -> Self {
+        let listen_host = rule
+            .listen_host
+            .as_deref()
+            .map(str::trim)
+            .filter(|host| !host.is_empty())
+            .unwrap_or(bind_host.trim());
+        Self {
+            listen_port: rule.listen_port,
+            listen_host: (!listen_host.is_empty()).then(|| listen_host.to_string()),
+            protocol: rule.effective_protocol(),
+            strategy: rule.strategy,
+            targets: targets.to_vec(),
+        }
+    }
+
+    /// 旧规则实际在用的协议；清理时按旧协议，不能按新协议。
+    fn protocols(&self) -> Vec<&'static str> {
+        let mut protocols = Vec::with_capacity(2);
+        if self.protocol.allows_tcp() {
+            protocols.push("tcp");
+        }
+        if self.protocol.allows_udp() {
+            protocols.push("udp");
+        }
+        protocols
+    }
+}
+
+/// 一条待执行的 conntrack 删除命令参数。
+///
+/// 只清理入站方向（`--dport` 匹配原始方向的目的端口），并用 `--orig-dst`
+/// 限定发往实际监听地址的流量；**不使用 `--sport`**，避免误伤本机作为源端口
+/// 使用同一端口的出站流量（HTTPS、Docker/WireGuard NAT、Agent→主控 wss 等）。
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+struct ConntrackDelete {
+    protocol: &'static str,
+    port: i64,
+    family: &'static str,
+    orig_dst: IpAddr,
+}
+
+/// 对比上次成功生效的规则与本次将要生效的规则，只给被删除/改变的旧规则
+/// 生成清理命令。
+///
+/// 去重保证多条旧规则（虽然端口唯一校验下不应出现）不会对同一端口重复执行；
+/// 未出现在旧快照里的新增规则不产生任何命令。
+fn conntrack_cleanup_plan(
+    previous: &HashMap<String, AppliedRule>,
+    next: &HashMap<String, AppliedRule>,
+) -> Vec<ConntrackDelete> {
+    let mut plan = BTreeSet::new();
+    for (id, old) in previous {
+        if next.get(id) == Some(old) {
+            continue;
+        }
+        let (family, orig_dst) = match old.listen_host.as_deref().map(str::parse::<IpAddr>) {
+            Some(Ok(IpAddr::V4(ip))) if !ip.is_unspecified() => ("ipv4", IpAddr::V4(ip)),
+            Some(Ok(IpAddr::V6(ip))) if !ip.is_unspecified() => ("ipv6", IpAddr::V6(ip)),
+            _ => {
+                tracing::warn!(
+                    rule = %id,
+                    listen_host = ?old.listen_host,
+                    "旧规则的监听地址是通配地址或无法解析为具体 IP，跳过 conntrack 清理（不能用 --orig-dst 安全限定）/ skipping conntrack cleanup for a wildcard or non-IP listen address (cannot safely scope by --orig-dst)"
+                );
+                continue;
+            }
+        };
+        for protocol in old.protocols() {
+            plan.insert(ConntrackDelete {
+                protocol,
+                port: old.listen_port,
+                family,
+                orig_dst,
+            });
+        }
+    }
+    plan.into_iter().collect()
+}
+
+/// 组装一次 conntrack 删除命令的 argv。
+///
+/// 只在原始方向按目的端口 + 目的地址（`--orig-dst`）清理，无 `--sport`。
+fn conntrack_args(entry: &ConntrackDelete) -> Vec<String> {
+    vec![
+        "-D".to_string(),
+        "-f".to_string(),
+        entry.family.to_string(),
+        "-p".to_string(),
+        entry.protocol.to_string(),
+        "--dport".to_string(),
+        entry.port.to_string(),
+        "--orig-dst".to_string(),
+        entry.orig_dst.to_string(),
+    ]
+}
+
 #[derive(Debug, Clone, Default)]
 pub struct NftablesStatusHandle {
     inner: Arc<Mutex<NftablesStatusState>>,
@@ -171,12 +302,19 @@ impl NftablesStatusHandle {
 #[derive(Debug, Clone)]
 pub struct NftablesCleanup {
     bin: PathBuf,
+    conntrack_bin: PathBuf,
+    command_timeout: Duration,
+    active: Arc<Mutex<HashMap<String, AppliedRule>>>,
 }
 
 impl NftablesCleanup {
     /// 同步删除自有表（nftables 引擎表、realm 的 legacy 表与所有 generation
-    /// 计数表）；表不存在、nft 不存在也都按正常收尾处理。
+    /// 计数表），并按当前仍生效规则的旧端口清理 conntrack；表不存在、nft
+    /// 不存在也都按正常收尾处理。
     pub fn cleanup(&self) {
+        // 先取出当前生效规则并清空共享快照：清理句柄被重复调用时不会重复执行
+        // conntrack 删除；若表删除失败，旧快照也不会再被当作「仍生效」。
+        let active = self.take_active();
         let mut tables = vec![TABLE.to_string(), REALM_TABLE.to_string()];
         // generation 表名带规则集合哈希，只能从内核列出；list 失败时仍会
         // 尝试删两张固定表，不能因为列不出表就放弃收尾。
@@ -199,16 +337,43 @@ impl NftablesCleanup {
                 .stdin(Stdio::null());
             let _ = spawn_with_retry(command).and_then(|child| child.wait_with_output());
         }
+        let plan = conntrack_cleanup_plan(&active, &HashMap::new());
+        for entry in plan {
+            let args = conntrack_args(&entry);
+            let arg_refs: Vec<&str> = args.iter().map(String::as_str).collect();
+            if let Err(error) =
+                run_command_quiet_sync(&self.conntrack_bin, &arg_refs, self.command_timeout)
+            {
+                tracing::warn!(
+                    bin = %self.conntrack_bin.display(),
+                    args = %args.join(" "),
+                    %error,
+                    "nftables conntrack 清理失败（仅告警）/ nftables conntrack cleanup failed (warning only)"
+                );
+            }
+        }
+    }
+
+    fn take_active(&self) -> HashMap<String, AppliedRule> {
+        let mut active = self
+            .active
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        std::mem::take(&mut *active)
     }
 }
 
 /// nftables 引擎的收敛器；生命周期与 native / realm 一样跨 websocket 重连保留。
 pub struct NftablesSupervisor {
     bin: PathBuf,
+    /// `conntrack` 可执行文件；默认从 PATH 取，缺失/失败只 warn。
+    conntrack_bin: PathBuf,
     script_path: PathBuf,
     bind_host: String,
     /// 最近一次期望态（按 listen_port/id 排序）；reconcile 重新落盘时使用。
     rules: Vec<DesiredForward>,
+    /// 上一次真正成功写入内核的规则快照；失败的 apply 不覆盖它。
+    active: Arc<Mutex<HashMap<String, AppliedRule>>>,
     status: NftablesStatusHandle,
     /// 上次 apply 有规则级失败（DNS/多目标）时为 true；reconcile 会重试。
     needs_retry: bool,
@@ -216,6 +381,8 @@ pub struct NftablesSupervisor {
     capability: Option<CapabilityCache>,
     /// 单次能力探测的预算；生产固定 [`PROBE_TIMEOUT`]，测试可放宽以容忍 CI 负载。
     probe_timeout: Duration,
+    /// 单次外部命令（nft / conntrack）的预算；测试可放宽以容忍 CI 负载。
+    command_timeout: Duration,
 }
 
 /// [`NftablesSupervisor`] 的能力探测缓存：`None` 表示可用。
@@ -239,13 +406,16 @@ impl NftablesSupervisor {
         };
         Self {
             bin: bin.into(),
+            conntrack_bin: PathBuf::from(DEFAULT_CONNTRACK_BIN),
             script_path: state_dir.into().join(SCRIPT_FILE_NAME),
             bind_host,
             rules: Vec::new(),
+            active: Arc::new(Mutex::new(HashMap::new())),
             status: NftablesStatusHandle::default(),
             needs_retry: false,
             capability: None,
             probe_timeout: PROBE_TIMEOUT,
+            command_timeout: COMMAND_TIMEOUT,
         }
     }
 
@@ -256,7 +426,16 @@ impl NftablesSupervisor {
     pub fn cleanup_handle(&self) -> NftablesCleanup {
         NftablesCleanup {
             bin: self.bin.clone(),
+            conntrack_bin: self.conntrack_bin.clone(),
+            command_timeout: self.command_timeout,
+            active: self.active.clone(),
         }
+    }
+
+    /// 覆盖 conntrack 可执行文件（默认 `conntrack`，生产从配置注入）。
+    pub fn with_conntrack_bin(mut self, bin: impl Into<PathBuf>) -> Self {
+        self.conntrack_bin = bin.into();
+        self
     }
 
     /// 心跳能力上报：`nft list tables` 成功才算可用。
@@ -273,6 +452,13 @@ impl NftablesSupervisor {
     #[cfg(test)]
     pub fn with_probe_timeout(mut self, timeout: Duration) -> Self {
         self.probe_timeout = timeout;
+        self
+    }
+
+    /// 测试专用：放宽外部命令超时（与 [`Self::with_probe_timeout`] 同一动机）。
+    #[cfg(test)]
+    pub fn with_command_timeout(mut self, timeout: Duration) -> Self {
+        self.command_timeout = timeout;
         self
     }
 
@@ -383,6 +569,18 @@ impl NftablesSupervisor {
         match run_nft(&self.bin, &["-f", &self.script_path.to_string_lossy()]).await {
             Ok(()) => {
                 self.needs_retry = !errors.is_empty();
+                let next_active: HashMap<String, AppliedRule> = resolved
+                    .iter()
+                    .map(|(rule, targets)| {
+                        (
+                            rule.id.clone(),
+                            AppliedRule::from_resolved(rule, targets, &self.bind_host),
+                        )
+                    })
+                    .collect();
+                // 先记下旧快照与本次要清理的端口，再切换成功快照；只有旧的
+                // 成功快照才会产生清理命令（新增规则、重复 apply 都为空）。
+                let cleanup_plan = self.replace_active(next_active);
                 let statuses = self
                     .rules
                     .iter()
@@ -414,6 +612,7 @@ impl NftablesSupervisor {
                     })
                     .collect();
                 self.status.store(statuses);
+                self.clean_conntrack(&cleanup_plan).await;
                 // 表刚重建，counter 归零；立刻读一轮，心跳不必等下一轮。
                 self.refresh_traffic().await;
             }
@@ -507,11 +706,61 @@ impl NftablesSupervisor {
         self.status.store_traffic(traffic);
     }
 
+    /// 切换成功生效的规则快照，同时返回被删除/改变旧规则的 conntrack 清理计划。
+    fn replace_active(&self, next: HashMap<String, AppliedRule>) -> Vec<ConntrackDelete> {
+        let mut active = self
+            .active
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let plan = conntrack_cleanup_plan(&active, &next);
+        *active = next;
+        plan
+    }
+
+    fn take_active(&self) -> HashMap<String, AppliedRule> {
+        let mut active = self
+            .active
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        std::mem::take(&mut *active)
+    }
+
+    /// 执行 conntrack 清理；任何失败都只 warn，不能改写规则的 apply 状态。
+    async fn clean_conntrack(&self, plan: &[ConntrackDelete]) {
+        for entry in plan {
+            let args = conntrack_args(entry);
+            let arg_refs: Vec<&str> = args.iter().map(String::as_str).collect();
+            match run_command_capture_with_timeout(
+                &self.conntrack_bin,
+                &arg_refs,
+                self.command_timeout,
+            )
+            .await
+            {
+                Ok(_) => tracing::debug!(
+                    bin = %self.conntrack_bin.display(),
+                    args = %args.join(" "),
+                    "已清理 nftables 旧 conntrack 条目"
+                ),
+                Err(error) => tracing::warn!(
+                    bin = %self.conntrack_bin.display(),
+                    args = %args.join(" "),
+                    %error,
+                    "nftables conntrack 清理失败（仅告警，不影响规则应用）/ nftables conntrack cleanup failed (warning only; rule apply is unaffected)"
+                ),
+            }
+        }
+    }
+
     async fn cleanup(&mut self) {
+        let previous = self.take_active();
         // 无条件尝试删除：`bin` 可能只是裸命令名（走 PATH），也可能在运行期被
         // 移走/替换；用 `exists()` 当门槛会让内核里的 DNAT 表永远留着。
         // `nft` 不存在、表不存在都按成功处理（失败本来也不该阻断收尾）。
         let _ = run_nft(&self.bin, &["delete", "table", "inet", TABLE]).await;
+        // 表删除成功后旧规则不再接新流量，再清理旧连接（只按旧端口）。
+        let plan = conntrack_cleanup_plan(&previous, &HashMap::new());
+        self.clean_conntrack(&plan).await;
         self.needs_retry = false;
     }
 
@@ -1053,6 +1302,50 @@ fn run_nft_stdout_sync(bin: &Path, args: &[&str]) -> Option<String> {
         .then(|| String::from_utf8_lossy(&output.stdout).into_owned())
 }
 
+/// 同步执行一次静默外部命令（退出清理用）：带超时，失败只返回可读原因，
+/// 由调用方决定是否 warn。
+fn run_command_quiet_sync(bin: &Path, args: &[&str], timeout: Duration) -> Result<(), String> {
+    use std::io::Read;
+
+    let mut command = std::process::Command::new(bin);
+    command
+        .args(args)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped());
+    let mut child = spawn_with_retry(command)
+        .map_err(|error| format!("执行 {} 失败：{error}", bin.display()))?;
+    let deadline = Instant::now() + timeout;
+    loop {
+        match child.try_wait() {
+            Ok(Some(status)) => {
+                if status.success() {
+                    return Ok(());
+                }
+                let mut detail = String::new();
+                if let Some(mut stderr) = child.stderr.take() {
+                    let _ = stderr.read_to_string(&mut detail);
+                }
+                let text: String = detail.trim().chars().take(ERROR_LIMIT).collect();
+                return Err(format!("{} {} 失败：{text}", bin.display(), args.join(" ")));
+            }
+            Ok(None) => {}
+            Err(error) => return Err(format!("等待 {} 失败：{error}", bin.display())),
+        }
+        if Instant::now() >= deadline {
+            let _ = child.kill();
+            let _ = child.wait();
+            return Err(format!(
+                "{} {} 超时（上限 {}ms，已终止子进程）",
+                bin.display(),
+                args.join(" "),
+                timeout.as_millis()
+            ));
+        }
+        std::thread::sleep(PROBE_POLL_INTERVAL);
+    }
+}
+
 /// 异步命令的 spawn：与 [`spawn_with_retry`] 同样的判定与退避。
 async fn spawn_with_retry_async(
     mut command: tokio::process::Command,
@@ -1107,6 +1400,25 @@ pub(crate) async fn run_nft_capture_with_timeout(
     args: &[&str],
     timeout: Duration,
 ) -> Result<String, String> {
+    run_command_capture_with_timeout(bin, args, timeout).await
+}
+
+/// 外部命令名（错误文本用）：取路径的文件名，保底用完整路径。
+fn command_label(bin: &Path) -> String {
+    bin.file_name()
+        .map(|name| name.to_string_lossy().into_owned())
+        .unwrap_or_else(|| bin.display().to_string())
+}
+
+/// 通用外部命令执行封装：超时、kill_on_drop、仅在 spawn 阶段重试。
+///
+/// nft 与 conntrack 共用这一套，保证 conntrack 卡住时也不会拖死 apply。
+async fn run_command_capture_with_timeout(
+    bin: &Path,
+    args: &[&str],
+    timeout: Duration,
+) -> Result<String, String> {
+    let label = command_label(bin);
     let mut command = tokio::process::Command::new(bin);
     command
         .args(args)
@@ -1121,18 +1433,18 @@ pub(crate) async fn run_nft_capture_with_timeout(
     .await
     .map_err(|_| {
         format!(
-            "nft {} 超时（上限 {}ms，已终止子进程）",
+            "{label} {} 超时（上限 {}ms，已终止子进程）",
             args.join(" "),
             timeout.as_millis()
         )
     })?
-    .map_err(|error| format!("执行 nft 失败：{error}"))?;
+    .map_err(|error| format!("执行 {label} 失败：{error}"))?;
     if output.status.success() {
         return Ok(String::from_utf8_lossy(&output.stdout).into_owned());
     }
     let stderr = String::from_utf8_lossy(&output.stderr);
     let text: String = stderr.trim().chars().take(ERROR_LIMIT).collect();
-    Err(format!("nft {} 失败：{text}", args.join(" ")))
+    Err(format!("{label} {} 失败：{text}", args.join(" ")))
 }
 
 /// 规则表达式里是否真的包含 dnat。
@@ -1251,7 +1563,13 @@ mod tests {
         state_dir: impl Into<PathBuf>,
         bind: impl Into<String>,
     ) -> NftablesSupervisor {
-        NftablesSupervisor::new(bin, state_dir, bind).with_probe_timeout(TEST_PROBE_TIMEOUT)
+        let state_dir = state_dir.into();
+        NftablesSupervisor::new(bin, state_dir.clone(), bind)
+            .with_probe_timeout(TEST_PROBE_TIMEOUT)
+            .with_command_timeout(TEST_PROBE_TIMEOUT)
+            // 单测默认不碰宿主机的真实 conntrack；需要断言的用例显式注入
+            // 假脚本（见 logging_conntrack）。
+            .with_conntrack_bin(state_dir.join("no-such-conntrack"))
     }
 
     fn rule(id: &str, port: i64, host: &str, target_port: i64) -> DesiredForward {
@@ -2007,6 +2325,30 @@ table inet pierwave {
     }
 
     #[cfg(unix)]
+    fn fake_conntrack(dir: &Path, body: &str) -> PathBuf {
+        use std::os::unix::fs::PermissionsExt;
+        let path = dir.join("conntrack");
+        std::fs::write(&path, format!("#!/bin/sh\n{body}\n")).unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+        path
+    }
+
+    #[cfg(unix)]
+    fn logging_conntrack(dir: &Path, log: &Path) -> PathBuf {
+        fake_conntrack(dir, &format!("echo \"$@\" >> {}\nexit 0", log.display()))
+    }
+
+    fn conntrack_calls(log: &Path) -> Vec<String> {
+        std::fs::read_to_string(log)
+            .unwrap_or_default()
+            .lines()
+            .map(str::trim)
+            .filter(|line| !line.is_empty())
+            .map(str::to_string)
+            .collect()
+    }
+
+    #[cfg(unix)]
     #[tokio::test]
     async fn apply_marks_rules_listening_when_nft_succeeds() {
         let _permit = nft_permit().await;
@@ -2205,6 +2547,440 @@ exit 0"#,
         assert!(supervisor.status_handle().snapshot().is_empty());
         let calls = std::fs::read_to_string(log).unwrap();
         assert!(calls.contains("delete table inet pierwave"), "{calls}");
+    }
+
+    /// 新增规则（包括新增第二条规则）不能触发 conntrack 清理；只有之前
+    /// 真正成功生效的旧规则才可能被清理。
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn adding_rules_does_not_clean_conntrack() {
+        let _permit = nft_permit().await;
+        let dir = TempDir::new();
+        let log = dir.path().join("conntrack.calls");
+        let bin = fake_nft(dir.path(), "exit 0");
+        let conntrack = logging_conntrack(dir.path(), &log);
+        let mut supervisor =
+            test_supervisor(bin, dir.path(), "10.0.0.2").with_conntrack_bin(conntrack);
+
+        supervisor.apply(&[rule("a", 8080, "1.2.3.4", 80)]).await;
+        assert!(
+            conntrack_calls(&log).is_empty(),
+            "第一条规则新增不能清理 conntrack"
+        );
+        supervisor
+            .apply(&[
+                rule("a", 8080, "1.2.3.4", 80),
+                rule("b", 9090, "1.2.3.4", 80),
+            ])
+            .await;
+        assert!(
+            conntrack_calls(&log).is_empty(),
+            "新增其它规则不能清理 conntrack：{:?}",
+            conntrack_calls(&log)
+        );
+    }
+
+    /// 同一份期望态重复 apply 是幂等的：不重建 conntrack，也不调用 conntrack。
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn repeated_identical_apply_does_not_clean_conntrack() {
+        let _permit = nft_permit().await;
+        let dir = TempDir::new();
+        let log = dir.path().join("conntrack.calls");
+        let bin = fake_nft(dir.path(), "exit 0");
+        let conntrack = logging_conntrack(dir.path(), &log);
+        let mut supervisor =
+            test_supervisor(bin, dir.path(), "10.0.0.2").with_conntrack_bin(conntrack);
+        let desired = rule("a", 8080, "1.2.3.4", 80);
+
+        supervisor.apply(std::slice::from_ref(&desired)).await;
+        supervisor.apply(std::slice::from_ref(&desired)).await;
+        supervisor.apply(&[desired]).await;
+        assert!(
+            conntrack_calls(&log).is_empty(),
+            "重复 apply 不能清理 conntrack：{:?}",
+            conntrack_calls(&log)
+        );
+    }
+
+    /// 删除规则时只按旧规则的旧端口/旧协议清理，不能碰仍在生效的其它端口。
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn removing_a_rule_cleans_conntrack_for_the_old_port_only() {
+        let _permit = nft_permit().await;
+        let dir = TempDir::new();
+        let log = dir.path().join("conntrack.calls");
+        let bin = fake_nft(dir.path(), "exit 0");
+        let conntrack = logging_conntrack(dir.path(), &log);
+        let mut supervisor =
+            test_supervisor(bin, dir.path(), "10.0.0.2").with_conntrack_bin(conntrack);
+
+        supervisor
+            .apply(&[
+                rule("keep", 9090, "1.2.3.4", 80),
+                rule("drop", 8080, "1.2.3.4", 80),
+            ])
+            .await;
+        supervisor.apply(&[rule("keep", 9090, "1.2.3.4", 80)]).await;
+
+        let calls = conntrack_calls(&log);
+        assert_eq!(
+            calls.len(),
+            2,
+            "旧规则 tcp/udp 各一次、仅 IPv4 入站：{calls:?}"
+        );
+        for expected in [
+            "-D -f ipv4 -p tcp --dport 8080 --orig-dst 10.0.0.2",
+            "-D -f ipv4 -p udp --dport 8080 --orig-dst 10.0.0.2",
+        ] {
+            assert!(
+                calls.iter().any(|call| call == expected),
+                "缺少 `{expected}`：{calls:?}"
+            );
+        }
+        assert!(
+            calls.iter().all(|call| !call.contains("--sport")),
+            "只清理入站方向，不能带 --sport：{calls:?}"
+        );
+        assert!(
+            calls.iter().all(|call| !call.contains("9090")),
+            "不能删除未变化规则的端口：{calls:?}"
+        );
+    }
+
+    /// 监听端口变化：只清理旧端口，不能把新端口一起清掉。
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn changing_listen_port_cleans_only_the_old_port() {
+        let _permit = nft_permit().await;
+        let dir = TempDir::new();
+        let log = dir.path().join("conntrack.calls");
+        let bin = fake_nft(dir.path(), "exit 0");
+        let conntrack = logging_conntrack(dir.path(), &log);
+        let mut supervisor =
+            test_supervisor(bin, dir.path(), "10.0.0.2").with_conntrack_bin(conntrack);
+
+        supervisor.apply(&[rule("a", 8080, "1.2.3.4", 80)]).await;
+        supervisor.apply(&[rule("a", 8081, "1.2.3.4", 80)]).await;
+
+        let calls = conntrack_calls(&log);
+        assert_eq!(calls.len(), 2, "旧端口 tcp/udp 各一次：{calls:?}");
+        assert!(
+            calls.iter().all(|call| call.contains(" 8080")),
+            "只能清理旧监听端口：{calls:?}"
+        );
+        assert!(
+            calls.iter().all(|call| !call.contains("8081")),
+            "不能清理新监听端口：{calls:?}"
+        );
+    }
+
+    /// 旧规则只开了 TCP 时不能顺手清理同端口的 UDP conntrack 条目。
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn tcp_only_rule_does_not_clean_udp_conntrack() {
+        let _permit = nft_permit().await;
+        let dir = TempDir::new();
+        let log = dir.path().join("conntrack.calls");
+        let bin = fake_nft(dir.path(), "exit 0");
+        let conntrack = logging_conntrack(dir.path(), &log);
+        let mut supervisor =
+            test_supervisor(bin, dir.path(), "10.0.0.2").with_conntrack_bin(conntrack);
+        let mut original = rule("a", 8080, "1.2.3.4", 80);
+        original.protocol = ForwardProtocol::Tcp;
+        original.udp = false;
+        supervisor.apply(std::slice::from_ref(&original)).await;
+        let mut changed = original;
+        changed.target_host = "1.2.3.5".into();
+        supervisor.apply(&[changed]).await;
+
+        let calls = conntrack_calls(&log);
+        assert_eq!(
+            calls.len(),
+            1,
+            "只清理旧 TCP 规则的 IPv4 入站方向：{calls:?}"
+        );
+        assert!(calls.iter().all(|call| call.contains("-p tcp")));
+        assert!(calls.iter().all(|call| !call.contains("-p udp")));
+    }
+
+    /// 规则从 both 收窄成 TCP 时，旧的 UDP conntrack 也要按旧协议清理。
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn narrowing_protocol_cleans_old_protocols() {
+        let _permit = nft_permit().await;
+        let dir = TempDir::new();
+        let log = dir.path().join("conntrack.calls");
+        let bin = fake_nft(dir.path(), "exit 0");
+        let conntrack = logging_conntrack(dir.path(), &log);
+        let mut supervisor =
+            test_supervisor(bin, dir.path(), "10.0.0.2").with_conntrack_bin(conntrack);
+        let original = rule("a", 8080, "1.2.3.4", 80);
+        supervisor.apply(std::slice::from_ref(&original)).await;
+        let mut narrowed = original;
+        narrowed.protocol = ForwardProtocol::Tcp;
+        narrowed.udp = false;
+        supervisor.apply(&[narrowed]).await;
+
+        let calls = conntrack_calls(&log);
+        assert_eq!(calls.len(), 2, "按旧 both 规则清理 TCP+UDP：{calls:?}");
+        assert!(calls.iter().any(|call| call.contains("-p udp")));
+        assert!(calls.iter().any(|call| call.contains("-p tcp")));
+    }
+
+    /// 目标地址变化：按该规则的旧端口清理一次；之后多目标中任一目标变化
+    /// 同样清理一次，不能因为多个目标重复清理同一端口多次。
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn changing_target_cleans_conntrack_once_for_the_rule_port() {
+        let _permit = nft_permit().await;
+        let dir = TempDir::new();
+        let bin = fake_nft(dir.path(), "exit 0");
+
+        // 单目标目标地址变化。
+        let log = dir.path().join("single.calls");
+        let conntrack = logging_conntrack(dir.path(), &log);
+        let mut supervisor =
+            test_supervisor(bin.clone(), dir.path(), "10.0.0.2").with_conntrack_bin(conntrack);
+        let original = rule("a", 8080, "1.2.3.4", 80);
+        supervisor.apply(std::slice::from_ref(&original)).await;
+        assert!(conntrack_calls(&log).is_empty());
+        let mut changed = original.clone();
+        changed.target_host = "1.2.3.5".into();
+        supervisor.apply(&[changed]).await;
+        let calls = conntrack_calls(&log);
+        assert_eq!(calls.len(), 2, "只清理一次旧端口：{calls:?}");
+        assert!(calls.iter().all(|call| call.contains(" 8080")));
+
+        // 多目标中任一目标变化：旧 listen_port 整条规则清理一次。
+        let log = dir.path().join("multi.calls");
+        let conntrack = logging_conntrack(dir.path(), &log);
+        let mut supervisor =
+            test_supervisor(bin, dir.path(), "10.0.0.2").with_conntrack_bin(conntrack);
+        let mut spec = rule("m", 8181, "1.1.1.1", 80);
+        spec.targets = multi_targets();
+        supervisor.apply(std::slice::from_ref(&spec)).await;
+        assert!(conntrack_calls(&log).is_empty());
+        spec.targets[1].host = "3.3.3.3".into();
+        supervisor.apply(&[spec]).await;
+        let calls = conntrack_calls(&log);
+        assert_eq!(calls.len(), 2, "多目标变化只清理旧端口一次：{calls:?}");
+        assert!(calls.iter().all(|call| call.contains(" 8181")));
+    }
+
+    /// 之前 apply 失败（规则从未真正进入内核）时，后续变化不能清理 conntrack。
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn never_applied_rules_are_not_cleaned() {
+        let _permit = nft_permit().await;
+        let dir = TempDir::new();
+        let log = dir.path().join("conntrack.calls");
+        let flag = dir.path().join("fail-apply");
+        std::fs::write(&flag, "1").unwrap();
+        let bin = fake_nft(
+            dir.path(),
+            &format!(
+                "if [ \"$1\" = \"-f\" ] && [ -f {} ]; then exit 1; fi\nexit 0",
+                flag.display()
+            ),
+        );
+        let conntrack = logging_conntrack(dir.path(), &log);
+        let mut supervisor =
+            test_supervisor(bin, dir.path(), "10.0.0.2").with_conntrack_bin(conntrack);
+
+        let original = rule("a", 8080, "1.2.3.4", 80);
+        supervisor.apply(std::slice::from_ref(&original)).await;
+        assert!(!supervisor.status_handle().snapshot()[0].listening);
+        std::fs::remove_file(&flag).unwrap();
+        let mut changed = original;
+        changed.target_host = "1.2.3.5".into();
+        supervisor.apply(&[changed]).await;
+        assert!(supervisor.status_handle().snapshot()[0].listening);
+        assert!(
+            conntrack_calls(&log).is_empty(),
+            "从未生效的规则不能清理 conntrack：{:?}",
+            conntrack_calls(&log)
+        );
+    }
+
+    /// conntrack 失败或缺权限只 warn，不影响 nftables 规则本身的 listening 状态。
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn conntrack_failure_does_not_block_apply() {
+        let _permit = nft_permit().await;
+        let dir = TempDir::new();
+        let bin = fake_nft(dir.path(), "exit 0");
+        let conntrack = fake_conntrack(dir.path(), "echo denied >&2\nexit 1");
+        let mut supervisor =
+            test_supervisor(bin, dir.path(), "10.0.0.2").with_conntrack_bin(conntrack);
+
+        let original = rule("a", 8080, "1.2.3.4", 80);
+        supervisor.apply(std::slice::from_ref(&original)).await;
+        let mut changed = original;
+        changed.target_host = "1.2.3.5".into();
+        supervisor.apply(&[changed]).await;
+        let status = supervisor.status_handle().snapshot();
+        assert!(status[0].listening, "{}", status[0].error);
+        assert!(status[0].error.is_empty(), "{}", status[0].error);
+    }
+
+    /// PATH 里没有 conntrack 时同样只 warn，规则仍然正常 apply。
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn missing_conntrack_does_not_block_apply() {
+        let _permit = nft_permit().await;
+        let dir = TempDir::new();
+        let bin = fake_nft(dir.path(), "exit 0");
+        let mut supervisor = test_supervisor(bin, dir.path(), "10.0.0.2")
+            .with_conntrack_bin(dir.path().join("missing-conntrack"));
+
+        let original = rule("a", 8080, "1.2.3.4", 80);
+        supervisor.apply(std::slice::from_ref(&original)).await;
+        let mut changed = original;
+        changed.target_host = "1.2.3.5".into();
+        supervisor.apply(&[changed]).await;
+        let status = supervisor.status_handle().snapshot();
+        assert!(status[0].listening, "{}", status[0].error);
+        assert!(status[0].error.is_empty(), "{}", status[0].error);
+    }
+
+    /// 期望态清空走 cleanup 分支，也必须按旧端口清理 conntrack。
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn emptying_desired_state_cleans_conntrack_for_old_ports() {
+        let _permit = nft_permit().await;
+        let dir = TempDir::new();
+        let log = dir.path().join("conntrack.calls");
+        let bin = fake_nft(dir.path(), "exit 0");
+        let conntrack = logging_conntrack(dir.path(), &log);
+        let mut supervisor =
+            test_supervisor(bin, dir.path(), "10.0.0.2").with_conntrack_bin(conntrack);
+
+        supervisor.apply(&[rule("a", 8080, "1.2.3.4", 80)]).await;
+        supervisor.apply(&[]).await;
+        let calls = conntrack_calls(&log);
+        assert_eq!(calls.len(), 2, "清空时按旧端口清理：{calls:?}");
+        assert!(calls.iter().all(|call| call.contains(" 8080")));
+        // 已清空后再 apply 空列表不能重复清理。
+        supervisor.apply(&[]).await;
+        assert_eq!(conntrack_calls(&log).len(), 2);
+    }
+
+    /// 进程退出清理句柄也要按当前生效规则清理 conntrack，且重复调用幂等。
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn cleanup_handle_cleans_conntrack_for_active_rules_once() {
+        let _permit = nft_permit().await;
+        let dir = TempDir::new();
+        let log = dir.path().join("conntrack.calls");
+        let bin = fake_nft(dir.path(), "exit 0");
+        let conntrack = logging_conntrack(dir.path(), &log);
+        let mut supervisor =
+            test_supervisor(bin, dir.path(), "10.0.0.2").with_conntrack_bin(conntrack);
+        supervisor.apply(&[rule("a", 8080, "1.2.3.4", 80)]).await;
+        assert!(conntrack_calls(&log).is_empty());
+
+        let handle = supervisor.cleanup_handle();
+        handle.cleanup();
+        let calls = conntrack_calls(&log);
+        assert_eq!(calls.len(), 2, "退出清理旧端口：{calls:?}");
+        assert!(calls.iter().all(|call| call.contains(" 8080")));
+        handle.cleanup();
+        assert_eq!(conntrack_calls(&log).len(), 2, "重复清理必须幂等");
+    }
+
+    /// 通配监听地址无法用 `--orig-dst` 安全限定：必须跳过清理而不是误删
+    /// 同端口上所有入站/出站连接。IPv4 与 IPv6 通配都一样。
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn wildcard_listen_address_skips_conntrack_cleanup() {
+        let _permit = nft_permit().await;
+        for bind in ["0.0.0.0", "::"] {
+            let dir = TempDir::new();
+            let log = dir.path().join("conntrack.calls");
+            let bin = fake_nft(dir.path(), "exit 0");
+            let conntrack = logging_conntrack(dir.path(), &log);
+            let mut supervisor =
+                test_supervisor(bin, dir.path(), bind).with_conntrack_bin(conntrack);
+
+            let original = rule("a", 8080, "1.2.3.4", 80);
+            supervisor.apply(std::slice::from_ref(&original)).await;
+            let mut changed = original;
+            changed.target_host = "1.2.3.5".into();
+            supervisor.apply(&[changed]).await;
+            assert!(
+                conntrack_calls(&log).is_empty(),
+                "通配监听地址 {bind} 必须跳过 conntrack 清理：{:?}",
+                conntrack_calls(&log)
+            );
+
+            let handle = supervisor.cleanup_handle();
+            handle.cleanup();
+            assert!(
+                conntrack_calls(&log).is_empty(),
+                "退出清理同样必须跳过通配监听地址 {bind}：{:?}",
+                conntrack_calls(&log)
+            );
+        }
+    }
+
+    /// 规则自己声明的 IPv6 监听地址要生成 IPv6 的 `--orig-dst`，且不能带
+    /// `--sport`。
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn ipv6_listen_host_uses_ipv6_orig_dst() {
+        let _permit = nft_permit().await;
+        let dir = TempDir::new();
+        let log = dir.path().join("conntrack.calls");
+        let bin = fake_nft(dir.path(), "exit 0");
+        let conntrack = logging_conntrack(dir.path(), &log);
+        let mut supervisor =
+            test_supervisor(bin, dir.path(), "0.0.0.0").with_conntrack_bin(conntrack);
+        let mut original = rule("a", 8080, "1.2.3.4", 80);
+        original.listen_host = Some("2001:db8::1".into());
+        supervisor.apply(std::slice::from_ref(&original)).await;
+        let mut changed = original;
+        changed.target_host = "1.2.3.5".into();
+        supervisor.apply(&[changed]).await;
+
+        let calls = conntrack_calls(&log);
+        assert_eq!(calls.len(), 2, "IPv6 规则只有 ipv6 入站：{calls:?}");
+        for expected in [
+            "-D -f ipv6 -p tcp --dport 8080 --orig-dst 2001:db8::1",
+            "-D -f ipv6 -p udp --dport 8080 --orig-dst 2001:db8::1",
+        ] {
+            assert!(
+                calls.iter().any(|call| call == expected),
+                "缺少 `{expected}`：{calls:?}"
+            );
+        }
+        assert!(calls.iter().all(|call| !call.contains("-f ipv4")));
+        assert!(calls.iter().all(|call| !call.contains("--sport")));
+    }
+
+    /// 多条旧规则（防御性：虽然端口唯一）即使多目标解析成同一批地址，也只
+    /// 为同一 (协议, 端口, 地址族, orig-dst) 生成一条清理命令。
+    #[test]
+    fn conntrack_plan_dedupes_multi_target_and_same_port_rules() {
+        let old = || AppliedRule {
+            listen_port: 8080,
+            listen_host: Some("10.0.0.2".into()),
+            protocol: ForwardProtocol::Both,
+            strategy: ForwardStrategy::RoundRobin,
+            targets: vec![ep("1.1.1.1:80"), ep("2.2.2.2:80")],
+        };
+        let mut previous = HashMap::new();
+        previous.insert("a".to_string(), old());
+        previous.insert("b".to_string(), old());
+        let plan = conntrack_cleanup_plan(&previous, &HashMap::new());
+        assert_eq!(plan.len(), 2, "协议去重后只剩 TCP / UDP 各一条：{plan:?}");
+        assert!(plan.iter().all(|entry| entry.port == 8080));
+        assert!(plan
+            .iter()
+            .all(|entry| entry.orig_dst == "10.0.0.2".parse::<IpAddr>().unwrap()));
+        assert!(plan
+            .iter()
+            .all(|entry| !conntrack_args(entry).contains(&"--sport".into())));
     }
 
     /// P0 回归：`nft_bin` 默认是裸名 `nft`（从 PATH 取）。探测必须按 PATH

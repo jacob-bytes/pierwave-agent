@@ -3078,6 +3078,7 @@ mod tests {
                 .collect(),
             udp: false,
             downstream: None,
+            resolved_ip: None,
         }
     }
 
