@@ -63,17 +63,34 @@ pub struct Config {
     #[serde(default = "default_restart_timeout_secs")]
     pub restart_timeout_secs: u64,
     /// 重启后健康检查的最大尝试次数；至少 1 次。
+    ///
+    /// 启动宽限下 stats API 端口不可达时每次只做 300ms TCP 探测、不运行
+    /// `stats_query_command`。启用了 `health_check_startup_grace_ms`（默认 5s）
+    /// 时，attempts × interval 用完后仍会继续每 `health_check_interval_ms`
+    /// 重试一次，直到最小总宽限窗口结束才失败。
     #[serde(default = "default_health_check_attempts")]
     pub health_check_attempts: u32,
-    /// 两次健康检查之间的间隔（毫秒）。
+    /// 两次健康检查之间的间隔（毫秒）；也是端口不可达时启动宽限的重试间隔。
     #[serde(default = "default_health_check_interval_ms")]
     pub health_check_interval_ms: u64,
     /// 单次健康检查命令的超时（毫秒）。慢启动时每次命令都可能耗尽这个预算，
     /// 所以总窗口是「次数 × 单次超时 + 间隔」，不是只有间隔之和。
+    /// 端口不可达的启动宽限不走命令，只有端口可达但 gRPC 卡住时才会等满。
     /// 0 按默认 2000ms 处理。
     #[serde(default = "default_health_check_timeout_ms")]
     pub health_check_timeout_ms: u64,
-    /// xray 周期健康检查间隔（毫秒）；默认 15s，0 = 关闭看门狗。
+    /// 启动宽限的最小总时长（毫秒）；默认 5000，0 = 关闭最小窗口。
+    ///
+    /// StartupGrace（重启 / 应用后的健康检查）下，即使
+    /// `health_check_attempts × health_check_interval_ms` 已经用完，
+    /// stats API 端口仍不可达时也会每 `health_check_interval_ms` 重试 TCP
+    /// 探测，直到这个最小总窗口结束才判定失败，避免慢 VPS 上 Xray 启动
+    /// 2–3s 被误判回滚。端口一旦打开就按原命令的 attempts / timeout 检查。
+    /// Recovery（看门狗 / 配置未变时的恢复探测）不受这个窗口影响，仍立即
+    /// 快速失败。0 表示只按 attempts × interval 失败（旧行为）。
+    #[serde(default = "default_health_check_startup_grace_ms")]
+    pub health_check_startup_grace_ms: u64,
+    /// xray 周期健康检查间隔（毫秒）；默认 5s，0 = 关闭看门狗。
     ///
     /// 与配置变更无关：即使没有新的期望态，进程被外部杀掉后也会在下一个
     /// 周期重新执行 `restart_command` 拉起。测试可调到很短模拟自愈。
@@ -94,6 +111,19 @@ pub struct Config {
     /// 流量采样间隔（秒）；生产默认 60，e2e 会调到 1
     #[serde(default = "default_stats_interval_secs")]
     pub stats_interval_secs: u64,
+    /// 单次流量统计命令（`xray api statsquery`）的超时（毫秒）；默认 2000，
+    /// 0 按默认 2000ms 处理。超时按采样失败处理，不推进基线、不丢 pending；
+    /// 命令带 `--server` 时执行前还会做 300ms 短超时 TCP 探测，端口不可达
+    /// 立即跳过。
+    #[serde(default = "default_stats_query_timeout_ms")]
+    pub stats_query_timeout_ms: u64,
+    /// 等待主控 `TrafficAck` 的超时（毫秒）；默认 10000，0 按默认处理。
+    ///
+    /// 超时不推进基线、不丢 pending，而是重发**同一个 `seq`** 的同一份
+    /// 报告（主控按 `(server_id, boot_id, seq)` 幂等去重）。主控一次落库
+    /// 失败不回 Ack 时，当前连接不会永久停报，心跳照常。
+    #[serde(default = "default_traffic_ack_timeout_ms")]
+    pub traffic_ack_timeout_ms: u64,
     /// 端口转发的监听地址；默认监听所有网卡。
     /// 只对内网开放转发时改成内网 IP（例如 `192.168.1.10` 或 `10.0.0.5`）。
     #[serde(default = "default_forward_bind")]
@@ -207,6 +237,12 @@ fn default_stats_query_command() -> String {
 fn default_stats_interval_secs() -> u64 {
     60
 }
+fn default_stats_query_timeout_ms() -> u64 {
+    crate::traffic::DEFAULT_STATS_QUERY_TIMEOUT_MS
+}
+fn default_traffic_ack_timeout_ms() -> u64 {
+    10_000
+}
 fn default_restart_timeout_secs() -> u64 {
     60
 }
@@ -219,8 +255,11 @@ fn default_health_check_interval_ms() -> u64 {
 fn default_health_check_timeout_ms() -> u64 {
     2000
 }
+fn default_health_check_startup_grace_ms() -> u64 {
+    5_000
+}
 fn default_xray_watchdog_interval_ms() -> u64 {
-    15_000
+    5_000
 }
 fn default_xray_watchdog_enabled() -> bool {
     true
@@ -394,11 +433,14 @@ mod tests {
             health_check_attempts: default_health_check_attempts(),
             health_check_interval_ms: default_health_check_interval_ms(),
             health_check_timeout_ms: default_health_check_timeout_ms(),
+            health_check_startup_grace_ms: default_health_check_startup_grace_ms(),
             xray_watchdog_interval_ms: default_xray_watchdog_interval_ms(),
             xray_watchdog_enabled: default_xray_watchdog_enabled(),
             tc_interface: None,
             tc_state_path: default_tc_state_path(),
             stats_interval_secs: default_stats_interval_secs(),
+            stats_query_timeout_ms: default_stats_query_timeout_ms(),
+            traffic_ack_timeout_ms: default_traffic_ack_timeout_ms(),
             forward_bind: default_forward_bind(),
             realm_bin: default_realm_bin(),
             realm_log_level: default_realm_log_level(),
@@ -568,6 +610,8 @@ mod tests {
             "不要依赖 statsquery 的 pattern 语义，过滤交给 Rust 侧"
         );
         assert_eq!(parsed.stats_interval_secs, 60);
+        assert_eq!(parsed.stats_query_timeout_ms, 2_000);
+        assert_eq!(parsed.traffic_ack_timeout_ms, 10_000);
     }
 
     /// 重启/健康检查必须有有限预算：默认单次 2s × 5 次，而不是旧的总共 1.2s；
@@ -580,7 +624,8 @@ mod tests {
         assert_eq!(parsed.health_check_attempts, 5);
         assert_eq!(parsed.health_check_interval_ms, 300);
         assert_eq!(parsed.health_check_timeout_ms, 2000);
-        assert_eq!(parsed.xray_watchdog_interval_ms, 15_000);
+        assert_eq!(parsed.health_check_startup_grace_ms, 5000);
+        assert_eq!(parsed.xray_watchdog_interval_ms, 5_000);
         assert!(parsed.xray_watchdog_enabled);
     }
 
@@ -592,16 +637,20 @@ mod tests {
              health_check_attempts = 8\n\
              health_check_interval_ms = 500\n\
              health_check_timeout_ms = 3000\n\
+             health_check_startup_grace_ms = 7000\n\
              xray_watchdog_interval_ms = 250\n\
-             xray_watchdog_enabled = false\n",
+             xray_watchdog_enabled = false\n\
+             stats_query_timeout_ms = 1200\n",
         )
         .unwrap();
         assert_eq!(parsed.restart_timeout_secs, 20);
         assert_eq!(parsed.health_check_attempts, 8);
         assert_eq!(parsed.health_check_interval_ms, 500);
         assert_eq!(parsed.health_check_timeout_ms, 3000);
+        assert_eq!(parsed.health_check_startup_grace_ms, 7000);
         assert_eq!(parsed.xray_watchdog_interval_ms, 250);
         assert!(!parsed.xray_watchdog_enabled);
+        assert_eq!(parsed.stats_query_timeout_ms, 1200);
     }
 
     #[test]
@@ -638,11 +687,13 @@ mod tests {
         let parsed: Config = toml::from_str(
             "master_url = \"http://127.0.0.1:8787\"\ntoken = \"t\"\n\
              stats_query_command = \"/tmp/fake-stats.sh\"\n\
-             stats_interval_secs = 5\n",
+             stats_interval_secs = 5\n\
+             traffic_ack_timeout_ms = 2500\n",
         )
         .unwrap();
         assert_eq!(parsed.stats_query_command, "/tmp/fake-stats.sh");
         assert_eq!(parsed.stats_interval_secs, 5);
+        assert_eq!(parsed.traffic_ack_timeout_ms, 2500);
     }
 
     #[test]

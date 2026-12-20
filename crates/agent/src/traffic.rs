@@ -11,6 +11,19 @@
 //! 建立基线后，Xray 重启会让计数器归零，表现为 `now < last`，此时按整份新
 //! 计数上报并 warn。
 //!
+//! 基线建立后才第一次出现的 email（新建用户，或建立基线时计数为 0 / 快照
+//! 未列出的存量用户）从 0 起算：把当前累计值整段作为 delta 上报，不能吞掉
+//! 第一段流量。此前没有任何报告覆盖这些字节，因此不会重复计费；没有观察到
+//! 计数器倒退，不置 `reset`。已存在于基线的 email 仍按差分 / 归零语义处理。
+//!
+//! # 统计命令超时 / 端口不可达
+//!
+//! 每次采样前，如果命令里有 `--server=<host:port>`，先做一次短超时 TCP
+//! 探测；端口不可达时立即返回错误并跳过本轮，不再等 `xray api statsquery`
+//! 内部约 3s 的 dial 超时。实际命令还有可配置的执行超时
+//! （`stats_query_timeout_ms`，默认 2s）；超时或探测失败都按采样失败处理：
+//! 不推进基线、不丢已有 pending / 冻结快照，下一轮重试。
+//!
 //! # pending / ack（审计 A7，协议 35 起由主控确认）
 //!
 //! 采样得到的增量先暂存成一份**未确认报告**（带 `seq`）。协议 35 起，只有
@@ -44,13 +57,21 @@
 //! 基线、不上报历史累计值。
 
 use std::collections::{HashMap, VecDeque};
+use std::net::{IpAddr, SocketAddr, TcpStream, ToSocketAddrs};
 use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result};
 use pierwave_proto::TrafficDelta;
 use serde::{Deserialize, Serialize};
 
-use crate::{command_output, run_program};
+use crate::{command_output, run_program_bounded};
+
+/// `stats_query_timeout_ms` 的默认值：单次 statsquery 命令最多等 2s。
+pub const DEFAULT_STATS_QUERY_TIMEOUT_MS: u64 = 2_000;
+
+/// 执行 statsquery 命令前的 TCP 探测预算（与健康恢复探测一致）。
+const STATS_TCP_PROBE_TIMEOUT: Duration = Duration::from_millis(300);
 
 /// 每个 email 的 (uplink, downlink) 累计计数。
 pub type Snapshot = HashMap<String, (u64, u64)>;
@@ -163,6 +184,8 @@ pub struct TrafficSampler {
     token_fingerprint: String,
     /// 注册 Ack 后的服务器 id；空 = 还没绑定（或旧文件没有该字段）。
     server_id: String,
+    /// 单次统计命令的执行超时；在 TCP 探测之后生效。
+    query_timeout: Duration,
 }
 
 impl Default for TrafficSampler {
@@ -184,7 +207,14 @@ impl TrafficSampler {
             state_path: None,
             token_fingerprint: String::new(),
             server_id: String::new(),
+            query_timeout: Duration::from_millis(DEFAULT_STATS_QUERY_TIMEOUT_MS),
         }
+    }
+
+    /// 设置单次 statsquery 命令的超时（0 或极小值按 1ms 下限处理）。
+    pub fn with_query_timeout(mut self, timeout: Duration) -> Self {
+        self.query_timeout = timeout.max(Duration::from_millis(1));
+        self
     }
 
     /// 从 `state_dir/traffic-state.json` 恢复待确认报告、冻结队列、基线与
@@ -363,7 +393,7 @@ impl TrafficSampler {
         if let Some(report) = self.stage_next_frozen() {
             return Ok(Some(report));
         }
-        let snapshot = query_stats(command)?;
+        let snapshot = query_stats(command, self.query_timeout)?;
         self.stage(snapshot);
         Ok(self.staged.as_ref().map(|staged| staged.report.clone()))
     }
@@ -378,7 +408,7 @@ impl TrafficSampler {
     ///
     /// 没有新字节（与最近一次快照相同）时不入队，避免重复空快照。
     pub fn freeze(&mut self, command: &str) -> Result<()> {
-        let snapshot = query_stats(command)?;
+        let snapshot = query_stats(command, self.query_timeout)?;
         let latest = self
             .frozen
             .back()
@@ -514,11 +544,11 @@ impl TrafficSampler {
                     reset = true;
                     (uplink, downlink)
                 }
-                // 基线建立后才第一次出现的 email：可能是刚创建的用户，也可能是
-                // 建立基线时那一刻快照里没有的存量用户，两者无法区分。
-                // 按「不重复计费」优先：只对齐基线，不把累计值当增量上报；
-                // 从下一轮起正常差分。
-                None => (0, 0),
+                // 基线建立后才第一次出现的 email：可能是刚创建的用户，也可能
+                // 是建立基线时计数为 0 / 快照里没有的存量用户。两者此前都
+                // 没有任何已上报的字节，这段累计值应完整计入（从 0 起算），
+                // 不能吞掉第一段；不是计数器倒退，不置 reset。
+                None => (uplink, downlink),
             };
             if delta_up > 0 || delta_down > 0 {
                 deltas.push(TrafficDelta {
@@ -619,12 +649,72 @@ fn parse_name(name: &str) -> Option<(&str, &str)> {
     Some((email, direction))
 }
 
-/// 执行命令并解析 stdout；失败时把 stderr 带进错误信息，便于排查。
-fn query_stats(command: &str) -> Result<Snapshot> {
+/// 执行统计命令前，对命令里的 `--server=<host:port>` 做短超时 TCP 探测。
+///
+/// 返回 `None` 表示命令里没有可解析地址 / 主机名解析失败，沿用原命令路径；
+/// `Some(Ok(()))` 表示端口可连，继续执行 statsquery；`Some(Err)` 表示端口
+/// 不可达，立即按采样失败跳过，不再等 CLI 内部约 3s 的 dial 超时。
+fn probe_stats_server_tcp(command: &str, timeout: Duration) -> Option<Result<(), String>> {
+    let (host, port) = crate::parse_health_server_target(command)?;
+    let addresses: Vec<SocketAddr> = match host.parse::<IpAddr>() {
+        Ok(ip) => vec![SocketAddr::new(ip, port)],
+        Err(_) => {
+            let addresses: Vec<SocketAddr> =
+                (host.as_str(), port).to_socket_addrs().ok()?.collect();
+            if addresses.is_empty() {
+                return None;
+            }
+            addresses
+        }
+    };
+    let deadline = Instant::now() + timeout;
+    let mut last_error = None;
+    for address in addresses {
+        let now = Instant::now();
+        if now >= deadline {
+            break;
+        }
+        match TcpStream::connect_timeout(&address, deadline.saturating_duration_since(now)) {
+            Ok(stream) => {
+                drop(stream);
+                return Some(Ok(()));
+            }
+            Err(error) => last_error = Some((address, error)),
+        }
+    }
+    let detail = match last_error {
+        Some((address, error)) => format!(
+            "TCP 探测 {address} 失败（{}ms 预算）/ TCP probe failed within {}ms: {error}",
+            timeout.as_millis(),
+            timeout.as_millis()
+        ),
+        None => format!(
+            "TCP 探测超时（{}ms）/ TCP probe timed out after {}ms",
+            timeout.as_millis(),
+            timeout.as_millis()
+        ),
+    };
+    Some(Err(detail))
+}
+
+/// 执行命令并解析 stdout；失败（含超时 / 端口不可达）时返回错误，不推进基线。
+fn query_stats(command: &str, timeout: Duration) -> Result<Snapshot> {
     if command.trim().is_empty() {
         anyhow::bail!("stats_query_command 为空，跳过流量采样");
     }
-    let output = run_program(command, None)?;
+    let probe_timeout = STATS_TCP_PROBE_TIMEOUT.min(timeout);
+    if let Some(Err(detail)) = probe_stats_server_tcp(command, probe_timeout) {
+        anyhow::bail!(
+            "stats API 端口不可达，跳过本轮流量采样（未执行命令，保留基线 / pending）/ stats API port unreachable; skipped this sample without running the command: {detail}"
+        );
+    }
+    let output = run_program_bounded(command, None, timeout).with_context(|| {
+        format!(
+            "执行 statsquery 命令失败或超时（{}ms）/ statsquery command failed or timed out after {}ms",
+            timeout.as_millis(),
+            timeout.as_millis()
+        )
+    })?;
     if !output.status.success() {
         let detail = command_output(&output);
         anyhow::bail!("statsquery 命令失败（{}）{detail}", output.status);
@@ -760,19 +850,69 @@ mod tests {
         assert!(empty.deltas.is_empty());
         assert!(!empty.reset);
 
-        // 基线建立后才第一次出现的用户：不能把 Xray 自启动以来的累计值
-        // 当成增量整份上报，这一轮只给该用户对齐基线。
+        // 基线建立后才第一次出现的用户（空快照时计数为 0 的存量用户，或新建
+        // 用户）：此前没有被上报过，当前累计值必须从 0 起算整段上报，
+        // 否则第一段流量会被吞掉。
         let first_seen = sampler.stage(snap(&[("new@n", (1000, 500))]));
-        assert!(
-            first_seen.deltas.is_empty(),
-            "首次出现的用户只建立基线，不报全量"
+        assert_eq!(
+            delta_of(&first_seen, "new@n"),
+            (1000, 500),
+            "首次出现的用户必须从 0 起算上报当前累计值"
         );
         assert!(!first_seen.reset);
+        sampler.ack();
 
         // 从下一轮起正常差分，只报增量。
         let grown = sampler.stage(snap(&[("new@n", (1500, 800))]));
         assert_eq!(delta_of(&grown, "new@n"), (500, 300));
         assert!(!grown.reset);
+    }
+
+    /// 真实回归：基线只有旧用户，新用户首次 snapshot 是 100/200 → 必须上报
+    /// 100/200；下一轮只报增量；完全不变的快照不产生 pending。
+    #[test]
+    fn new_email_absent_from_baseline_reports_its_first_segment_once() {
+        let mut sampler = TrafficSampler::new();
+        sampler.stage(snap(&[("old@n", (1000, 500))]));
+
+        let first = sampler.stage(snap(&[("old@n", (1000, 500)), ("new@n", (100, 200))]));
+        assert_eq!(delta_of(&first, "new@n"), (100, 200));
+        assert_eq!(delta_of(&first, "old@n"), (0, 0));
+        assert!(!first.reset, "新 email 不是计数器倒退");
+        assert_eq!(sampler.pending_seq(), Some(1));
+        sampler.ack();
+
+        let unchanged = sampler.stage(snap(&[("old@n", (1000, 500)), ("new@n", (100, 200))]));
+        assert!(unchanged.deltas.is_empty());
+        assert!(sampler.pending().is_none(), "空增量不能产生 pending / seq");
+        assert_eq!(sampler.pending_seq(), None);
+
+        let grown = sampler.stage(snap(&[("old@n", (1000, 500)), ("new@n", (140, 250))]));
+        assert_eq!(delta_of(&grown, "new@n"), (40, 50));
+        assert!(!grown.reset);
+    }
+
+    /// Xray 重启后旧用户名下暂时缺失：旧基线必须保留（重新出现且更小时按
+    /// reset 全量上报），同时新用户在缺失期间首次出现的第一段仍要计入。
+    #[test]
+    fn restart_with_missing_old_user_still_counts_new_email_and_preserves_old_baseline() {
+        let mut sampler = TrafficSampler::new();
+        sampler.stage(snap(&[("old@n", (1000, 500))]));
+
+        let new_only = sampler.stage(snap(&[("new@n", (100, 200))]));
+        assert_eq!(delta_of(&new_only, "new@n"), (100, 200));
+        assert!(!new_only.reset);
+        sampler.ack();
+        assert_eq!(
+            sampler.baseline().get("old@n"),
+            Some(&(1000, 500)),
+            "快照缺失不能丢掉旧用户的已确认基线"
+        );
+
+        let reappeared = sampler.stage(snap(&[("old@n", (300, 100)), ("new@n", (100, 200))]));
+        assert!(reappeared.reset, "旧用户重新出现且计数更小 = 计数器归零");
+        assert_eq!(delta_of(&reappeared, "old@n"), (300, 100));
+        assert_eq!(delta_of(&reappeared, "new@n"), (0, 0));
     }
 
     #[test]
@@ -999,7 +1139,7 @@ mod tests {
     fn failed_sample_does_not_overwrite_baseline() {
         let dir = TempDir::new();
         let script = dir.script();
-        let command = script.to_str().unwrap().to_string();
+        let command = format!("sh {}", script.display());
         let mut sampler = TrafficSampler::new();
 
         write_script(
@@ -1049,7 +1189,7 @@ mod tests {
     fn freeze_while_pending_queues_snapshots_without_overwriting_the_pending_report() {
         let dir = TempDir::new();
         let script = dir.script();
-        let command = script.to_str().unwrap().to_string();
+        let command = format!("sh {}", script.display());
         let mut sampler = TrafficSampler::new();
 
         write_script(
@@ -1135,7 +1275,7 @@ mod tests {
     fn freeze_without_pending_stages_a_report_for_immediate_send() {
         let dir = TempDir::new();
         let script = dir.script();
-        let command = script.to_str().unwrap().to_string();
+        let command = format!("sh {}", script.display());
         let mut sampler = TrafficSampler::new();
 
         write_script(
@@ -1325,7 +1465,7 @@ mod tests {
     fn persisted_frozen_queue_survives_restart_in_order() {
         let dir = TempDir::new();
         let script = dir.script();
-        let command = script.to_str().unwrap().to_string();
+        let command = format!("sh {}", script.display());
         let token = "token-a";
 
         write_script(
@@ -1360,5 +1500,130 @@ mod tests {
         assert_eq!(pending_delta_of(&second, EMAIL), (3000, 3800));
         assert!(restarted.confirm(2));
         assert_eq!(restarted.baseline().get(EMAIL), Some(&(4500, 4500)));
+    }
+
+    #[cfg(unix)]
+    fn closed_local_port() -> u16 {
+        let listener = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let port = listener.local_addr().unwrap().port();
+        drop(listener);
+        port
+    }
+
+    /// 端口不可达时 TCP 探测必须快速失败：不执行（更不等待）原命令，不改
+    /// 基线、不产生 pending；已有 pending 时 freeze 失败也不能丢掉它。
+    #[cfg(unix)]
+    #[test]
+    fn unreachable_stats_port_fails_fast_without_running_command_or_touching_state() {
+        let dir = TempDir::new();
+        let script = dir.script();
+        let log = dir.0.join("stats.ran");
+        write_script(
+            &script,
+            &format!("#!/bin/sh\necho ran >> \"{}\"\nsleep 5\n", log.display()),
+        );
+        let port = closed_local_port();
+        let command = format!("sh {} --server=127.0.0.1:{port}", script.display());
+        let mut sampler = TrafficSampler::new();
+
+        let started = Instant::now();
+        assert!(
+            sampler.next_report(&command).is_err(),
+            "端口不可达必须按采样失败处理"
+        );
+        let elapsed = started.elapsed();
+        assert!(
+            elapsed < Duration::from_secs(1),
+            "TCP 探测失败必须快速返回，不能等命令的 3s dial 超时，实际 {elapsed:?}"
+        );
+        assert!(!log.exists(), "TCP 探测失败后不能执行原 statsquery 命令");
+        assert!(sampler.baseline().is_empty());
+        assert!(sampler.pending().is_none());
+
+        sampler.stage(snap(&[("a@n", (1000, 500))]));
+        let started = Instant::now();
+        assert!(sampler.next_report(&command).is_err());
+        assert!(started.elapsed() < Duration::from_secs(1));
+        assert_eq!(
+            sampler.baseline().get("a@n"),
+            Some(&(1000, 500)),
+            "端口不可达不能推进/覆盖基线"
+        );
+        assert!(sampler.pending().is_none());
+
+        let pending = sampler
+            .stage_report(snap(&[("a@n", (1500, 700))]))
+            .expect("有增量必须产生待发送报告");
+        assert!(sampler.freeze(&command).is_err());
+        assert_eq!(
+            sampler.pending_seq(),
+            Some(pending.seq),
+            "端口不可达不能吞掉已有 pending"
+        );
+        assert_eq!(
+            pending_delta_of(sampler.pending().unwrap(), "a@n"),
+            (500, 200)
+        );
+        assert!(!sampler.has_frozen());
+    }
+
+    /// 端口能连上时必须继续执行原 statsquery 命令，不能误伤正常采样。
+    #[cfg(unix)]
+    #[test]
+    fn open_stats_port_still_runs_stats_command() {
+        let dir = TempDir::new();
+        let script = dir.script();
+        write_script(
+            &script,
+            &format!("#!/bin/sh\ncat <<'JSON'\n{}\nJSON\n", json(1000, 500)),
+        );
+        let listener = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let command = format!("sh {} --server=127.0.0.1:{port}", script.display());
+        let mut sampler = TrafficSampler::new();
+
+        assert!(sampler.next_report(&command).unwrap().is_none());
+        assert_eq!(sampler.baseline().get(EMAIL), Some(&(1000, 500)));
+        drop(listener);
+    }
+
+    /// 命令卡住时按配置的超时（这里 200ms）结束，按采样失败处理，不推进
+    /// 基线；已有 pending 时 freeze 超时同样不能吞掉 pending。
+    #[cfg(unix)]
+    #[test]
+    fn hanging_stats_command_times_out_fast_without_touching_baseline_or_pending() {
+        let dir = TempDir::new();
+        let script = dir.script();
+        write_script(&script, "#!/bin/sh\nexec sleep 5\n");
+        let command = format!("sh {}", script.display());
+        let mut sampler = TrafficSampler::new().with_query_timeout(Duration::from_millis(200));
+        sampler.stage(snap(&[("a@n", (1000, 500))]));
+
+        let started = Instant::now();
+        let error = sampler.next_report(&command).unwrap_err();
+        let elapsed = started.elapsed();
+        assert!(
+            elapsed < Duration::from_secs(2),
+            "超时后必须快速返回，实际 {elapsed:?}"
+        );
+        assert!(
+            error.to_string().contains("超时") || error.to_string().contains("timed out"),
+            "{error:#}"
+        );
+        assert_eq!(sampler.baseline().get("a@n"), Some(&(1000, 500)));
+        assert!(sampler.pending().is_none());
+
+        let pending = sampler
+            .stage_report(snap(&[("a@n", (1500, 700))]))
+            .expect("有增量必须产生待发送报告");
+        let started = Instant::now();
+        assert!(sampler.freeze(&command).is_err());
+        assert!(started.elapsed() < Duration::from_secs(2));
+        assert_eq!(sampler.pending_seq(), Some(pending.seq));
+        assert!(!sampler.has_frozen());
+        assert_eq!(
+            pending_delta_of(sampler.pending().unwrap(), "a@n"),
+            (500, 200)
+        );
     }
 }

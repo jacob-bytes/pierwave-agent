@@ -27,12 +27,21 @@ use std::time::{Duration, Instant};
 use anyhow::{anyhow, bail, Context, Result};
 use pierwave_common::release::{is_newer, verify_asset, verify_manifest};
 use pierwave_proto::AgentUpgradePlan;
+use serde::{Deserialize, Serialize};
 use tokio::io::AsyncWriteExt;
 
 /// 升级成功标记：新版本收到主控 Ack 后写入。
 pub const OK_MARKER_FILE: &str = "upgrade-ok";
 /// 升级进行中标记：替换前写入，用来告诉重启后的新进程「这次启动需要确认」。
 pub const PENDING_MARKER_FILE: &str = "upgrade-pending";
+/// 失败目标版本标记：同版本在冷却窗口内不再自动下载 / 重装。
+pub const FAILED_MARKER_FILE: &str = "upgrade-failed";
+/// 失败目标版本的冷却时间（秒）。
+///
+/// 必须大于主控等待升级回执的默认 900 秒：目标还在的这段时间里，Agent 不能
+/// 反复下载安装同一个已经被看门狗回滚的坏版本。冷却到期后允许再试一次；
+/// 主控清空目标或换成新版本则立即清除记录。
+pub const FAILED_TARGET_COOLDOWN_SECS: u64 = 1800;
 /// 看门狗 helper 后缀：放在二进制同目录，避免 /var/lib 被挂 noexec 时无法执行。
 const HELPER_SUFFIX: &str = ".rollback-helper";
 /// 旧二进制备份后缀；helper 靠它反推线上路径。
@@ -181,8 +190,14 @@ pub struct UpgradeContext {
     pub watchdog: Option<WatchdogConfig>,
     /// 撤销 / 停服的共享停止标志。下载 await 点由外层取消；验证通过后的
     /// 同步落盘、注册看门狗、替换与重启阶段也在检查点读取它，尽量在写盘前
-    /// 或重启前退出。`None` = 测试/无外部停止控制。
+    /// 或替换前退出。替换（rename）成功即视为已提交：之后 stop 标志不能再
+    /// 取消这次替换，也不能把旧二进制换回来。`None` = 测试/无外部停止控制。
     pub stop: Option<Arc<AtomicBool>>,
+    /// 已提交标记：rename 成功后由 `run` 置 true，并跨升级 worker 共享。
+    /// 自升级的 `systemctl restart` 会向当前进程发 SIGTERM，信号处理路径
+    /// 同样会置 stop；worker 用此标记区分「尚未提交，可以撤销」与
+    /// 「已经提交，停止信号只是重启的一部分」。`None` = 测试不需要。
+    pub committed: Option<Arc<AtomicBool>>,
 }
 
 /// 纯逻辑：目标版本比当前新才升级。
@@ -199,6 +214,99 @@ pub fn should_upgrade(plan_version: &str, current_version: &str) -> bool {
 pub const FIRST_RETRY_DELAY_SECS: u64 = 30;
 /// 升级连续失败后的重试间隔上限（直到成功或目标版本变化）。
 pub const RETRY_DELAY_SECS: u64 = 300;
+
+/// 持久化的失败目标版本记录（`<upgrade_state_dir>/upgrade-failed`）。
+///
+/// 时间用 Unix 秒而不是 `Instant`：进程 / 主机重启后仍能算出冷却截止点。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FailedTarget {
+    pub version: String,
+    pub failed_at: u64,
+}
+
+impl FailedTarget {
+    /// 该失败记录针对 `version` 还要冷却多久；`None` = 不阻止（版本不同或已过期）。
+    pub fn remaining(&self, version: &str, now_unix: u64) -> Option<Duration> {
+        if !same_version(&self.version, version) {
+            return None;
+        }
+        let until = self.failed_at.saturating_add(FAILED_TARGET_COOLDOWN_SECS);
+        (now_unix < until).then(|| Duration::from_secs(until - now_unix))
+    }
+}
+
+/// 版本按 `is_newer` 的规则比较：忽略可选 `v` 前缀与数字段等价写法。
+pub fn same_version(a: &str, b: &str) -> bool {
+    !is_newer(a, b) && !is_newer(b, a)
+}
+
+pub fn unix_now_secs() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|elapsed| elapsed.as_secs())
+        .unwrap_or(0)
+}
+
+/// 读取持久化的失败目标版本；文件缺失 / 损坏都按「没有记录」处理并只 warn。
+pub fn read_failed_target(state_dir: &Path) -> Option<FailedTarget> {
+    let path = state_dir.join(FAILED_MARKER_FILE);
+    let raw = match std::fs::read_to_string(&path) {
+        Ok(raw) => raw,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return None,
+        Err(error) => {
+            tracing::warn!(
+                path = %path.display(),
+                %error,
+                "读取升级失败标记失败，按无记录处理 / failed to read the upgrade failure marker; treating it as absent"
+            );
+            return None;
+        }
+    };
+    match serde_json::from_str::<FailedTarget>(&raw) {
+        Ok(record) if !record.version.trim().is_empty() => Some(record),
+        Ok(_) => {
+            tracing::warn!(
+                path = %path.display(),
+                "升级失败标记缺少版本，按无记录处理 / upgrade failure marker has no version; treating it as absent"
+            );
+            None
+        }
+        Err(error) => {
+            tracing::warn!(
+                path = %path.display(),
+                %error,
+                "升级失败标记损坏，按无记录处理 / upgrade failure marker is corrupt; treating it as absent"
+            );
+            None
+        }
+    }
+}
+
+/// 原子写入失败目标版本（目录 0700、文件 0600，fsync + rename）。
+pub fn write_failed_target(state_dir: &Path, version: &str) -> Result<()> {
+    if version.trim().is_empty() {
+        bail!("升级失败标记的版本不能为空");
+    }
+    let record = FailedTarget {
+        version: version.trim().to_string(),
+        failed_at: unix_now_secs(),
+    };
+    let bytes = serde_json::to_vec(&record).context("序列化升级失败标记失败")?;
+    crate::state::write_atomic(&state_dir.join(FAILED_MARKER_FILE), &bytes)
+}
+
+/// 清除失败目标版本标记；不存在时是幂等的。
+pub fn clear_failed_target(state_dir: &Path) -> Result<()> {
+    let path = state_dir.join(FAILED_MARKER_FILE);
+    match std::fs::remove_file(&path) {
+        Ok(()) => Ok(()),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(error) => Err(anyhow!(
+            "删除升级失败标记失败（{}）：{error}",
+            path.display()
+        )),
+    }
+}
 
 /// 同一目标版本的升级重试状态。
 ///
@@ -501,6 +609,16 @@ pub async fn run<D: Downloader + ?Sized>(
         };
     }
 
+    // rename 成功 = 替换已提交。从这里开始，任何停止信号（包括自升级
+    // `systemctl restart` 向当前进程发出的 SIGTERM）都不能再取消这次替换或
+    // 把旧二进制换回去；否则重启后的服务又会运行旧版本，甚至循环升级。
+    mark_committed(ctx);
+    if stop_requested(ctx) {
+        tracing::warn!(
+            "升级已提交（二进制已替换）：忽略停止信号，不回滚旧二进制 / upgrade already committed (binary replaced); ignoring the stop signal instead of rolling back"
+        );
+    }
+
     tracing::info!(version = %plan.version, "agent binary replaced, restarting");
     // 注意：这里**不能**根据重启命令的非 0 退出码回滚。
     // `systemctl restart` 会停掉当前 service 的 cgroup，命令自己也可能被一起杀掉，
@@ -508,21 +626,11 @@ pub async fn run<D: Downloader + ?Sized>(
     // 重启是否真的成功交给看门狗判断：新进程 120 秒内没有 Ack 写 upgrade-ok
     // 才会回滚。命令失败只记日志，进程照常退出，systemd 的 Restart=always 会拉起。
     //
-    // 但**共享 stop 置位**（撤销/停服）不是普通的命令失败：worker 必须杀掉
-    // 命令、取消看门狗并把旧二进制换回去，不能让撤销后的进程继续触发重启。
-    // 重启命令本身现在受 `restart_timeout` 约束，并由 `run_program_until_stopped`
-    // 每 10ms 检查 stop；不再和旧实现一样阻塞到 systemctl 自己退出。
+    // 替换已经提交，restart 命令本身只受 `restart_timeout` 约束，不再因为
+    // stop 标志被杀：自升级的 `systemctl restart` 会停掉当前 service 并给
+    // 本进程发 SIGTERM，那个信号不是撤销。若这里把 stop 当撤销而回滚，就会
+    // 把刚升级好的版本又换回旧二进制。是否成功仍交给看门狗与新进程 Ack。
     let restart = run_restart_controlled(ctx);
-    if stop_requested(ctx) {
-        return rollback_stopped_restart(
-            ctx,
-            &new_path,
-            &pending_marker,
-            &helper_path,
-            &backup_path,
-            registered_watchdog.as_deref(),
-        );
-    }
     match restart {
         Ok(()) => tracing::info!(
             version = %plan.version,
@@ -537,37 +645,6 @@ pub async fn run<D: Downloader + ?Sized>(
     Ok(UpgradeOutcome::Upgraded {
         version: plan.version.clone(),
     })
-}
-
-/// 重启命令执行期间 / 之后发现 stop：取消看门狗、还原旧二进制并清理暂存。
-///
-/// 只能尽力恢复：若 systemd 已经把重启任务派发出去，杀掉 `systemctl` 客户端
-/// 不能撤回 PID1 上已入队的 job；但把旧二进制换回去后，即便服务被拉起也
-/// 不会运行刚替换的新版本（详见 docs/AGENT-STATE.md 的剩余窗口）。
-fn rollback_stopped_restart(
-    ctx: &UpgradeContext,
-    new_path: &Path,
-    pending_marker: &Path,
-    helper_path: &Path,
-    backup_path: &Path,
-    registered_watchdog: Option<&str>,
-) -> Result<UpgradeOutcome> {
-    if let Some(unit) = registered_watchdog {
-        stop_watchdog(unit);
-    }
-    let rollback = rollback_installed(&ctx.current_exe, backup_path, &ctx.state_dir);
-    cleanup_staging(new_path, pending_marker, helper_path);
-    tracing::warn!(
-        "升级在重启命令执行中被撤销/停服停止，已终止重启并还原旧二进制 / upgrade stopped while the restart command was running; restart killed and previous binary restored"
-    );
-    match rollback {
-        Ok(()) => Err(anyhow!(
-            "升级已停止（撤销/停服），已终止重启并还原旧二进制 / upgrade stopped (revoked/shutdown); restart killed and previous binary restored"
-        )),
-        Err(re) => Err(anyhow!(
-            "升级已停止（撤销/停服），已终止重启，但还原旧二进制失败（{re}）/ upgrade stopped (revoked/shutdown); restart killed but restoring the previous binary failed ({re})"
-        )),
-    }
 }
 
 async fn download_utf8<D: Downloader + ?Sized>(
@@ -736,6 +813,11 @@ pub fn startup_check(
     let ok = ok_marker(state_dir);
     let pending = pending_marker(state_dir);
     if ok.exists() {
+        // 这是上一次升级已成功确认的标记；即使之前同一版本失败过（冷却后重试
+        // 成功），失败记录也结束了。
+        if let Err(error) = clear_failed_target(state_dir) {
+            tracing::warn!(%error, "清除升级失败标记失败（继续启动）/ failed to clear the upgrade failure marker");
+        }
         // 升级确认后如果很快又重启，旧的看门狗 timer 可能还没到点。
         // 这时删掉 ok 会让它把好版本回滚，所以窗口内只记录、不删除。
         if let Some(age) = marker_age_secs(&ok) {
@@ -768,10 +850,22 @@ pub fn startup_check(
     if target.is_empty() || is_newer(target, current_version) {
         std::fs::remove_file(&pending)
             .with_context(|| format!("删除遗留的升级标记失败: {}", pending.display()))?;
+        // 有 pending 但当前版本仍是旧版本：说明替换后没来得及确认（看门狗已
+        // 回滚 / 新二进制没起来）。记下这个失败目标，重启后的 UpgradeControl
+        // 读取它，在主控目标未变时不再自动下载同一个坏版本。
+        if !target.is_empty() {
+            if let Err(error) = write_failed_target(state_dir, target) {
+                tracing::warn!(
+                    target,
+                    %error,
+                    "写入升级失败标记失败（继续启动）/ failed to record the upgrade failure marker"
+                );
+            }
+        }
         tracing::warn!(
             target,
             current = current_version,
-            "发现未完成的升级标记，但当前仍是旧版本；已清理，等待主控重新下发"
+            "发现未完成的升级标记，但当前仍是旧版本；已记录失败目标并清理，等待主控变更目标或清除目标"
         );
     } else {
         tracing::info!(
@@ -796,6 +890,9 @@ pub fn confirm_upgrade(state_dir: &Path, watchdog_unit: Option<&str>) -> Result<
     std::fs::write(&ok, b"ok\n")
         .with_context(|| format!("写入 upgrade-ok 失败: {}", ok.display()))?;
     let _ = std::fs::remove_file(&pending);
+    if let Err(error) = clear_failed_target(state_dir) {
+        tracing::warn!(%error, "确认升级成功后清除失败标记失败 / failed to clear the upgrade failure marker after confirmation");
+    }
     if let Some(unit) = watchdog_unit {
         stop_watchdog(unit);
     }
@@ -869,7 +966,21 @@ pub fn rollback_check_with(
     })?;
     make_executable(&live)?;
     if let Some(dir) = ok_marker.parent() {
-        let _ = std::fs::remove_file(dir.join(PENDING_MARKER_FILE));
+        let pending = dir.join(PENDING_MARKER_FILE);
+        let target = std::fs::read_to_string(&pending).unwrap_or_default();
+        let target = target.trim();
+        let _ = std::fs::remove_file(&pending);
+        // 这是看门狗真正执行回滚的路径：趁还活着先把失败目标写盘，
+        // 这样即使下面的重启命令失败，下一次启动也不会重装同一版本。
+        if !target.is_empty() {
+            if let Err(error) = write_failed_target(dir, target) {
+                tracing::warn!(
+                    target,
+                    %error,
+                    "看门狗回滚后写入升级失败标记失败 / failed to record the upgrade failure marker after rollback"
+                );
+            }
+        }
     }
     tracing::warn!(
         binary = %live.display(),
@@ -944,19 +1055,17 @@ fn run_restart(command: &str) -> Result<()> {
     bail!("`{command}` 执行失败（{}）：{detail}", out.status)
 }
 
-/// 升级 worker 的 restart：受 stop 与 `restart_timeout` 双重约束。
+/// 升级 worker 的 restart：只受 `restart_timeout` 约束。
 ///
-/// 与看门狗回滚路径的 [`run_restart`] 不同，这里命令可以被 stop 立即杀掉
-/// （`run_program_until_stopped` 轮询共享标志并 kill 子进程）。
+/// 此函数只会在替换已提交后调用，所以不能再用共享 stop 杀它（自升级的
+/// SIGTERM 不能取消已提交的替换）。与看门狗回滚路径的 [`run_restart`] 一样
+/// 用 bounded 版本，但保留 timeout 留给测试 / 运维作为硬上限。
 fn run_restart_controlled(ctx: &UpgradeContext) -> Result<()> {
     let command = &ctx.restart_command;
     if command.trim().is_empty() {
         bail!("升级重启命令为空");
     }
-    let out = match ctx.stop.as_deref() {
-        Some(stop) => crate::run_program_until_stopped(command, stop, ctx.restart_timeout)?,
-        None => crate::run_program_bounded(command, None, ctx.restart_timeout)?,
-    };
+    let out = crate::run_program_bounded(command, None, ctx.restart_timeout)?;
     if out.status.success() {
         return Ok(());
     }
@@ -1011,6 +1120,13 @@ fn stop_requested(ctx: &UpgradeContext) -> bool {
     ctx.stop
         .as_ref()
         .is_some_and(|stop| stop.load(Ordering::SeqCst))
+}
+
+/// 标记「二进制替换已提交」。之后 stop 只是停服 / 重启信号，不再回滚。
+fn mark_committed(ctx: &UpgradeContext) {
+    if let Some(committed) = &ctx.committed {
+        committed.store(true, Ordering::SeqCst);
+    }
 }
 
 fn marker_age_secs(marker: &Path) -> Option<u64> {
@@ -1163,6 +1279,7 @@ mod tests {
             public_key: public.into(),
             watchdog: None,
             stop: None,
+            committed: None,
         }
     }
 
@@ -1314,11 +1431,12 @@ mod tests {
         );
     }
 
-    /// 重启命令执行中收到撤销/停服 stop：必须杀掉命令、取消看门狗并还原
-    /// 旧二进制，不能把新版本留在磁盘上让撤销后重启继续生效。
+    /// 重启命令执行中收到 stop（等价于自升级 `systemctl restart` 向当前进程
+    /// 发出的 SIGTERM）：替换已经提交，不能杀掉重启命令、不能清 pending /
+    /// 删除备份，更不能把旧二进制换回来（否则重启后又是旧版本、可能循环升级）。
     #[cfg(unix)]
     #[tokio::test]
-    async fn stop_during_restart_kills_command_and_restores_previous_binary() {
+    async fn stop_during_committed_restart_is_ignored_and_keeps_new_binary() {
         use std::os::unix::fs::PermissionsExt;
 
         let dir = TempDir::new();
@@ -1334,11 +1452,11 @@ mod tests {
             .with(&target.asset_url, asset);
 
         let marker = dir.path().join("restart-started");
-        let script = dir.path().join("hang-restart.sh");
+        let script = dir.path().join("restart.sh");
         std::fs::write(
             &script,
             format!(
-                "#!/bin/sh\necho started > {}\nexec sleep 30\n",
+                "#!/bin/sh\necho started > {}\nsleep 0.4\nexit 0\n",
                 marker.display()
             ),
         )
@@ -1346,14 +1464,17 @@ mod tests {
         std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
 
         let stop = Arc::new(AtomicBool::new(false));
+        let committed = Arc::new(AtomicBool::new(false));
         let mut ctx = context(&live, &state, "0.5.0", &public);
         ctx.stop = Some(stop.clone());
+        ctx.committed = Some(committed.clone());
         ctx.restart_command = script.display().to_string();
-        ctx.restart_timeout = Duration::from_secs(10);
+        ctx.restart_timeout = Duration::from_secs(5);
 
         let marker_seen = Arc::new(Mutex::new(None::<Instant>));
         let stopper = {
             let stop = Arc::clone(&stop);
+            let committed = Arc::clone(&committed);
             let marker = marker.clone();
             let marker_seen = Arc::clone(&marker_seen);
             std::thread::spawn(move || {
@@ -1363,42 +1484,43 @@ mod tests {
                     std::thread::sleep(Duration::from_millis(10));
                 }
                 *marker_seen.lock().unwrap() = Some(Instant::now());
+                assert!(
+                    committed.load(Ordering::SeqCst),
+                    "重启命令启动前必须先标记替换已提交"
+                );
                 stop.store(true, Ordering::SeqCst);
             })
         };
 
         let started = Instant::now();
-        let err = run(&target, &ctx, &downloader).await.unwrap_err();
+        let outcome = run(&target, &ctx, &downloader).await.unwrap();
         stopper.join().unwrap();
 
-        assert!(
-            format!("{err:#}").contains("停止"),
-            "应返回明确的停止原因：{err:#}"
+        assert_eq!(
+            outcome,
+            UpgradeOutcome::Upgraded {
+                version: "0.6.0".into()
+            },
+            "已提交的升级不能因为 stop 变成取消"
         );
         let marker_time = marker_seen.lock().unwrap().expect("restart 命令已启动");
         assert!(
-            marker_time.elapsed() < Duration::from_secs(5),
-            "stop 后必须终止卡住的 restart 命令，实际 {:?}（总耗时 {:?}）",
+            marker_time.elapsed() >= Duration::from_millis(300),
+            "stop 不能杀掉已提交替换后的 restart 命令，实际 {:?}（总耗时 {:?}）",
             marker_time.elapsed(),
             started.elapsed()
         );
+        assert_eq!(read(&live), asset, "已提交的替换不能被 stop 回滚成旧二进制");
         assert_eq!(
-            read(&live),
+            read(&with_suffix(&live, BACKUP_SUFFIX)),
             b"old-agent",
-            "撤销后必须把新二进制还原成旧版本"
+            "备份必须留给看门狗 / 新进程确认使用"
         );
         assert!(
-            !with_suffix(&live, BACKUP_SUFFIX).exists(),
-            "回滚后备份应已消费"
+            state.join(PENDING_MARKER_FILE).exists(),
+            "pending 必须保留给新进程启动 / Ack 确认"
         );
-        assert!(
-            !state.join(PENDING_MARKER_FILE).exists(),
-            "回滚后不能残留升级进行中标记"
-        );
-        assert!(
-            !with_suffix(&live, NEW_SUFFIX).exists(),
-            "回滚后不能残留 .new"
-        );
+        assert!(committed.load(Ordering::SeqCst));
     }
 
     #[tokio::test]
@@ -1624,6 +1746,79 @@ mod tests {
     }
 
     #[test]
+    fn failed_target_cooldown_blocks_only_the_same_version_until_expiry() {
+        let record = FailedTarget {
+            version: "0.6.0".into(),
+            failed_at: 1_000,
+        };
+        assert_eq!(
+            record.remaining("0.6.0", 1_000),
+            Some(Duration::from_secs(FAILED_TARGET_COOLDOWN_SECS))
+        );
+        assert_eq!(
+            record.remaining("v0.6.0", 1_000),
+            Some(Duration::from_secs(FAILED_TARGET_COOLDOWN_SECS)),
+            "同一版本的可选 v 前缀不能绕过冷却"
+        );
+        assert_eq!(
+            record.remaining("0.6.0", 1_000 + FAILED_TARGET_COOLDOWN_SECS - 1),
+            Some(Duration::from_secs(1))
+        );
+        assert_eq!(
+            record.remaining("0.6.0", 1_000 + FAILED_TARGET_COOLDOWN_SECS),
+            None,
+            "冷却到期后必须允许再试，不能永久拒绝"
+        );
+        assert_eq!(
+            record.remaining("0.6.1", 1_000),
+            None,
+            "目标版本变化必须恢复升级"
+        );
+    }
+
+    #[test]
+    fn failed_target_marker_round_trips_privately_and_clears() {
+        let dir = TempDir::new();
+        let state = dir.path().join("state");
+        assert!(read_failed_target(&state).is_none());
+
+        write_failed_target(&state, "0.6.0").unwrap();
+        let path = state.join(FAILED_MARKER_FILE);
+        assert_eq!(read_failed_target(&state).unwrap().version, "0.6.0");
+        #[cfg(unix)]
+        assert_eq!(mode(&path) & 0o777, 0o600, "失败标记必须只属主可读写");
+
+        // 损坏文件按「无记录」处理，不阻断启动。
+        std::fs::write(&path, b"not-json").unwrap();
+        assert!(read_failed_target(&state).is_none());
+
+        clear_failed_target(&state).unwrap();
+        assert!(!path.exists());
+        clear_failed_target(&state).unwrap();
+    }
+
+    #[test]
+    fn startup_check_records_failed_target_after_rollback() {
+        let dir = TempDir::new();
+        let state = dir.path().join("state");
+        std::fs::create_dir_all(&state).unwrap();
+        // 看门狗 helper 回滚后会留下 pending；旧版本启动看到目标仍比当前新，
+        // 就是「上次安装失败并被回滚」。
+        std::fs::write(state.join(PENDING_MARKER_FILE), "0.6.0").unwrap();
+
+        startup_check(&state, "0.5.0", None, 0).unwrap();
+
+        assert!(!state.join(PENDING_MARKER_FILE).exists());
+        assert_eq!(
+            read_failed_target(&state).unwrap().version,
+            "0.6.0",
+            "启动自检必须持久化失败目标，防止重启后又重装同一个坏版本"
+        );
+        #[cfg(unix)]
+        assert_eq!(mode(&state.join(FAILED_MARKER_FILE)) & 0o777, 0o600);
+    }
+
+    #[test]
     fn watchdog_rolls_back_when_ok_marker_is_missing() {
         let dir = TempDir::new();
         let live = dir.path().join("pierwave-agent");
@@ -1642,6 +1837,11 @@ mod tests {
         assert!(
             !state.join(PENDING_MARKER_FILE).exists(),
             "回滚后不能留下 pending"
+        );
+        assert_eq!(
+            read_failed_target(state).unwrap().version,
+            "0.6.0",
+            "看门狗回滚必须记录失败目标，重启后阻止重装同一版本"
         );
     }
 
