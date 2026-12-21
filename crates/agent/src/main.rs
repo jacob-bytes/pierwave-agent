@@ -135,6 +135,9 @@ struct LocalState {
     state_dir: PathBuf,
     applied: Mutex<Option<state::AppliedConfig>>,
     desired: Mutex<Option<state::DesiredLocalState>>,
+    /// 受管文件历史清单（路径 + 哈希）。只用于安全清理已从期望态移除的
+    /// 旧证书/私钥；缺失时从旧 `AppliedConfig.files` 迁移。
+    managed: Mutex<Option<state::ManagedFilesManifest>>,
     /// 本进程配置里的 token 指纹；缓存身份不匹配时整份丢弃。
     token_fingerprint: String,
     /// 主控注册 Ack 里拿到的服务器 id；写缓存时一并落盘。
@@ -151,7 +154,8 @@ impl LocalState {
         let state_dir = PathBuf::from(&cfg.state_dir);
         let xray_config = Path::new(&cfg.xray_config_path);
         let token_fingerprint = state::token_fingerprint(&cfg.token);
-        let applied = state::load_applied(&state_dir).filter(|applied| {
+        let raw_applied = state::load_applied(&state_dir);
+        let applied = raw_applied.clone().filter(|applied| {
             if applied.token_fingerprint.is_empty()
                 || applied.token_fingerprint != token_fingerprint
             {
@@ -198,10 +202,30 @@ impl LocalState {
                 "已恢复本地规则缓存 / restored the cached local rules"
             );
         }
+        // 受管文件历史清单：新版本直接读取；没有清单的旧状态目录从
+        // `AppliedConfig.files` 迁移（那正是上次成功下发的受管文件集合）。
+        // 只信任当前 token 的清单；别的 token 的旧路径绝不拿来删文件。
+        let managed = match state::load_managed_files(&state_dir) {
+            Some(manifest) if manifest.token_fingerprint == token_fingerprint => Some(manifest),
+            Some(_) => {
+                tracing::warn!(
+                    "受管文件历史清单不属于当前 token，丢弃 / managed-files manifest belongs to another token; discarding it"
+                );
+                None
+            }
+            None => raw_applied
+                .filter(|applied| applied.token_fingerprint == token_fingerprint)
+                .map(|applied| state::ManagedFilesManifest {
+                    files: applied.files,
+                    token_fingerprint: token_fingerprint.clone(),
+                    server_id: applied.server_id,
+                }),
+        };
         Self {
             state_dir,
             applied: Mutex::new(applied),
             desired: Mutex::new(desired),
+            managed: Mutex::new(managed),
             token_fingerprint,
             server_id: Mutex::new(None),
         }
@@ -289,7 +313,13 @@ impl LocalState {
             .unwrap_or_else(|poisoned| poisoned.into_inner())
             .as_ref()
             .is_some_and(|applied| !applied.server_id.is_empty() && applied.server_id != server_id);
-        let mismatch = desired_mismatch || applied_mismatch;
+        let managed_mismatch = self
+            .managed
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .as_ref()
+            .is_some_and(|managed| !managed.server_id.is_empty() && managed.server_id != server_id);
+        let mismatch = desired_mismatch || applied_mismatch || managed_mismatch;
         if !mismatch {
             // 旧缓存可能只记录了 token 指纹：现在 Ack 已知身份，内存里补齐。
             if let Some(desired) = self
@@ -312,6 +342,16 @@ impl LocalState {
                     applied.server_id = server_id.to_string();
                 }
             }
+            if let Some(managed) = self
+                .managed
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .as_mut()
+            {
+                if managed.server_id.is_empty() {
+                    managed.server_id = server_id.to_string();
+                }
+            }
             return false;
         }
 
@@ -327,9 +367,16 @@ impl LocalState {
             .applied
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner()) = None;
+        // 别的服务器的受管文件清单同样不能沿用：否则旧清单会拿当前
+        // 服务器的期望态做差集，误删不属于这份配置的文件。
+        *self
+            .managed
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = None;
         for path in [
             state::desired_path(&self.state_dir),
             state::applied_path(&self.state_dir),
+            state::managed_files_path(&self.state_dir),
             traffic::state_path(&self.state_dir),
         ] {
             if let Err(error) = std::fs::remove_file(&path) {
@@ -398,6 +445,64 @@ impl LocalState {
             .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(desired);
     }
 
+    /// 当前受管文件历史清单的副本。
+    ///
+    /// 新版本读独立清单；旧状态目录没有清单时退回 `AppliedConfig.files`
+    /// （上次成功下发并仍期望存在的受管文件）。这只是迁移起点，第一次
+    /// 写入清单后即以独立清单为准。
+    fn managed_files_snapshot(&self) -> Vec<state::AppliedFile> {
+        if let Some(managed) = self
+            .managed
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .as_ref()
+        {
+            return managed.files.clone();
+        }
+        self.applied
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .as_ref()
+            .map(|applied| applied.files.clone())
+            .unwrap_or_default()
+    }
+
+    /// 更新受管文件历史清单并原子写盘；写盘失败只 warn。
+    fn remember_managed_files(&self, files: Vec<state::AppliedFile>) {
+        let manifest = state::ManagedFilesManifest {
+            files,
+            token_fingerprint: self.token_fingerprint.clone(),
+            server_id: self
+                .server_id
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .clone()
+                .unwrap_or_default(),
+        };
+        {
+            let current = self
+                .managed
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            if current.as_ref() == Some(&manifest) {
+                return;
+            }
+        }
+        if let Err(error) = state::save_managed_files(&self.state_dir, &manifest) {
+            tracing::warn!(
+                %error,
+                state_dir = %self.state_dir.display(),
+                "写入受管文件历史清单失败（继续运行）/ failed to persist the managed-files manifest; continuing"
+            );
+        }
+        // 写盘失败也更新内存副本：本轮已成功写入的文件仍应被后续清理
+        // 流程视为「Agent 受管写入」，不能因为一次缓存写失败就失去追踪。
+        *self
+            .managed
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(manifest);
+    }
+
     fn desired_snapshot(&self) -> Option<state::DesiredLocalState> {
         self.desired
             .lock()
@@ -418,9 +523,14 @@ impl LocalState {
             .desired
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner()) = None;
+        *self
+            .managed
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = None;
         for path in [
             state::desired_path(&self.state_dir),
             state::applied_path(&self.state_dir),
+            state::managed_files_path(&self.state_dir),
             traffic::state_path(&self.state_dir),
         ] {
             if let Err(error) = std::fs::remove_file(&path) {
@@ -984,15 +1094,15 @@ impl ForwardEngines {
         self.native.apply(&native).await;
     }
 
-    /// 心跳周期对账：realm 子进程 / tunnel 端点退出后不必等主控重新下发期望态。
+    /// 心跳周期对账：realm 子进程 / tunnel 端点退出、native 绑定失败退避到期、
+    /// nftables 表被外部改动后不必等主控重新下发期望态。
     ///
-    /// 顺序固定 realm → tunnel，两者互不阻塞：任一引擎本轮失败只会写日志和
-    /// 自己的状态，不会让另一个引擎跳过对账。
-    ///
-    /// native 监听没有「子进程」这一层，崩溃不存在；绑定失败的规则仍由
-    /// 下一次 apply / 重连补发重试。
+    /// 各引擎互不阻塞：任一引擎本轮失败只会写日志和自己的状态，不会让另一个
+    /// 引擎跳过对账。native 只重试退避到期的绑定失败规则（不影响正在监听的
+    /// 其它规则），nftables 解析失败的规则也由自己的 reconcile 独立重试。
     async fn reconcile(&mut self) {
         self.nftables.reconcile().await;
+        self.native.reconcile().await;
         self.realm.ensure_running().await;
         self.tunnel.reconcile().await;
     }
@@ -2600,15 +2710,35 @@ async fn apply_state_with_reporter(
     }
     if let Err(e) = apply_files(state, cfg) {
         match e.downcast_ref::<ApplyFilesError>() {
-            Some(failure) => tracing::error!(
-                version = state.version,
-                stage = failure.stage.label(),
-                committed = failure.committed.len(),
-                total = failure.total,
-                partial = failure.partial(),
-                error = %e,
-                "apply files failed"
-            ),
+            Some(failure) => {
+                tracing::error!(
+                    version = state.version,
+                    stage = failure.stage.label(),
+                    committed = failure.committed.len(),
+                    total = failure.total,
+                    partial = failure.partial(),
+                    error = %e,
+                    "apply files failed"
+                );
+                // 提交阶段可能已有文件真实生效；把它们记入受管历史，
+                // 否则后续期望态移除这些路径时将失去清理依据。此时不清理
+                // 任何旧文件（整轮 apply 失败，旧证书仍需保留）。
+                if !failure.committed.is_empty() {
+                    let roots = allowed_file_roots(cfg);
+                    let committed: std::collections::HashSet<PathBuf> =
+                        failure.committed.iter().cloned().collect();
+                    let written: Vec<pierwave_proto::ManagedFile> = state
+                        .files
+                        .iter()
+                        .filter(|file| {
+                            validate_managed_path(&file.path, &roots)
+                                .is_ok_and(|path| committed.contains(&path))
+                        })
+                        .cloned()
+                        .collect();
+                    record_managed_written_files(local, &written, &roots);
+                }
+            }
             None => tracing::error!(version = state.version, error = %e, "apply files failed"),
         }
         return ApplyOutcome {
@@ -2619,6 +2749,10 @@ async fn apply_state_with_reporter(
             },
         };
     }
+    // 文件已完整落盘：先把它们记入历史清单（后续若 xray 失败，旧文件仍
+    // 保留不动；这份清单保证下次成功 apply 能清理不再期望的路径）。
+    let roots = allowed_file_roots(cfg);
+    record_managed_written_files(local, &state.files, &roots);
     forwards.apply(&state.forwards).await;
     // A6：本地规则已经生效，立刻落盘。此后即使主控不可达、进程重启，
     // `restore_cached_local_rules` 也能先把监听/隧道/DNAT 恢复起来。
@@ -2734,7 +2868,18 @@ async fn apply_state_with_reporter(
             "配置已写入但未重启 xray（restart_command 为空），已标记待重启 / config written but xray was not restarted (restart_command is empty); marked as restart-pending"
         );
     }
+    let cleanup_old_files = !applied.restart_pending;
     local.remember_applied(applied);
+    // 只有整轮 apply 成功（xray 校验 / 重启 / 健康检查全部通过）后才清理
+    // 不再期望的历史受管文件。失败 / 回滚路径不会走到这里，旧证书与私钥
+    // 必须保留，确保回滚后的旧配置仍能引用它们。清理自身失败只告警。
+    // `restart_pending`（restart_command 为空）同样不清理：旧进程仍在使用
+    // 旧配置与旧证书，等下一次真正重启成功后再清。
+    if cleanup_old_files {
+        let managed =
+            cleanup_removed_managed_files(&local.managed_files_snapshot(), &state.files, &roots);
+        local.remember_managed_files(managed);
+    }
     tracing::info!(version = state.version, "desired state applied");
 
     ApplyOutcome {
@@ -2802,6 +2947,7 @@ fn harden_existing_secret_files(cfg: &Config, config_path: &Path) {
         // A4/A6 的状态缓存：前者只有哈希，后者含隧道 hop_secret 与转发目标。
         state::applied_path(state_dir),
         state::desired_path(state_dir),
+        state::managed_files_path(state_dir),
         state::instance_id_path(state_dir),
         traffic::state_path(state_dir),
     ];
@@ -2895,7 +3041,22 @@ fn looks_like_private_key(path: &Path) -> bool {
 /// 规则：绝对路径、无 `..`、不以 `/` 结尾、规范化后位于某个允许根目录内；
 /// 私钥类文件的 mode 必须不宽于 0600（无 group/other 位、无可执行位）。
 fn validate_managed_file(file: &pierwave_proto::ManagedFile, roots: &[PathBuf]) -> Result<PathBuf> {
-    let raw = file.path.as_str();
+    let normalized = validate_managed_path(&file.path, roots)?;
+    if looks_like_private_key(&normalized) {
+        // mode == 0（旧主控没给）按 0600 处理，保持与 write_file_with_mode 一致。
+        let mode = if file.mode == 0 { 0o600 } else { file.mode };
+        if mode & 0o7777 & !0o600 != 0 {
+            bail!(
+                "私钥文件权限过宽，必须不宽于 0600 / private key mode is too permissive, must be 0600 or stricter: {}（mode {mode:04o}）",
+                file.path
+            );
+        }
+    }
+    Ok(normalized)
+}
+
+/// 只校验受管文件路径本身（写入校验与旧清单清理共用，不做 mode 检查）。
+fn validate_managed_path(raw: &str, roots: &[PathBuf]) -> Result<PathBuf> {
     if raw.is_empty() {
         bail!("受管文件路径为空 / managed file path is empty");
     }
@@ -2925,16 +3086,195 @@ fn validate_managed_file(file: &pierwave_proto::ManagedFile, roots: &[PathBuf]) 
             "受管文件路径不在允许的目录内 / managed file path is outside the allowed roots: {raw}（允许 / allowed: {allowed}）"
         );
     }
-    if looks_like_private_key(&normalized) {
-        // mode == 0（旧主控没给）按 0600 处理，保持与 write_file_with_mode 一致。
-        let mode = if file.mode == 0 { 0o600 } else { file.mode };
-        if mode & 0o7777 & !0o600 != 0 {
-            bail!(
-                "私钥文件权限过宽，必须不宽于 0600 / private key mode is too permissive, must be 0600 or stricter: {raw}（mode {mode:04o}）"
-            );
+    Ok(normalized)
+}
+
+/// 清理不再下发的受管文件的结果。
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum ManagedDeleteOutcome {
+    /// 确认是 Agent 写入的文件且已删除，清单不再保留。
+    Removed,
+    /// 文件已不存在 / 已被替换 / 目标或父目录是符号链接 / 不在允许根目录内：
+    /// 拒绝删除，并停止追踪（它已经不再是 Agent 写入的那份文件）。
+    Dropped(String),
+    /// 暂时性 I/O 失败：不删、不当作成功，清单保留待下一次成功 apply 重试。
+    Retry(String),
+}
+
+/// 目标父目录经真实路径解析后必须仍在允许根目录内（防父目录符号链接逃逸）。
+fn canonical_parent_within_roots(path: &Path, roots: &[PathBuf]) -> bool {
+    let Some(parent) = path.parent() else {
+        return false;
+    };
+    let Ok(parent) = parent.canonicalize() else {
+        return false;
+    };
+    roots.iter().any(|root| {
+        path.starts_with(root)
+            && root
+                .canonicalize()
+                .is_ok_and(|canonical_root| parent.starts_with(canonical_root))
+    })
+}
+
+/// 只删除「清单记录 + 哈希仍一致 + 不是符号链接 + 仍在允许根目录内」的普通文件。
+fn delete_owned_managed_file(
+    path: &Path,
+    expected_sha256: &str,
+    roots: &[PathBuf],
+) -> ManagedDeleteOutcome {
+    let metadata = match std::fs::symlink_metadata(path) {
+        Ok(metadata) => metadata,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            return ManagedDeleteOutcome::Dropped("文件已不存在".into())
+        }
+        Err(error) => return ManagedDeleteOutcome::Retry(format!("读取文件元数据失败: {error}")),
+    };
+    if metadata.file_type().is_symlink() {
+        return ManagedDeleteOutcome::Dropped("目标是符号链接，拒绝跟随或删除".into());
+    }
+    if !metadata.is_file() {
+        return ManagedDeleteOutcome::Dropped("目标不是普通文件".into());
+    }
+    if !canonical_parent_within_roots(path, roots) {
+        return ManagedDeleteOutcome::Dropped("父目录经符号链接解析后不在允许根目录内".into());
+    }
+    let content = match std::fs::read(path) {
+        Ok(content) => content,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            return ManagedDeleteOutcome::Dropped("文件已不存在".into())
+        }
+        Err(error) => return ManagedDeleteOutcome::Retry(format!("读取文件内容失败: {error}")),
+    };
+    if state::sha256_hex(&content) != expected_sha256 {
+        return ManagedDeleteOutcome::Dropped(
+            "内容哈希与受管清单不一致（可能已被用户替换），拒绝删除".into(),
+        );
+    }
+    match std::fs::remove_file(path) {
+        Ok(()) => ManagedDeleteOutcome::Removed,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            ManagedDeleteOutcome::Dropped("文件已不存在".into())
+        }
+        Err(error) => ManagedDeleteOutcome::Retry(format!("删除文件失败: {error}")),
+    }
+}
+
+/// 计算清理后的受管文件清单：当前期望文件始终保留，旧清单里不再期望的
+/// 文件仅在「路径合法 + 内容哈希仍匹配 + 非符号链接 + 删除成功」时删除。
+///
+/// 这个函数不触碰当前期望的文件（即使它也出现在旧清单里），删除失败
+/// （权限等暂时性错误）会把条目保留在返回清单里，供下次成功 apply 重试。
+fn cleanup_removed_managed_files(
+    previous: &[state::AppliedFile],
+    desired: &[pierwave_proto::ManagedFile],
+    roots: &[PathBuf],
+) -> Vec<state::AppliedFile> {
+    let mut next = Vec::new();
+    let mut seen = std::collections::HashSet::new();
+    let mut desired_keys = std::collections::HashSet::new();
+    for file in desired {
+        let Ok(path) = validate_managed_path(&file.path, roots) else {
+            // desired 已在 apply_files 中校验过；这里防御性跳过非法项，
+            // 不能因为清单计算失败让整轮已经成功的 apply 失效。
+            continue;
+        };
+        let key = path.display().to_string();
+        desired_keys.insert(key.clone());
+        if seen.insert(key.clone()) {
+            next.push(state::AppliedFile {
+                path: key,
+                sha256: state::sha256_hex(file.content.as_bytes()),
+            });
         }
     }
-    Ok(normalized)
+    for old in previous {
+        let path = match validate_managed_path(&old.path, roots) {
+            Ok(path) => path,
+            Err(error) => {
+                tracing::warn!(
+                    path = %old.path,
+                    %error,
+                    "旧受管文件路径不在允许根目录内，拒绝清理并停止追踪 / old managed-file path is outside the allowed roots; refusing to delete it"
+                );
+                continue;
+            }
+        };
+        let key = path.display().to_string();
+        if desired_keys.contains(&key) || !seen.insert(key.clone()) {
+            // 当前期望文件绝不删除；重复的旧条目只处理一次。
+            continue;
+        }
+        match delete_owned_managed_file(&path, &old.sha256, roots) {
+            ManagedDeleteOutcome::Removed => {
+                tracing::info!(
+                    path = %key,
+                    "已清理不再下发的受管文件 / removed a managed file no longer in the desired state"
+                );
+            }
+            ManagedDeleteOutcome::Dropped(reason) => {
+                tracing::warn!(
+                    path = %key,
+                    reason,
+                    "跳过清理旧受管文件（不再追踪）/ skipped stale managed-file cleanup and stopped tracking it"
+                );
+            }
+            ManagedDeleteOutcome::Retry(reason) => {
+                tracing::warn!(
+                    path = %key,
+                    reason,
+                    "清理旧受管文件失败，保留清单待下次成功 apply 重试 / failed to clean up a stale managed file; keeping it in the manifest for the next successful apply"
+                );
+                next.push(state::AppliedFile {
+                    path: key,
+                    sha256: old.sha256.clone(),
+                });
+            }
+        }
+    }
+    next
+}
+
+fn managed_manifest_key(raw: &str, roots: &[PathBuf]) -> String {
+    validate_managed_path(raw, roots)
+        .map(|path| path.display().to_string())
+        .unwrap_or_else(|_| raw.to_string())
+}
+
+/// 把本轮**已经成功写入**的受管文件并入历史清单（按规范化路径去重，
+/// 同一路径用最新内容哈希覆盖）。这一步在 xray 校验成功前执行：即使后面
+/// xray 失败回滚，这些刚写下的文件也被记为 Agent 受管写入，之后成功 apply
+/// 时若它们不再被期望，仍需能安全清理。旧文件此时不会被删除。
+fn record_managed_written_files(
+    local: &LocalState,
+    files: &[pierwave_proto::ManagedFile],
+    roots: &[PathBuf],
+) {
+    let mut entries = std::collections::BTreeMap::new();
+    for old in local.managed_files_snapshot() {
+        let key = managed_manifest_key(&old.path, roots);
+        entries.insert(
+            key.clone(),
+            state::AppliedFile {
+                path: key,
+                sha256: old.sha256,
+            },
+        );
+    }
+    for file in files {
+        let Ok(path) = validate_managed_path(&file.path, roots) else {
+            continue;
+        };
+        let key = path.display().to_string();
+        entries.insert(
+            key.clone(),
+            state::AppliedFile {
+                path: key,
+                sha256: state::sha256_hex(file.content.as_bytes()),
+            },
+        );
+    }
+    local.remember_managed_files(entries.into_values().collect());
 }
 
 /// 受管文件落盘失败所处的阶段，用于排障。
@@ -8990,6 +9330,7 @@ mod tests {
             state_dir: state_dir.to_path_buf(),
             applied: Mutex::new(None),
             desired: Mutex::new(None),
+            managed: Mutex::new(None),
             token_fingerprint: state::token_fingerprint("t"),
             server_id: Mutex::new(None),
         }
@@ -10345,6 +10686,366 @@ mod tests {
         assert_eq!(cert_mode, 0o644, "证书应是 0644");
         assert_eq!(key_mode, 0o600, "私钥必须是 0600，不能受 umask/残留影响");
         assert!(!stale_tmp.exists(), "rename 后不能残留 .new");
+    }
+
+    /// 旧证书/私钥清理只删除「清单记录 + 哈希一致 + 普通文件 + 根目录内」的
+    /// 文件：当前文件、外部文件、被用户改过的文件、符号链接与越界路径都不能删。
+    #[cfg(unix)]
+    #[test]
+    fn managed_file_cleanup_only_deletes_stale_files_owned_by_agent() {
+        use std::os::unix::fs::symlink;
+
+        let dir = TempDir::new();
+        let outside = TempDir::new();
+        let roots = vec![dir.path().to_path_buf()];
+        let certs = dir.path().join("certs");
+        std::fs::create_dir_all(&certs).unwrap();
+
+        let old_cert = certs.join("old.crt");
+        let old_key = certs.join("old.key");
+        let current = certs.join("current.crt");
+        let external = dir.path().join("user-external.pem");
+        let changed = certs.join("user-changed.pem");
+        let link_target = dir.path().join("link-target.pem");
+        let link = certs.join("link.pem");
+        let outside_file = outside.path().join("outside.pem");
+        let escape = dir.path().join("escape");
+        let escaped_file = escape.join("outside.pem");
+        let untracked = dir.path().join("untracked-user.pem");
+        for (path, content) in [
+            (&old_cert, "OLD-CERT"),
+            (&old_key, "OLD-KEY"),
+            (&current, "CURRENT"),
+            (&external, "USER-EXTERNAL"),
+            (&changed, "USER-REPLACED"),
+            (&link_target, "LINK-TARGET"),
+            (&outside_file, "OUTSIDE"),
+            (&untracked, "UNTRACKED"),
+        ] {
+            std::fs::write(path, content).unwrap();
+        }
+        symlink(&link_target, &link).unwrap();
+        // 父目录是符号链接、真实路径逃出允许根目录。
+        symlink(outside.path(), &escape).unwrap();
+
+        let previous = vec![
+            state::AppliedFile {
+                path: old_cert.display().to_string(),
+                sha256: state::sha256_hex(b"OLD-CERT"),
+            },
+            state::AppliedFile {
+                path: old_key.display().to_string(),
+                sha256: state::sha256_hex(b"OLD-KEY"),
+            },
+            // 当前仍被期望的路径也在旧清单里：必须保留。
+            state::AppliedFile {
+                path: current.display().to_string(),
+                sha256: state::sha256_hex(b"CURRENT"),
+            },
+            // 从未被 Agent 写入的外部文件：不按清单外扫描，绝不动。
+            state::AppliedFile {
+                path: external.display().to_string(),
+                sha256: state::sha256_hex(b"different-content"),
+            },
+            // 用户替换过内容：哈希不一致，拒绝删除。
+            state::AppliedFile {
+                path: changed.display().to_string(),
+                sha256: state::sha256_hex(b"AGENT-OLD"),
+            },
+            // 目标是一个符号链接：拒绝跟随/删除。
+            state::AppliedFile {
+                path: link.display().to_string(),
+                sha256: state::sha256_hex(b"LINK-TARGET"),
+            },
+            // 清单里的越界路径：路径校验拒绝。
+            state::AppliedFile {
+                path: outside_file.display().to_string(),
+                sha256: state::sha256_hex(b"OUTSIDE"),
+            },
+            state::AppliedFile {
+                path: escaped_file.display().to_string(),
+                sha256: state::sha256_hex(b"OUTSIDE"),
+            },
+        ];
+        let desired = vec![managed(current.display().to_string(), "CURRENT", 0o644)];
+
+        let next = cleanup_removed_managed_files(&previous, &desired, &roots);
+
+        assert!(!old_cert.exists(), "不再下发的旧证书应被删除");
+        assert!(!old_key.exists(), "不再下发的旧私钥应被删除");
+        assert_eq!(read(&current), "CURRENT", "当前期望的证书必须保留");
+        assert_eq!(read(&external), "USER-EXTERNAL", "外部文件绝不能被删除");
+        assert_eq!(
+            read(&changed),
+            "USER-REPLACED",
+            "被用户替换的文件不能被删除"
+        );
+        assert_eq!(read(&link_target), "LINK-TARGET", "符号链接目标不能被删除");
+        assert!(
+            std::fs::symlink_metadata(&link).is_ok(),
+            "符号链接本身也不能被当作普通受管文件删掉"
+        );
+        assert_eq!(read(&outside_file), "OUTSIDE", "越界路径必须拒绝清理");
+        assert_eq!(
+            read(&escaped_file),
+            "OUTSIDE",
+            "父目录符号链接逃逸时也必须拒绝清理"
+        );
+        assert_eq!(
+            read(&untracked),
+            "UNTRACKED",
+            "从未进入受管清单的外部文件绝不能被删除"
+        );
+
+        let remaining: Vec<String> = next.iter().map(|file| file.path.clone()).collect();
+        assert_eq!(
+            remaining,
+            vec![current.display().to_string()],
+            "清单应只剩当前受管文件（无法安全删除的旧项不再追踪）"
+        );
+    }
+
+    /// 给 `apply_state` 用的完整配置：xray 校验/重启/健康检查都由调用方指定命令。
+    fn cfg_for_managed_apply(state_dir: &Path, health_command: &str) -> Config {
+        cfg_for_managed_apply_with_restart(state_dir, health_command, "true")
+    }
+
+    fn cfg_for_managed_apply_with_restart(
+        state_dir: &Path,
+        health_command: &str,
+        restart_command: &str,
+    ) -> Config {
+        let toml = format!(
+            "master_url = \"http://127.0.0.1:8787\"\n\
+             token = \"t\"\n\
+             xray_config_path = \"{}\"\n\
+             xray_test_command = \"true\"\n\
+             restart_command = \"{}\"\n\
+             stats_query_command = \"{}\"\n\
+             health_check_attempts = 1\n\
+             health_check_interval_ms = 0\n\
+             health_check_timeout_ms = 2000\n\
+             state_dir = \"{}\"\n",
+            state_dir.join("xray-config.json").display(),
+            restart_command,
+            health_command,
+            state_dir.display()
+        );
+        toml::from_str(&toml).unwrap()
+    }
+
+    fn managed_state(version: i64, files: Vec<pierwave_proto::ManagedFile>) -> DesiredState {
+        DesiredState {
+            version,
+            xray: serde_json::json!({"inbounds": []}),
+            files,
+            agent_upgrade: None,
+            forwards: Vec::new(),
+            nodes: Vec::new(),
+        }
+    }
+
+    /// 成功 apply 后删除已从期望态移除的旧证书/私钥，保留当前文件与外部文件。
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn apply_state_cleans_removed_managed_files_after_success() {
+        let dir = TempDir::new();
+        let cfg = cfg_for_managed_apply(dir.path(), "true");
+        let old_cert = dir.path().join("certs/old/server.crt");
+        let old_key = dir.path().join("certs/old/server.key");
+        let new_cert = dir.path().join("certs/new/server.crt");
+        let new_key = dir.path().join("certs/new/server.key");
+        let external = dir.path().join("user-own.pem");
+        std::fs::create_dir_all(old_cert.parent().unwrap()).unwrap();
+        std::fs::create_dir_all(new_cert.parent().unwrap()).unwrap();
+        std::fs::write(&external, "USER-OWN").unwrap();
+        let local = test_local(dir.path());
+        let mut engines = test_engines(dir.path());
+
+        let old = managed_state(
+            1,
+            vec![
+                managed(old_cert.display().to_string(), "OLD-CERT", 0o644),
+                managed(old_key.display().to_string(), "OLD-KEY", 0o600),
+            ],
+        );
+        let outcome = apply_state(&old, &cfg, &mut engines, &local, false).await;
+        assert!(outcome.result.ok, "{:?}", outcome.result.error);
+        assert_eq!(read(&old_cert), "OLD-CERT");
+        assert_eq!(read(&old_key), "OLD-KEY");
+        assert!(
+            state::load_managed_files(dir.path())
+                .unwrap()
+                .files
+                .iter()
+                .any(|file| file.path == old_cert.display().to_string()),
+            "成功写入的受管文件必须进入持久化历史清单"
+        );
+
+        let new = managed_state(
+            2,
+            vec![
+                managed(new_cert.display().to_string(), "NEW-CERT", 0o644),
+                managed(new_key.display().to_string(), "NEW-KEY", 0o600),
+            ],
+        );
+        let outcome = apply_state(&new, &cfg, &mut engines, &local, false).await;
+        assert!(outcome.result.ok, "{:?}", outcome.result.error);
+
+        assert!(!old_cert.exists(), "旧证书应清理");
+        assert!(!old_key.exists(), "旧私钥应清理");
+        assert_eq!(read(&new_cert), "NEW-CERT", "当前证书必须保留");
+        assert_eq!(read(&new_key), "NEW-KEY", "当前私钥必须保留");
+        assert_eq!(read(&external), "USER-OWN", "外部文件必须保留");
+        let manifest = state::load_managed_files(dir.path()).unwrap();
+        let paths: std::collections::HashSet<_> = manifest
+            .files
+            .iter()
+            .map(|file| file.path.clone())
+            .collect();
+        assert!(paths.contains(&new_cert.display().to_string()));
+        assert!(paths.contains(&new_key.display().to_string()));
+        assert!(!paths.contains(&old_cert.display().to_string()));
+        assert!(!paths.contains(&external.display().to_string()));
+    }
+
+    /// apply 失败并回滚时不能清理旧证书/私钥：旧配置仍需引用它们；下一次
+    /// 成功 apply 才清理。
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn failed_apply_rollback_keeps_old_managed_files_until_success() {
+        let dir = TempDir::new();
+        let cfg_ok = cfg_for_managed_apply(dir.path(), "true");
+        let health_fail = dir.path().join("health-fail.sh");
+        write_exec_script(&health_fail, "#!/bin/sh\nexit 1\n");
+        let cfg_fail = cfg_for_managed_apply(dir.path(), &format!("sh {}", health_fail.display()));
+        let old_cert = dir.path().join("certs/old/server.crt");
+        let old_key = dir.path().join("certs/old/server.key");
+        let new_cert = dir.path().join("certs/new/server.crt");
+        let new_key = dir.path().join("certs/new/server.key");
+        std::fs::create_dir_all(old_cert.parent().unwrap()).unwrap();
+        std::fs::create_dir_all(new_cert.parent().unwrap()).unwrap();
+        let local = test_local(dir.path());
+        let mut engines = test_engines(dir.path());
+
+        let old = managed_state(
+            1,
+            vec![
+                managed(old_cert.display().to_string(), "OLD-CERT", 0o644),
+                managed(old_key.display().to_string(), "OLD-KEY", 0o600),
+            ],
+        );
+        let outcome = apply_state(&old, &cfg_ok, &mut engines, &local, false).await;
+        assert!(outcome.result.ok, "{:?}", outcome.result.error);
+
+        let new = managed_state(
+            2,
+            vec![
+                managed(new_cert.display().to_string(), "NEW-CERT", 0o644),
+                managed(new_key.display().to_string(), "NEW-KEY", 0o600),
+            ],
+        );
+        let outcome = apply_state(&new, &cfg_fail, &mut engines, &local, false).await;
+        assert!(!outcome.result.ok, "健康检查失败应触发回滚并返回失败");
+        assert_eq!(read(&old_cert), "OLD-CERT", "回滚后旧证书必须还在");
+        assert_eq!(read(&old_key), "OLD-KEY", "回滚后旧私钥必须还在");
+        assert_eq!(
+            read(&new_cert),
+            "NEW-CERT",
+            "失败路径也不能删掉新写入的当前文件"
+        );
+
+        let outcome = apply_state(&new, &cfg_ok, &mut engines, &local, false).await;
+        assert!(outcome.result.ok, "{:?}", outcome.result.error);
+        assert!(!old_cert.exists(), "重试成功后旧证书才应被清理");
+        assert!(!old_key.exists(), "重试成功后旧私钥才应被清理");
+        assert_eq!(read(&new_cert), "NEW-CERT");
+        assert_eq!(read(&new_key), "NEW-KEY");
+    }
+
+    /// `restart_command` 为空（restart_pending）时旧进程仍引用旧证书：
+    /// 本轮不能清理，等下一次真正重启成功再清理。
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn restart_pending_defers_managed_file_cleanup_until_real_restart() {
+        let dir = TempDir::new();
+        let cfg_ok = cfg_for_managed_apply(dir.path(), "true");
+        let cfg_pending = cfg_for_managed_apply_with_restart(dir.path(), "true", "");
+        let old_cert = dir.path().join("certs/old/server.crt");
+        let new_cert = dir.path().join("certs/new/server.crt");
+        std::fs::create_dir_all(old_cert.parent().unwrap()).unwrap();
+        std::fs::create_dir_all(new_cert.parent().unwrap()).unwrap();
+        let local = test_local(dir.path());
+        let mut engines = test_engines(dir.path());
+
+        let old = managed_state(
+            1,
+            vec![managed(old_cert.display().to_string(), "OLD-CERT", 0o644)],
+        );
+        let outcome = apply_state(&old, &cfg_ok, &mut engines, &local, false).await;
+        assert!(outcome.result.ok, "{:?}", outcome.result.error);
+
+        let new = managed_state(
+            2,
+            vec![managed(new_cert.display().to_string(), "NEW-CERT", 0o644)],
+        );
+        let outcome = apply_state(&new, &cfg_pending, &mut engines, &local, false).await;
+        assert!(
+            outcome.result.ok,
+            "restart_command 为空只标记 restart_pending，不是 apply 失败: {:?}",
+            outcome.result.error
+        );
+        assert!(local.applied_needs_restart());
+        assert_eq!(read(&old_cert), "OLD-CERT", "待重启时旧证书不能清理");
+        assert_eq!(read(&new_cert), "NEW-CERT");
+
+        let outcome = apply_state(&new, &cfg_ok, &mut engines, &local, false).await;
+        assert!(outcome.result.ok, "{:?}", outcome.result.error);
+        assert!(!local.applied_needs_restart());
+        assert!(!old_cert.exists(), "真正重启成功后才清理旧证书");
+        assert_eq!(read(&new_cert), "NEW-CERT");
+    }
+
+    /// 旧状态目录没有独立清单时，从旧 `AppliedConfig.files` 迁移候选集合，
+    /// 且迁移只信任当前 token 的缓存。
+    #[test]
+    fn managed_manifest_migrates_from_legacy_applied_files() {
+        let dir = TempDir::new();
+        let cfg = cfg_with_state_dir(dir.path());
+        let old_path = dir.path().join("legacy.crt");
+        let applied = state::AppliedConfig {
+            version: 1,
+            config_sha256: state::sha256_hex(b"{}"),
+            fingerprint: state::sha256_hex(b"legacy"),
+            files: vec![state::AppliedFile {
+                path: old_path.display().to_string(),
+                sha256: state::sha256_hex(b"LEGACY"),
+            }],
+            server_id: "srv-a".into(),
+            token_fingerprint: state::token_fingerprint("t"),
+            restart_pending: false,
+        };
+        state::save_applied(dir.path(), &applied).unwrap();
+        assert!(state::load_managed_files(dir.path()).is_none());
+
+        let local = LocalState::load(&cfg);
+        assert_eq!(
+            local.managed_files_snapshot(),
+            applied.files,
+            "没有独立清单时必须从旧 AppliedConfig.files 迁移历史受管文件"
+        );
+
+        // 不同 token 的旧缓存不能作为清理依据。
+        state::save_applied(
+            dir.path(),
+            &state::AppliedConfig {
+                token_fingerprint: state::token_fingerprint("other"),
+                ..applied
+            },
+        )
+        .unwrap();
+        let local = LocalState::load(&cfg);
+        assert!(local.managed_files_snapshot().is_empty());
     }
 
     /// `ManagedFile.mode == 0`（旧主控没给）按最保守的 0600 处理，绝不写成世界可读。
@@ -11992,11 +12693,13 @@ mod tests {
             let _ = tx.send(listener);
             std::thread::sleep(Duration::from_millis(300));
         });
+        // 并行测试 / CI 负载下 shell 启动可能明显超过 2s；放宽本测试的预算，
+        // 仍用「没有等满 startup_grace」验证端口打开后立即成功。
         let policy = HealthPolicy {
             attempts: 1,
             interval: Duration::from_millis(20),
-            command_timeout: Duration::from_secs(2),
-            startup_grace: Duration::from_secs(2),
+            command_timeout: Duration::from_secs(10),
+            startup_grace: Duration::from_secs(10),
         };
         let started = Instant::now();
         check_xray_health_with_mode(&command, policy, HealthCheckMode::StartupGrace)
@@ -12008,7 +12711,7 @@ mod tests {
             "必须等到端口真正打开，不能跳过宽限：{elapsed:?}"
         );
         assert!(
-            elapsed < Duration::from_secs(2),
+            elapsed < Duration::from_secs(10),
             "端口打开后应立即成功：{elapsed:?}"
         );
         assert_eq!(

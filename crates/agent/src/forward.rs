@@ -39,6 +39,12 @@ const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 const SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(2);
 /// accept 出错（例如 fd 耗尽）后的退避，避免空转烧 CPU。
 const ACCEPT_BACKOFF: Duration = Duration::from_millis(100);
+/// native 绑定失败后的周期重试退避：首次 5 秒，逐次翻倍，封顶 5 分钟。
+///
+/// 上限与 realm worker 的退避上限一致；失败期间绝不刷屏（只在首次失败
+/// warn，后续重试用 debug），端口释放后由心跳 `reconcile` 自动恢复。
+const BIND_RETRY_BASE: Duration = Duration::from_secs(5);
+const BIND_RETRY_MAX: Duration = Duration::from_secs(300);
 /// `forward_bind` 留空时的兜底值，与配置默认值保持一致。
 const DEFAULT_BIND_HOST: &str = "0.0.0.0";
 /// 目标可达性探测周期。与主控「连续 2 次失败」的判定配合，约 1 分钟内可见降级。
@@ -93,6 +99,22 @@ struct TrafficCounters {
     inbound: Arc<AtomicU64>,
     /// 目标 → 客户端。
     outbound: Arc<AtomicU64>,
+}
+
+/// 一条规则绑定失败后的退避状态。
+#[derive(Debug, Clone)]
+struct BindRetry {
+    /// 连续失败次数（含首次），用于指数退避与日志节流。
+    attempts: u32,
+    /// 下一次允许由心跳 reconcile 重试的时刻。
+    next_attempt: Instant,
+}
+
+/// 第 `attempts` 次绑定失败后的等待时间：base × 2^(attempts-1)，封顶 max。
+fn bind_retry_delay(base: Duration, max: Duration, attempts: u32) -> Duration {
+    let exponent = attempts.saturating_sub(1).min(20);
+    let factor = 1u32.checked_shl(exponent).unwrap_or(u32::MAX);
+    base.saturating_mul(factor).min(max)
 }
 
 /// 一个候选目标的服务器 id + 最近一次探测结果。
@@ -524,6 +546,13 @@ pub struct ForwardSupervisor {
     /// 与 `failed` 分开：`failed` 表示整条规则没起来；这里表示 TCP 已经可用、
     /// 但 UDP 那一半没绑上，状态必须如实报 `listening=false`，下一轮继续重试。
     udp_failures: HashMap<String, String>,
+    /// 绑定失败规则（整条失败或 UDP 半条失败）的退避状态。
+    ///
+    /// `failed` / `udp_failures` 记录原因，这里决定心跳 reconcile 何时允许
+    /// 重试：端口被占时不要每个心跳都尝试并打一条 warn。
+    retries: HashMap<String, BindRetry>,
+    /// 最近一次期望列表的完整副本，供心跳 reconcile 仅重试到期失败项。
+    last_desired: Vec<DesiredForward>,
     /// 最近一次期望列表的顺序，保证心跳里的状态顺序稳定。
     order: Vec<String>,
     status: ForwardStatusHandle,
@@ -542,8 +571,18 @@ impl ForwardSupervisor {
             running: HashMap::new(),
             failed: HashMap::new(),
             udp_failures: HashMap::new(),
+            retries: HashMap::new(),
+            last_desired: Vec::new(),
             order: Vec::new(),
             status: ForwardStatusHandle::default(),
+        }
+    }
+
+    /// 测试辅助：让某条失败规则的退避立即到期。
+    #[cfg(test)]
+    fn make_bind_retry_due(&mut self, id: &str) {
+        if let Some(retry) = self.retries.get_mut(id) {
+            retry.next_attempt = Instant::now();
         }
     }
 
@@ -599,11 +638,118 @@ impl ForwardSupervisor {
         }
     }
 
+    /// 记录一次绑定失败并安排下一次重试；只在首次失败 warn，避免端口被
+    /// 长期占用时每个心跳都刷一条同样的警告。
+    fn record_bind_failure(&mut self, spec: &DesiredForward, listen: &str, reason: String) {
+        let attempts = self
+            .retries
+            .get(&spec.id)
+            .map(|retry| retry.attempts)
+            .unwrap_or(0)
+            .saturating_add(1);
+        let delay = bind_retry_delay(BIND_RETRY_BASE, BIND_RETRY_MAX, attempts);
+        self.retries.insert(
+            spec.id.clone(),
+            BindRetry {
+                attempts,
+                next_attempt: Instant::now() + delay,
+            },
+        );
+        if attempts == 1 {
+            tracing::warn!(
+                id = %spec.id,
+                %listen,
+                %reason,
+                attempts,
+                retry_after_ms = delay.as_millis() as u64,
+                "native 转发监听绑定失败，等待端口释放后按退避重试"
+            );
+        } else {
+            tracing::debug!(
+                id = %spec.id,
+                %listen,
+                %reason,
+                attempts,
+                retry_after_ms = delay.as_millis() as u64,
+                "native 转发监听仍绑定失败，继续退避"
+            );
+        }
+        self.failed.insert(spec.id.clone(), reason);
+    }
+
+    /// 记一次 UDP 半条规则绑定失败（`failed` 不覆盖：TCP 仍在监听）。
+    fn record_udp_failure(&mut self, id: &str, reason: String) {
+        let attempts = self
+            .retries
+            .get(id)
+            .map(|retry| retry.attempts)
+            .unwrap_or(0)
+            .saturating_add(1);
+        let delay = bind_retry_delay(BIND_RETRY_BASE, BIND_RETRY_MAX, attempts);
+        if attempts == 1 {
+            tracing::warn!(
+                %id,
+                %reason,
+                retry_after_ms = delay.as_millis() as u64,
+                "UDP 监听绑定失败，TCP 继续监听；等待端口释放后按退避重试"
+            );
+        } else {
+            tracing::debug!(
+                %id,
+                %reason,
+                attempts,
+                retry_after_ms = delay.as_millis() as u64,
+                "UDP 监听仍绑定失败，继续退避（TCP 未中断）"
+            );
+        }
+        self.retries.insert(
+            id.to_string(),
+            BindRetry {
+                attempts,
+                next_attempt: Instant::now() + delay,
+            },
+        );
+        self.udp_failures.insert(id.to_string(), reason);
+    }
+
+    /// `respect_backoff == false` 是主控/本地期望态主动 apply：立即重试；
+    /// 心跳 reconcile 走 `true`，未到期的失败项跳过，避免刷日志或反复绑定。
+    fn retry_allowed(&self, id: &str, respect_backoff: bool) -> bool {
+        !respect_backoff
+            || self
+                .retries
+                .get(id)
+                .is_none_or(|retry| retry.next_attempt <= Instant::now())
+    }
+
+    /// 心跳周期对账：只重试退避到期的 native 绑定失败规则。
+    ///
+    /// 不重建任何已经在监听的规则；`apply_inner` 的 diff 会跳过它们。
+    /// 没有到期项时零开销直接返回；与 nftables/realm/tunnel 对账互相独立。
+    pub async fn reconcile(&mut self) {
+        if self.last_desired.is_empty() {
+            return;
+        }
+        let now = Instant::now();
+        let due = self.retries.iter().any(|(id, retry)| {
+            retry.next_attempt <= now && self.last_desired.iter().any(|spec| &spec.id == id)
+        });
+        if !due {
+            return;
+        }
+        let desired = self.last_desired.clone();
+        self.apply_inner(&desired, true).await;
+    }
+
     /// 收敛到期望列表。空列表 = 关闭所有监听。
     ///
     /// 幂等：同样的列表重复调用不会重建监听；但绑定失败的规则会在每次
     /// `apply` 时重试一次——端口被释放后，下一次期望态重放就能自动恢复。
     pub async fn apply(&mut self, desired: &[DesiredForward]) {
+        self.apply_inner(desired, false).await;
+    }
+
+    async fn apply_inner(&mut self, desired: &[DesiredForward], respect_backoff: bool) {
         // 期望列表按 id 去重（id 是主控侧的主键），保留第一条与原始顺序。
         let mut wanted: Vec<&DesiredForward> = Vec::with_capacity(desired.len());
         let mut seen: HashSet<&str> = HashSet::new();
@@ -614,6 +760,21 @@ impl ForwardSupervisor {
             }
             wanted.push(spec);
         }
+        // 期望态里同 id 的规则发生变化时，旧失败项的退避不再适用：
+        // 新配置应立刻尝试一次（例如端口/目标已改）。
+        let previous_specs: HashMap<&str, &DesiredForward> = self
+            .last_desired
+            .iter()
+            .map(|spec| (spec.id.as_str(), spec))
+            .collect();
+        for spec in wanted.iter().copied() {
+            if previous_specs
+                .get(spec.id.as_str())
+                .is_some_and(|previous| *previous != spec)
+            {
+                self.retries.remove(&spec.id);
+            }
+        }
 
         // 1a. 只切换 UDP：TCP 监听保持不动，只增删 UDP 那一半。
         //     已验收的 TCP 服务不能因为补一个 UDP 监听就短暂拒绝新连接。
@@ -621,6 +782,13 @@ impl ForwardSupervisor {
         //     udp-only 与 tcp-only 之间的切换必须重建（补/拆 TCP 监听）。
         let mut udp_retry_failed: Vec<(String, String)> = Vec::new();
         for spec in wanted.iter().copied() {
+            // 心跳重试只处理仍有失败状态的规则；其它已监听规则完全不动。
+            if respect_backoff && !self.retries.contains_key(&spec.id) {
+                continue;
+            }
+            if !self.retry_allowed(&spec.id, respect_backoff) {
+                continue;
+            }
             let bind_host = self.bind_host_for(spec);
             let Some(running) = self.running.get_mut(&spec.id) else {
                 continue;
@@ -635,6 +803,7 @@ impl ForwardSupervisor {
                 if running.udp.is_some() {
                     running.spec = spec.clone();
                     self.udp_failures.remove(&spec.id);
+                    self.retries.remove(&spec.id);
                     continue;
                 }
                 // UDP 规则不做 TCP 目标探测：TCP 握手证明不了 UDP 可达。
@@ -655,6 +824,7 @@ impl ForwardSupervisor {
                         running.runtime.udp = true;
                         running.spec = spec.clone();
                         self.udp_failures.remove(&spec.id);
+                        self.retries.remove(&spec.id);
                         tracing::info!(id = %spec.id, port, "补上 UDP 监听（TCP 未中断）");
                     }
                     Err(error) => {
@@ -686,8 +856,7 @@ impl ForwardSupervisor {
             }
         }
         for (id, reason) in udp_retry_failed {
-            tracing::warn!(%id, %reason, "UDP 监听绑定失败，TCP 继续监听");
-            self.udp_failures.insert(id, reason);
+            self.record_udp_failure(&id, reason);
         }
 
         // 1b. 再关掉「已删除」和「参数已变化」的监听。
@@ -714,11 +883,14 @@ impl ForwardSupervisor {
             self.status.clear_target_health(&id);
             self.status.clear_traffic(&id);
             self.udp_failures.remove(&id);
+            self.retries.remove(&id);
         }
         // 已经不在期望态里的失败项也清掉，别让心跳一直报旧规则。
         self.failed
             .retain(|id, _| wanted.iter().any(|spec| &spec.id == id));
         self.udp_failures
+            .retain(|id, _| wanted.iter().any(|spec| &spec.id == id));
+        self.retries
             .retain(|id, _| wanted.iter().any(|spec| &spec.id == id));
 
         // 2. 绑定新增 / 变化的监听。失败只记录状态，不影响其它规则。
@@ -728,6 +900,18 @@ impl ForwardSupervisor {
                 .get(&spec.id)
                 .is_some_and(|running| running.spec == *spec);
             if unchanged {
+                continue;
+            }
+            // 心跳 reconcile 只为退避到期的失败规则重试绑定，不触碰其它规则。
+            if respect_backoff && !self.retries.contains_key(&spec.id) {
+                continue;
+            }
+            if !self.retry_allowed(&spec.id, respect_backoff) {
+                continue;
+            }
+            // 只差 UDP 位的失败（TCP 仍在监听）已在 1a 里处理：即便本轮
+            // 退避未到期或 UDP 仍然失败，也不能把已经验收的 TCP 监听拆掉重来。
+            if self.running.contains_key(&spec.id) && self.udp_failures.contains_key(&spec.id) {
                 continue;
             }
             // 目标可能变了：旧探测结果不能带过来，等新探测任务写。
@@ -751,13 +935,12 @@ impl ForwardSupervisor {
             let targets: Arc<[ForwardTarget]> = resolve_targets(spec).into();
             let target_count = targets.len();
             let failures = Arc::new(AtomicU64::new(0));
+            let listen = Self::host_port(&bind_host, spec.listen_port);
             let Ok(mut bound_port) = u16::try_from(spec.listen_port) else {
                 let reason = format!("监听端口 {} 超出范围", spec.listen_port);
-                tracing::warn!(id = %spec.id, %reason, "转发监听绑定失败");
-                self.failed.insert(spec.id.clone(), reason);
+                self.record_bind_failure(spec, &listen, reason);
                 continue;
             };
-            let listen = Self::host_port(&bind_host, spec.listen_port);
 
             // TCP 与 UDP 是两套独立的端口空间，同端口号可以共存。
             // 先绑 TCP（若需要），UDP 再复用内核分配给 TCP 的实际端口号。
@@ -771,9 +954,9 @@ impl ForwardSupervisor {
                             Some(listener)
                         }
                         Err(error) => {
-                            tracing::warn!(id = %spec.id, %listen, %error, "转发监听无法读取本地地址");
-                            self.failed.insert(
-                                spec.id.clone(),
+                            self.record_bind_failure(
+                                spec,
+                                &listen,
                                 format!("监听 {listen} 无法读取本地地址: {error}"),
                             );
                             continue;
@@ -781,8 +964,7 @@ impl ForwardSupervisor {
                     },
                     Err(error) => {
                         let reason = format!("监听 {listen} 失败: {error}");
-                        tracing::warn!(id = %spec.id, %listen, %error, "转发监听绑定失败");
-                        self.failed.insert(spec.id.clone(), reason);
+                        self.record_bind_failure(spec, &listen, reason);
                         continue;
                     }
                 }
@@ -811,15 +993,9 @@ impl ForwardSupervisor {
                     }
                     Err(error) => {
                         let reason = format!("UDP 监听 {udp_listen} 失败: {error}");
-                        tracing::warn!(
-                            id = %spec.id,
-                            listen = %udp_listen,
-                            %error,
-                            "UDP 转发监听绑定失败"
-                        );
                         // 释放已经绑上的 TCP 监听，避免占着端口却报失败。
                         drop(listener);
-                        self.failed.insert(spec.id.clone(), reason);
+                        self.record_bind_failure(spec, &udp_listen, reason);
                         continue;
                     }
                 }
@@ -827,8 +1003,7 @@ impl ForwardSupervisor {
                 None
             };
             if !wants_tcp && udp_forward.is_none() {
-                self.failed
-                    .insert(spec.id.clone(), "协议模式没有可监听的协议".into());
+                self.record_bind_failure(spec, &listen, "协议模式没有可监听的协议".into());
                 continue;
             }
 
@@ -894,6 +1069,7 @@ impl ForwardSupervisor {
             );
             self.failed.remove(&spec.id);
             self.udp_failures.remove(&spec.id);
+            self.retries.remove(&spec.id);
             self.running.insert(
                 spec.id.clone(),
                 RunningForward {
@@ -910,6 +1086,7 @@ impl ForwardSupervisor {
         }
 
         // 3. 刷新心跳状态快照（顺序 = 期望列表顺序，方便主控按 id 对齐）。
+        self.last_desired = wanted.iter().map(|spec| (*spec).clone()).collect();
         self.order = wanted.iter().map(|spec| spec.id.clone()).collect();
         self.publish_status();
     }
@@ -2136,6 +2313,157 @@ mod tests {
             status.iter().find(|s| s.id == "busy").unwrap().listening,
             "端口释放后重放期望态应重试绑定并恢复: {status:?}"
         );
+    }
+
+    /// native 绑定失败必须接入心跳 reconcile：退避未到期不重试（不刷屏），
+    /// 到期重试仍失败继续退避；端口释放后自动恢复，且不重建其它监听。
+    #[tokio::test]
+    async fn native_bind_failure_retries_with_backoff_on_reconcile() {
+        let occupied_port = next_test_port();
+        let occupied = std::net::TcpListener::bind(("127.0.0.1", occupied_port))
+            .expect("固定段位的端口应能被测试占住");
+        let target = spawn_tagged_echo(b'E').await;
+        let mut supervisor = ForwardSupervisor::new("127.0.0.1");
+        let busy = rule("busy", occupied_port, target);
+        let good = rule("good", 0, target);
+
+        supervisor.apply(&[busy.clone(), good.clone()]).await;
+        let good_task = supervisor
+            .running
+            .get("good")
+            .unwrap()
+            .task
+            .as_ref()
+            .expect("good TCP 任务")
+            .id();
+        let good_port = supervisor.bound_port("good").unwrap();
+        assert_eq!(supervisor.retries.get("busy").map(|r| r.attempts), Some(1));
+
+        // 退避未到期：心跳 reconcile 不能反复尝试绑定。
+        supervisor.reconcile().await;
+        assert_eq!(
+            supervisor.retries.get("busy").map(|r| r.attempts),
+            Some(1),
+            "退避未到期时不应重试"
+        );
+        assert!(
+            !supervisor
+                .status_handle()
+                .snapshot()
+                .iter()
+                .find(|s| s.id == "busy")
+                .unwrap()
+                .listening
+        );
+
+        // 到期但端口仍被占用：重试一次，失败后 attempts 增加且继续退避。
+        supervisor.make_bind_retry_due("busy");
+        supervisor.reconcile().await;
+        assert_eq!(
+            supervisor.retries.get("busy").map(|r| r.attempts),
+            Some(2),
+            "到期后心跳必须重试一次"
+        );
+        assert!(
+            supervisor.retries.get("busy").unwrap().next_attempt > Instant::now(),
+            "失败后必须设置下一次退避时间"
+        );
+
+        // 释放端口：未到期仍不尝试，到期后 reconcile 自动恢复。
+        drop(occupied);
+        assert!(
+            wait_tcp_port_free(occupied_port).await,
+            "释放占用后端口必须可绑定"
+        );
+        supervisor.reconcile().await;
+        assert!(
+            !supervisor
+                .status_handle()
+                .snapshot()
+                .iter()
+                .find(|s| s.id == "busy")
+                .unwrap()
+                .listening,
+            "退避期内端口刚释放也不应抢占式重试"
+        );
+        supervisor.make_bind_retry_due("busy");
+        supervisor.reconcile().await;
+        let status = supervisor.status_handle().snapshot();
+        assert!(
+            status.iter().find(|s| s.id == "busy").unwrap().listening,
+            "端口释放且退避到期后必须自动恢复: {status:?}"
+        );
+        assert!(
+            !supervisor.retries.contains_key("busy"),
+            "恢复成功后应清除退避状态"
+        );
+        let good_after = supervisor.running.get("good").unwrap();
+        assert_eq!(
+            good_after.task.as_ref().expect("good TCP 任务").id(),
+            good_task,
+            "重试一个失败规则不能重建其它已监听的规则"
+        );
+        let (tag, echoed) = roundtrip(good_port, b"still-good").await;
+        assert_eq!(tag, b'E');
+        assert_eq!(echoed, b"still-good");
+    }
+
+    /// TOGGLE UDP 失败同样接入 reconcile 退避；恢复时只在现有 TCP 监听上补 UDP。
+    #[tokio::test]
+    async fn udp_bind_failure_is_retried_on_reconcile_without_rebuilding_tcp() {
+        let port = next_test_port();
+        let occupied = tokio::net::UdpSocket::bind(("127.0.0.1", port))
+            .await
+            .expect("固定段位的 UDP 端口应能被测试占住");
+        let target = spawn_dual_echo().await;
+        let mut supervisor = ForwardSupervisor::new("127.0.0.1");
+
+        supervisor.apply(&[rule("fwd", port, target)]).await;
+        let tcp_task = supervisor
+            .running
+            .get("fwd")
+            .unwrap()
+            .task
+            .as_ref()
+            .expect("TCP 任务")
+            .id();
+        supervisor.apply(&[udp_rule("fwd", port, target)]).await;
+        assert!(
+            supervisor.status_handle().snapshot()[0]
+                .error
+                .contains("UDP"),
+            "UDP 绑定失败原因必须上报"
+        );
+
+        drop(occupied);
+        assert!(
+            wait_udp_port_free(port).await,
+            "释放占用后 UDP 端口必须可绑定"
+        );
+        // 退避未到期，心跳不重试。
+        supervisor.reconcile().await;
+        assert!(supervisor.running.get("fwd").unwrap().udp.is_none());
+        supervisor.make_bind_retry_due("fwd");
+        supervisor.reconcile().await;
+        let running = supervisor.running.get("fwd").unwrap();
+        assert_eq!(
+            running.task.as_ref().expect("TCP 任务").id(),
+            tcp_task,
+            "补 UDP 恢复不能重建 TCP 监听"
+        );
+        assert!(running.udp.is_some(), "到期 reconcile 后必须补上 UDP");
+        assert!(supervisor.status_handle().snapshot()[0].listening);
+    }
+
+    #[test]
+    fn bind_retry_backoff_doubles_and_caps() {
+        let base = Duration::from_secs(5);
+        let max = Duration::from_secs(300);
+        assert_eq!(bind_retry_delay(base, max, 1), base);
+        assert_eq!(bind_retry_delay(base, max, 2), Duration::from_secs(10));
+        assert_eq!(bind_retry_delay(base, max, 4), Duration::from_secs(40));
+        assert_eq!(bind_retry_delay(base, max, 10), max);
+        assert_eq!(bind_retry_delay(base, max, u32::MAX), max);
     }
 
     #[tokio::test]

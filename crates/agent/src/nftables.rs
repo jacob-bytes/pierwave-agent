@@ -2,7 +2,10 @@
 //!
 //! 数据路径完全在内核：`prerouting` / `output` 两条 nat 链按监听端口做 DNAT，
 //! 不经过用户态搬运，也不需要为每条规则开 socket。表名固定为 `inet pierwave`；
-//! 每次 apply 只重建这一张表，绝不触碰系统里的其它 nftables 表。
+//! 需要更新时只原子重建这一张表，绝不触碰系统里的其它 nftables 表。
+//! 目标解析按规则隔离：一条规则解析失败只让它自己上报未监听，其余规则照常
+//! 下发；成功规则集合没有语义变化时不再重复下发整表（nft 的整表重建会清掉
+//! counter），只有坏规则恢复或成功规则变化时才原子重建并补齐。
 //!
 //! 多目标选路在**一张独立的 vmap** 里完成，规则本身只做端口匹配：
 //!
@@ -375,6 +378,15 @@ impl NftablesStatusHandle {
         state.traffic.clear();
     }
 
+    /// 只更新规则状态，不清空上一轮读到的 counter（表没有重建时用）。
+    fn store_preserve_traffic(&self, statuses: Vec<ForwardStatus>) {
+        let mut state = self
+            .inner
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        state.statuses = statuses;
+    }
+
     fn store_traffic(&self, traffic: HashMap<String, (Option<u64>, Option<u64>)>) {
         let mut state = self
             .inner
@@ -598,7 +610,19 @@ impl NftablesSupervisor {
             .store(self.inactive_statuses(&reason, &self.rules));
     }
 
-    /// 能力探测通过后的实际收敛：解析全部目标、生成脚本、原子重建自有表。
+    /// 能力探测通过后的实际收敛：逐条解析目标，只把解析成功的规则渲染成脚本。
+    ///
+    /// nftables 的 `delete table` + 重建是一整批**原子事务**，内核没有
+    /// 「只替换一条规则且保留其它规则 counter」的稳定语义（`flush chain`
+    /// 同样会清掉整条链的计数）。因此这里按解析结果做快照比较：
+    ///
+    /// * 解析失败的规则只写进 `errors`，**不进入** `next_active`，也不会让
+    ///   同表的其它成功规则被跳过或整表重建；
+    /// * 成功规则集合的语义快照与上次成功写入内核的 `active` 快照一致时，
+    ///   不重新下发整张表，只刷新状态与 counter——一条坏规则持续失败也不会
+    ///   让健康规则的计数每次心跳归零；
+    /// * 坏规则恢复（或成功规则语义变化）时才原子重建一次整表并补齐它；
+    ///   `needs_retry` 保持 true，下一轮心跳仍会重新解析失败规则。
     async fn apply_resolved(&mut self) {
         let mut resolved: Vec<(DesiredForward, Vec<ResolvedEndpoint>)> = Vec::new();
         let mut errors: HashMap<String, String> = HashMap::new();
@@ -610,30 +634,49 @@ impl NftablesSupervisor {
                 }
             }
         }
+        let next_active: HashMap<String, AppliedRule> = resolved
+            .iter()
+            .map(|(rule, targets)| {
+                (
+                    rule.id.clone(),
+                    AppliedRule::from_resolved(rule, targets, &self.bind_host),
+                )
+            })
+            .collect();
 
-        if resolved.is_empty() {
-            self.cleanup().await;
+        if next_active.is_empty() {
+            let has_active = {
+                let active = self
+                    .active
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner());
+                !active.is_empty()
+            };
+            // 没有成功规则时表不应残留旧 DNAT；但表已被清掉且没有 active
+            // 快照时不要每个心跳都重复 nft delete table。
+            if has_active || table_exists(&self.bin, TABLE).await {
+                self.cleanup().await;
+            }
             self.needs_retry = true;
-            self.status.store(
-                self.rules
-                    .iter()
-                    .map(|rule| ForwardStatus {
-                        id: rule.id.clone(),
-                        listening: false,
-                        error: errors
-                            .get(&rule.id)
-                            .cloned()
-                            .unwrap_or_else(|| "没有可下发的 nftables 规则".to_string()),
-                        target_ok: None,
-                        target_error: None,
-                        targets: Vec::new(),
-                        traffic_in: None,
-                        traffic_out: None,
-                        probe_attempts: None,
-                        probe_failures: None,
-                    })
-                    .collect(),
-            );
+            let statuses = self.rule_statuses(&errors, &next_active);
+            self.status.store(statuses);
+            return;
+        }
+
+        let active_same = {
+            let active = self
+                .active
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            *active == next_active
+        };
+        if active_same && table_exists(&self.bin, TABLE).await {
+            self.needs_retry = !errors.is_empty();
+            // 表没有重建：保留已有 counter，只更新规则状态。失败规则仍按
+            // 非监听上报；refresh_traffic 只读表里实际存在的 counter。
+            let statuses = self.rule_statuses(&errors, &next_active);
+            self.status.store_preserve_traffic(statuses);
+            self.refresh_traffic().await;
             return;
         }
 
@@ -655,48 +698,10 @@ impl NftablesSupervisor {
         match run_nft(&self.bin, &["-f", &self.script_path.to_string_lossy()]).await {
             Ok(()) => {
                 self.needs_retry = !errors.is_empty();
-                let next_active: HashMap<String, AppliedRule> = resolved
-                    .iter()
-                    .map(|(rule, targets)| {
-                        (
-                            rule.id.clone(),
-                            AppliedRule::from_resolved(rule, targets, &self.bind_host),
-                        )
-                    })
-                    .collect();
+                let statuses = self.rule_statuses(&errors, &next_active);
                 // 先记下旧快照与本次要清理的端口，再切换成功快照；只有旧的
                 // 成功快照才会产生清理命令（新增规则、重复 apply 都为空）。
                 let cleanup_plan = self.replace_active(next_active);
-                let statuses = self
-                    .rules
-                    .iter()
-                    .map(|rule| match errors.get(&rule.id) {
-                        Some(error) => ForwardStatus {
-                            id: rule.id.clone(),
-                            listening: false,
-                            error: error.clone(),
-                            target_ok: None,
-                            target_error: None,
-                            targets: Vec::new(),
-                            traffic_in: None,
-                            traffic_out: None,
-                            probe_attempts: None,
-                            probe_failures: None,
-                        },
-                        None => ForwardStatus {
-                            id: rule.id.clone(),
-                            listening: true,
-                            error: String::new(),
-                            target_ok: None,
-                            target_error: None,
-                            targets: Vec::new(),
-                            traffic_in: None,
-                            traffic_out: None,
-                            probe_attempts: None,
-                            probe_failures: None,
-                        },
-                    })
-                    .collect();
                 self.status.store(statuses);
                 self.clean_conntrack(&cleanup_plan).await;
                 // 表刚重建，counter 归零；立刻读一轮，心跳不必等下一轮。
@@ -713,6 +718,56 @@ impl NftablesSupervisor {
                     .store(self.inactive_statuses(&error, &self.rules));
             }
         }
+    }
+
+    /// 按本次解析结果生成每条规则的状态：解析失败报原因；成功且仍在内核
+    /// `active` 快照里报监听中；其余保底报未监听（正常路径不会出现）。
+    fn rule_statuses(
+        &self,
+        errors: &HashMap<String, String>,
+        active: &HashMap<String, AppliedRule>,
+    ) -> Vec<ForwardStatus> {
+        self.rules
+            .iter()
+            .map(|rule| match errors.get(&rule.id) {
+                Some(error) => ForwardStatus {
+                    id: rule.id.clone(),
+                    listening: false,
+                    error: error.clone(),
+                    target_ok: None,
+                    target_error: None,
+                    targets: Vec::new(),
+                    traffic_in: None,
+                    traffic_out: None,
+                    probe_attempts: None,
+                    probe_failures: None,
+                },
+                None if active.contains_key(&rule.id) => ForwardStatus {
+                    id: rule.id.clone(),
+                    listening: true,
+                    error: String::new(),
+                    target_ok: None,
+                    target_error: None,
+                    targets: Vec::new(),
+                    traffic_in: None,
+                    traffic_out: None,
+                    probe_attempts: None,
+                    probe_failures: None,
+                },
+                None => ForwardStatus {
+                    id: rule.id.clone(),
+                    listening: false,
+                    error: "没有可下发的 nftables 规则".to_string(),
+                    target_ok: None,
+                    target_error: None,
+                    targets: Vec::new(),
+                    traffic_in: None,
+                    traffic_out: None,
+                    probe_attempts: None,
+                    probe_failures: None,
+                },
+            })
+            .collect()
     }
 
     /// 心跳对账：表被 flush / 进程重启后重新落盘，不依赖主控重发期望态。
@@ -2451,6 +2506,117 @@ table inet pierwave {
         assert!(script.contains("table inet pierwave"), "{script}");
     }
 
+    /// 一条规则解析失败不能拖垮整表：成功规则仍生效；持续失败/重放期望态
+    /// 不能每个心跳重建健康规则、把 counter 清零；坏规则恢复后能重试补齐。
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn resolver_failure_is_isolated_and_preserves_healthy_table_counters() {
+        let _permit = nft_permit().await;
+        let dir = TempDir::new();
+        let log = dir.path().join("nft.calls");
+        let applied = dir.path().join("nft.applied");
+        let bin = fake_nft(
+            dir.path(),
+            &format!(
+                r#"echo "$@" >> {log}
+if [ "$1" = "-j" ]; then
+cat <<'JSON'
+{{"nftables":[
+ {{"rule":{{"family":"inet","table":"pierwave","chain":"prerouting","expr":[
+   {{"match":{{"op":"==","left":{{"payload":{{"protocol":"tcp","field":"dport"}}}},"right":8080}}}},
+   {{"counter":{{"packets":3,"bytes":1000}}}},
+   {{"dnat":{{"addr":"1.2.3.4","port":80}}}}
+ ]}}}}
+]}}
+JSON
+fi
+if [ "$1" = "-f" ]; then cp "$2" {applied}; fi
+exit 0"#,
+                log = log.display(),
+                applied = applied.display(),
+            ),
+        );
+        let rebuilds = || {
+            std::fs::read_to_string(&log)
+                .unwrap_or_default()
+                .lines()
+                .filter(|line| line.starts_with("-f "))
+                .count()
+        };
+        let mut supervisor = test_supervisor(bin, dir.path(), "0.0.0.0");
+        let good = rule("good", 8080, "1.2.3.4", 80);
+        let mut bad = rule("bad", 9090, "1.2.3.4", 80);
+        // 端口超出 u16：resolve_targets 必然失败，不依赖 DNS/网络。
+        bad.target_port = 70_000;
+
+        supervisor.apply(&[good.clone(), bad.clone()]).await;
+        let status = supervisor.status_handle().snapshot();
+        let good_status = status.iter().find(|item| item.id == "good").unwrap();
+        let bad_status = status.iter().find(|item| item.id == "bad").unwrap();
+        assert!(
+            good_status.listening,
+            "一条规则解析失败时其余规则必须照常生效：{}",
+            good_status.error
+        );
+        assert!(!bad_status.listening, "坏规则必须单独上报失败");
+        assert!(
+            bad_status.error.contains("目标端口不合法"),
+            "失败原因必须属于坏规则：{}",
+            bad_status.error
+        );
+        assert_eq!(rebuilds(), 1, "首次应只下发一次成功规则表");
+        let script = std::fs::read_to_string(&applied).unwrap();
+        assert!(script.contains("tcp dport 8080"), "{script}");
+        assert!(
+            !script.contains("9090"),
+            "解析失败的规则不能出现在脚本里：{script}"
+        );
+        assert_eq!(
+            good_status.traffic_in,
+            Some(1000),
+            "首次下发后应读到 counter"
+        );
+
+        // 心跳 reconcile 与主控重放同一份期望态都不能重建整表。
+        for _ in 0..3 {
+            supervisor.reconcile().await;
+            supervisor.apply(&[good.clone(), bad.clone()]).await;
+        }
+        assert_eq!(rebuilds(), 1, "坏规则持续失败时不能每个心跳重建健康规则表");
+        let status = supervisor.status_handle().snapshot();
+        let good_status = status.iter().find(|item| item.id == "good").unwrap();
+        assert!(good_status.listening);
+        assert_eq!(
+            good_status.traffic_in,
+            Some(1000),
+            "未重建表时 counter 必须保留，不能无故清零"
+        );
+        assert!(
+            !status
+                .iter()
+                .find(|item| item.id == "bad")
+                .unwrap()
+                .listening,
+            "坏规则仍应保持失败状态"
+        );
+
+        // 修复坏规则：下一轮收敛重试解析并把它补进表，健康规则同时继续监听。
+        let mut fixed = bad;
+        fixed.target_port = 80;
+        supervisor.apply(&[good, fixed]).await;
+        let status = supervisor.status_handle().snapshot();
+        assert!(
+            status.iter().all(|item| item.listening),
+            "坏规则恢复后必须能重试成功：{status:?}"
+        );
+        assert_eq!(rebuilds(), 2, "恢复时只应原子重建一次整表");
+        let script = std::fs::read_to_string(&applied).unwrap();
+        assert!(
+            script.contains("tcp dport 9090") && script.contains("tcp dport 8080"),
+            "恢复后的表应同时包含两条规则：{script}"
+        );
+    }
+
     /// nftables 脚本随期望态落盘，内容等价于本机转发规则；必须是 0600。
     #[cfg(unix)]
     #[test]
@@ -2505,7 +2671,20 @@ exit 0"#,
         let mut supervisor = test_supervisor(bin, dir.path(), "0.0.0.0");
         let mut spec = rule("f1", 8080, "1.1.1.1", 80);
         spec.targets = multi_targets();
-        supervisor.apply(&[spec]).await;
+        // 与其它 nft 能力测试一样：CI 并发 spawn 时假 nft 偶尔起不来，
+        // 换新 supervisor 重试，别把机器忙判成 nft 不可用。
+        for attempt in 0..4 {
+            supervisor.apply(&[spec.clone()]).await;
+            let status = supervisor.status_handle().snapshot();
+            if status[0].listening {
+                break;
+            }
+            if attempt == 3 {
+                assert!(status[0].listening, "apply 失败：{}", status[0].error);
+            }
+            tokio::time::sleep(Duration::from_millis(200)).await;
+            supervisor = test_supervisor(dir.path().join("nft"), dir.path(), "0.0.0.0");
+        }
         let status = supervisor.status_handle().snapshot();
         assert!(status[0].listening, "apply 失败：{}", status[0].error);
         let script = std::fs::read_to_string(dir.path().join(SCRIPT_FILE_NAME)).unwrap();

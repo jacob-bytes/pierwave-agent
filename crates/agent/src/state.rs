@@ -32,6 +32,8 @@ use sha2::{Digest, Sha256};
 pub(crate) const APPLIED_FILE: &str = "xray-applied.json";
 /// 最近一次期望态里本地规则的缓存文件名。
 pub(crate) const DESIRED_FILE: &str = "desired-state.json";
+/// Agent 受管文件的历史清单文件名（路径 + 内容哈希，不存内容）。
+pub(crate) const MANAGED_FILES_FILE: &str = "managed-files.json";
 /// 持久化的 Agent 实例身份文件名（协议 38）。
 pub(crate) const INSTANCE_ID_FILE: &str = "instance-id";
 
@@ -68,6 +70,25 @@ pub struct AppliedConfig {
 pub struct AppliedFile {
     pub path: String,
     pub sha256: String,
+}
+
+/// Agent **曾经受管写入**过的文件清单。
+///
+/// 与 [`AppliedConfig::files`]（当前这份配置仍期望存在的文件）不同：这份清单
+/// 跨版本保留历史路径，只有清理成功或确认文件已不再归 Agent 所有时才移除。
+/// 清理旧证书/私钥只能以这份清单为候选集合，绝不按目录扫描或猜测。
+///
+/// 只保存路径与内容哈希，不保存证书/私钥内容。文件位于 state_dir（0600）。
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ManagedFilesManifest {
+    #[serde(default)]
+    pub files: Vec<AppliedFile>,
+    /// 这份清单属于哪个 token（不存明文）；不匹配时整份丢弃，绝不据此删文件。
+    #[serde(default)]
+    pub token_fingerprint: String,
+    /// 这份清单属于哪台服务器；空 = 旧版本写的清单，由注册 Ack 补齐。
+    #[serde(default)]
+    pub server_id: String,
 }
 
 /// 最近一次期望态里 Agent 自己就能恢复的那部分规则。
@@ -147,6 +168,11 @@ impl AppliedConfig {
 /// 已应用缓存文件的完整路径。
 pub fn applied_path(state_dir: &Path) -> PathBuf {
     state_dir.join(APPLIED_FILE)
+}
+
+/// 受管文件历史清单的完整路径。
+pub fn managed_files_path(state_dir: &Path) -> PathBuf {
+    state_dir.join(MANAGED_FILES_FILE)
 }
 
 /// 本地规则缓存文件的完整路径。
@@ -273,6 +299,20 @@ pub fn load_applied(state_dir: &Path) -> Option<AppliedConfig> {
 pub fn save_applied(state_dir: &Path, applied: &AppliedConfig) -> Result<()> {
     let bytes = serde_json::to_vec_pretty(applied).context("序列化已应用配置缓存失败")?;
     write_atomic(&applied_path(state_dir), &bytes)
+}
+
+/// 读取受管文件历史清单；不存在或损坏时返回 `None`。
+pub fn load_managed_files(state_dir: &Path) -> Option<ManagedFilesManifest> {
+    load_json(
+        &managed_files_path(state_dir),
+        "受管文件历史清单 / managed-files manifest",
+    )
+}
+
+/// 原子写入受管文件历史清单（0600）。
+pub fn save_managed_files(state_dir: &Path, manifest: &ManagedFilesManifest) -> Result<()> {
+    let bytes = serde_json::to_vec_pretty(manifest).context("序列化受管文件历史清单失败")?;
+    write_atomic(&managed_files_path(state_dir), &bytes)
 }
 
 /// 读取最近一次期望态的本地规则；不存在或损坏时返回 `None`。
