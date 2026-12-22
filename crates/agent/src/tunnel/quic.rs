@@ -1193,6 +1193,36 @@ pub struct QuicUdpClient {
     targets: Arc<[TargetAddr]>,
 }
 
+/// 单次数据报发送失败的分类。
+///
+/// 入口侧必须区分「这个包太大（只丢这个包，会话继续）」与
+/// 「连接已经坏了（可以清会话、等下一个包重连）」。
+#[derive(Debug)]
+pub(crate) enum PacketSendError {
+    /// 超过当前 QUIC datagram / 路径 MTU 上限；连接本身仍可用。
+    TooLarge {
+        size: usize,
+        max: usize,
+    },
+    Other(anyhow::Error),
+}
+
+impl PacketSendError {
+    #[cfg(test)]
+    fn into_anyhow(self) -> anyhow::Error {
+        match self {
+            Self::TooLarge { size, max } => anyhow!(
+                "数据报 {} 字节超过 QUIC 上限 {} 字节 / the {}-byte datagram exceeds the {}-byte QUIC limit",
+                size,
+                max,
+                size,
+                max
+            ),
+            Self::Other(error) => error,
+        }
+    }
+}
+
 impl QuicUdpClient {
     /// 连上 QUIC 服务端并完成 hop 认证。
     ///
@@ -1289,15 +1319,27 @@ impl QuicUdpClient {
     ///
     /// 注意回包不带 `local_client`，只带目标地址；因此入口侧是**一个本地
     /// 客户端一条连接**（见 [`super::udp_dialer`]），回包按连接回到对应客户端。
+    #[cfg(test)]
     pub fn send_from(&self, local_client: SocketAddr, payload: &[u8]) -> Result<TargetAddr> {
+        self.send_from_packet(local_client, payload)
+            .map_err(PacketSendError::into_anyhow)
+    }
+
+    /// 与 `Self::send_from` 相同，但把「单包超限」与连接错误分开。
+    /// 入口侧据此只丢弃超限的数据报，不拆掉整条 QUIC 会话。
+    pub(crate) fn send_from_packet(
+        &self,
+        local_client: SocketAddr,
+        payload: &[u8],
+    ) -> std::result::Result<TargetAddr, PacketSendError> {
         let index = crate::udp::pick_target(local_client, self.targets.len());
         let target = self.targets.get(index).cloned().ok_or_else(|| {
-            anyhow!(
+            PacketSendError::Other(anyhow!(
                 "UDP 选路返回越界目标 / UDP target selection went out of bounds: {index}/{}",
                 self.targets.len()
-            )
+            ))
         })?;
-        self.send(&UdpDatagram {
+        self.send_packet(&UdpDatagram {
             hop_id: self.hop_id.clone(),
             target: target.clone(),
             payload: payload.to_vec(),
@@ -1305,25 +1347,28 @@ impl QuicUdpClient {
         Ok(target)
     }
 
-    /// 发一个已编码好的数据报（高级用法：调用方自己决定目标）。
-    pub fn send(&self, datagram: &UdpDatagram) -> Result<()> {
-        let bytes = datagram.encode()?;
+    fn send_packet(&self, datagram: &UdpDatagram) -> std::result::Result<(), PacketSendError> {
+        let bytes = datagram
+            .encode()
+            .map_err(|error| PacketSendError::Other(error.into()))?;
+        let size = bytes.len();
         if let Some(max) = self.connection.max_datagram_size() {
-            if bytes.len() > max {
-                bail!(
-                    "数据报 {} 字节超过 QUIC 上限 {} 字节 / the {}-byte datagram exceeds the {}-byte QUIC limit",
-                    bytes.len(),
-                    max,
-                    bytes.len(),
-                    max
-                );
+            if size > max {
+                return Err(PacketSendError::TooLarge { size, max });
             }
         }
-        self.connection
-            .send_datagram(bytes.into())
-            .map_err(|error| {
-                anyhow!("发送 QUIC datagram 失败 / failed to send the QUIC datagram: {error}")
-            })
+        match self.connection.send_datagram(bytes.into()) {
+            Ok(()) => Ok(()),
+            // quinn 明确区分「本包超过当前 MTU / 对端上限」与连接已断：
+            // TooLarge 只影响当前数据报，连接与后续数据报仍然可用。
+            Err(quinn::SendDatagramError::TooLarge) => Err(PacketSendError::TooLarge {
+                size,
+                max: self.connection.max_datagram_size().unwrap_or(0),
+            }),
+            Err(error) => Err(PacketSendError::Other(anyhow!(
+                "发送 QUIC datagram 失败 / failed to send the QUIC datagram: {error}"
+            ))),
+        }
     }
 
     /// 读一个回包；解码失败返回 `InvalidData`。

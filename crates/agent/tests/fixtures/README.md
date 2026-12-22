@@ -30,6 +30,8 @@ openssl req -x509 -newkey rsa:2048 -nodes \
 | `tunnel-ca-key.pem` | 测试 CA 私钥（只为重签叶子证书） |
 | `tunnel-server.pem` | 服务端叶子证书，SAN `tunnel.test` + `127.0.0.1` |
 | `tunnel-server-key.pem` | 服务端私钥（PKCS#8） |
+| `tunnel-server-rotated.pem` | 证书热重载测试的重签证书，SAN `rotated.tunnel.test` + `127.0.0.1` |
+| `tunnel-server-rotated-key.pem` | 重签证书的私钥（PKCS#8） |
 | `tunnel-rogue-ca.pem` | 无关 CA，验证客户端**只**信任给定 CA |
 
 测试以 `include_str!` 读入 PEM 并写入临时目录，再走真实的

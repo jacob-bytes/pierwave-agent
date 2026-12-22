@@ -670,7 +670,7 @@ impl NftablesSupervisor {
                 .unwrap_or_else(|poisoned| poisoned.into_inner());
             *active == next_active
         };
-        if active_same && table_exists(&self.bin, TABLE).await {
+        if active_same && self.table_intact(&next_active).await {
             self.needs_retry = !errors.is_empty();
             // 表没有重建：保留已有 counter，只更新规则状态。失败规则仍按
             // 非监听上报；refresh_traffic 只读表里实际存在的 counter。
@@ -777,7 +777,7 @@ impl NftablesSupervisor {
         }
         match self.probe_capability().await {
             None => {
-                if self.needs_retry || !table_exists(&self.bin, TABLE).await {
+                if self.needs_retry || !self.table_matches_active().await {
                     let rules = self.rules.clone();
                     self.apply(&rules).await;
                 } else {
@@ -790,6 +790,37 @@ impl NftablesSupervisor {
                 self.status.store(self.inactive_statuses(&reason, &rules));
             }
         }
+    }
+
+    /// 当前内核里的表是否真的包含 active 快照要求的每条 DNAT 规则。
+    ///
+    /// `table_exists` 只看 `nft list table` 的退出码：手工 `flush table` /
+    /// 删掉 chain 后表对象还在、退出码仍是 0，但规则已经空了。这里用
+    /// `nft -j list table` 读回实际规则，按 `(listen_port, protocol)` 核对；
+    /// 表对象在但规则缺失 → 返回 false，让 reconcile/apply 走原子重建。
+    async fn table_intact(&self, active: &HashMap<String, AppliedRule>) -> bool {
+        let expected = expected_endpoint_keys(active);
+        if expected.is_empty() {
+            return false;
+        }
+        let Ok(output) = run_nft_capture(&self.bin, &["-j", "list", "table", "inet", TABLE]).await
+        else {
+            return false;
+        };
+        match parse_present_endpoints(&output) {
+            Ok(present) => expected.iter().all(|endpoint| present.contains(endpoint)),
+            Err(_) => false,
+        }
+    }
+
+    /// 用上一次成功写入内核的 active 快照核对表内容。
+    async fn table_matches_active(&self) -> bool {
+        let active = self
+            .active
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clone();
+        self.table_intact(&active).await
     }
 
     /// 读 `nft -j list table inet pierwave` 的计数器并写回状态句柄。
@@ -1603,6 +1634,65 @@ fn contains_dnat(value: &serde_json::Value) -> bool {
     }
 }
 
+/// 从一条 `nft -j` 规则的 expr 中提取 DNAT 匹配的 `(listen_port, protocol)`。
+///
+/// 只用于识别「这条规则真的覆盖了哪个监听端口」，不比较目标地址与策略；
+/// 有没有 `counter` 都不影响识别（`nft reset counters` 不应被当成表丢失）。
+fn dnat_endpoint(exprs: &[serde_json::Value]) -> Option<(i64, String)> {
+    if !exprs.iter().any(contains_dnat) {
+        return None;
+    }
+    let mut protocol: Option<String> = None;
+    let mut port: Option<i64> = None;
+    for expr in exprs {
+        let Some(payload) = expr.pointer("/match/left/payload") else {
+            continue;
+        };
+        let proto = payload.get("protocol").and_then(serde_json::Value::as_str);
+        let field = payload.get("field").and_then(serde_json::Value::as_str);
+        if field != Some("dport") || !matches!(proto, Some("tcp" | "udp")) {
+            continue;
+        }
+        let Some(value) = expr
+            .pointer("/match/right")
+            .and_then(serde_json::Value::as_i64)
+        else {
+            continue;
+        };
+        protocol = proto.map(str::to_string);
+        port = Some(value);
+    }
+    let (protocol, port) = (protocol?, port?);
+    Some((port, protocol))
+}
+
+/// 解析 `nft -j list table inet pierwave` 里当前真正存在的 DNAT 端口集合。
+///
+/// 手工 `nft flush table inet pierwave` 后表对象仍在（`nft list table` 仍成功），
+/// 但里面的规则已经空了；只看退出码会误判为「表还在、无需重建」。
+pub fn parse_present_endpoints(raw: &str) -> Result<HashSet<(i64, String)>, String> {
+    let value: serde_json::Value =
+        serde_json::from_str(raw).map_err(|error| format!("nft JSON 解析失败：{error}"))?;
+    let items = value
+        .get("nftables")
+        .and_then(serde_json::Value::as_array)
+        .ok_or_else(|| "nft JSON 缺少 nftables 数组".to_string())?;
+    let mut present = HashSet::new();
+    for item in items {
+        let Some(exprs) = item
+            .get("rule")
+            .and_then(|rule| rule.get("expr"))
+            .and_then(serde_json::Value::as_array)
+        else {
+            continue;
+        };
+        if let Some(endpoint) = dnat_endpoint(exprs) {
+            present.insert(endpoint);
+        }
+    }
+    Ok(present)
+}
+
 /// 解析 `nft -j list table inet pierwave` 里每条 dnat 规则的 counter。
 ///
 /// 返回 `(listen_port, "tcp"/"udp") -> bytes`，同一端口的两条链
@@ -1625,30 +1715,7 @@ pub fn parse_counters(raw: &str) -> Result<HashMap<(i64, String), u64>, String> 
         else {
             continue;
         };
-        if !exprs.iter().any(contains_dnat) {
-            continue;
-        }
-        let mut protocol: Option<String> = None;
-        let mut port: Option<i64> = None;
-        for expr in exprs {
-            let Some(payload) = expr.pointer("/match/left/payload") else {
-                continue;
-            };
-            let proto = payload.get("protocol").and_then(serde_json::Value::as_str);
-            let field = payload.get("field").and_then(serde_json::Value::as_str);
-            if field != Some("dport") || !matches!(proto, Some("tcp" | "udp")) {
-                continue;
-            }
-            let Some(value) = expr
-                .pointer("/match/right")
-                .and_then(serde_json::Value::as_i64)
-            else {
-                continue;
-            };
-            protocol = proto.map(str::to_string);
-            port = Some(value);
-        }
-        let (Some(protocol), Some(port)) = (protocol, port) else {
+        let Some((port, protocol)) = dnat_endpoint(exprs) else {
             continue;
         };
         let bytes: u64 = exprs
@@ -1668,6 +1735,18 @@ pub(crate) async fn table_exists(bin: &Path, table: &str) -> bool {
     run_nft(bin, &["list", "table", "inet", table])
         .await
         .is_ok()
+}
+
+/// 成功快照要求的 `(listen_port, protocol)` 集合（每个协议都要有规则）。
+fn expected_endpoint_keys(active: &HashMap<String, AppliedRule>) -> HashSet<(i64, String)> {
+    active
+        .values()
+        .flat_map(|rule| {
+            rule.protocols()
+                .into_iter()
+                .map(|protocol| (rule.listen_port, protocol.to_string()))
+        })
+        .collect()
 }
 
 /// `bin` 在当前 `PATH` 语义下是否能解析到可执行文件。
@@ -2526,6 +2605,11 @@ cat <<'JSON'
    {{"match":{{"op":"==","left":{{"payload":{{"protocol":"tcp","field":"dport"}}}},"right":8080}}}},
    {{"counter":{{"packets":3,"bytes":1000}}}},
    {{"dnat":{{"addr":"1.2.3.4","port":80}}}}
+ ]}}}},
+ {{"rule":{{"family":"inet","table":"pierwave","chain":"prerouting","expr":[
+   {{"match":{{"op":"==","left":{{"payload":{{"protocol":"udp","field":"dport"}}}},"right":8080}}}},
+   {{"counter":{{"packets":0,"bytes":0}}}},
+   {{"dnat":{{"addr":"1.2.3.4","port":80}}}}
  ]}}}}
 ]}}
 JSON
@@ -2615,6 +2699,85 @@ exit 0"#,
             script.contains("tcp dport 9090") && script.contains("tcp dport 8080"),
             "恢复后的表应同时包含两条规则：{script}"
         );
+    }
+
+    /// 表对象还在但规则被手工 flush（`nft list table` 仍成功、`-j list` 为空）：
+    /// reconcile 必须识别出内容缺失并重建；正常未变时不能反复重建、丢 counter。
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn reconcile_rebuilds_a_flushed_table_and_keeps_normal_apply_idempotent() {
+        let _permit = nft_permit().await;
+        let dir = TempDir::new();
+        let calls = dir.path().join("nft.calls");
+        let state = dir.path().join("nft.state");
+        let body = r#"echo "$@" >> @CALLS@
+if [ "$1" = "-f" ]; then echo present > @STATE@; exit 0; fi
+if [ "$1" = "-j" ]; then
+  if [ "$(cat @STATE@ 2>/dev/null)" = "present" ]; then
+    cat <<'JSON'
+{"nftables":[
+  {"rule":{"family":"inet","table":"pierwave","chain":"prerouting","expr":[
+    {"match":{"op":"==","left":{"payload":{"protocol":"tcp","field":"dport"}},"right":8080}},
+    {"counter":{"packets":3,"bytes":1000}},
+    {"dnat":{"addr":"1.2.3.4","port":80}}
+  ]}},
+  {"rule":{"family":"inet","table":"pierwave","chain":"prerouting","expr":[
+    {"match":{"op":"==","left":{"payload":{"protocol":"udp","field":"dport"}},"right":8080}},
+    {"counter":{"packets":2,"bytes":200}},
+    {"dnat":{"addr":"1.2.3.4","port":80}}
+  ]}}
+]}
+JSON
+  else
+    echo '{"nftables":[]}'
+  fi
+  exit 0
+fi
+exit 0"#
+            .replace("@CALLS@", &calls.display().to_string())
+            .replace("@STATE@", &state.display().to_string());
+        let bin = fake_nft(dir.path(), &body);
+        let mut supervisor = test_supervisor(bin, dir.path(), "0.0.0.0");
+        let desired = rule("f1", 8080, "1.2.3.4", 80);
+        let rebuilds = || {
+            std::fs::read_to_string(&calls)
+                .unwrap_or_default()
+                .lines()
+                .filter(|line| line.starts_with("-f "))
+                .count()
+        };
+
+        supervisor.apply(std::slice::from_ref(&desired)).await;
+        assert_eq!(rebuilds(), 1, "首次 apply 下发一次整表");
+        assert!(supervisor.status_handle().snapshot()[0].listening);
+        assert_eq!(
+            supervisor.status_handle().snapshot()[0].traffic_in,
+            Some(1200)
+        );
+
+        // 正常对账 / 重复 apply：表内容和快照一致，不重建、counter 保留。
+        supervisor.reconcile().await;
+        supervisor.apply(std::slice::from_ref(&desired)).await;
+        assert_eq!(rebuilds(), 1, "表内容完整时不能频繁重建");
+        assert_eq!(
+            supervisor.status_handle().snapshot()[0].traffic_in,
+            Some(1200),
+            "未重建时 counter 不能清零"
+        );
+
+        // 模拟手工 `nft flush table inet pierwave`：表对象仍存在（普通 list
+        // 仍成功），但 -j list 里已经没有任何规则。
+        std::fs::write(&state, "empty").unwrap();
+        supervisor.reconcile().await;
+        assert_eq!(rebuilds(), 2, "规则被清空后 reconcile 必须重新下发");
+        let status = &supervisor.status_handle().snapshot()[0];
+        assert!(status.listening, "{status:?}");
+        assert_eq!(status.traffic_in, Some(1200), "重建后应重新读到 counter");
+
+        // 重建后恢复正常幂等，不再每个心跳重建。
+        supervisor.reconcile().await;
+        supervisor.reconcile().await;
+        assert_eq!(rebuilds(), 2, "恢复后不能继续频繁重建");
     }
 
     /// nftables 脚本随期望态落盘，内容等价于本机转发规则；必须是 0600。

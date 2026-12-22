@@ -35,6 +35,7 @@ use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::oneshot;
 use tokio::task::JoinHandle;
 
+use crate::config::Config;
 use crate::tls_probe;
 
 /// realm 的默认安装路径；打包脚本把资产解到 `/usr/lib/pierwave/bin/realm`。
@@ -1081,6 +1082,10 @@ struct RealmWorker {
     status: Arc<Mutex<ForwardStatus>>,
     backoff: WorkerBackoff,
     started_at: Option<Instant>,
+    /// 是否持有 `realm_max_workers` 名额：首次准入/启动/运行期间为 true；
+    /// 启动失败或进程退出进入失败退避后置 false，释放名额给新规则。
+    /// 失败退避的 worker 仍留在 `workers` 里，保留规则、状态与退避状态。
+    slot: bool,
 }
 
 impl RealmWorker {
@@ -1107,6 +1112,7 @@ impl RealmWorker {
             status: Arc::new(Mutex::new(status)),
             backoff: WorkerBackoff::default(),
             started_at: None,
+            slot: true,
         }
     }
 
@@ -1114,6 +1120,12 @@ impl RealmWorker {
         self.process
             .as_ref()
             .is_some_and(|running| !running.task.is_finished())
+    }
+
+    /// 是否占用 `realm_max_workers` 名额：进程活着（首次启动/运行中），或者
+    /// 已准入但还没有尝试过首次启动。进程已退出/启动失败进入退避后不占名额。
+    fn occupies_slot(&self) -> bool {
+        self.process_alive() || (self.slot && self.process.is_none() && self.backoff.failures == 0)
     }
 
     fn stop_probe(&mut self) {
@@ -1264,6 +1276,18 @@ fn worker_config_path(worker_dir: &Path, rule_id: &str) -> PathBuf {
     worker_dir.join(format!("{}.toml", sanitized_rule_file_stem(rule_id)))
 }
 
+/// Agent 主配置热加载状态。只保存「上次看到的内容哈希」与上次成功解析的
+/// 配置快照，避免每 5s 轮询都重新解析/打印同一条告警。
+#[derive(Default)]
+struct AgentConfigWatch {
+    /// 最近一次观察到的配置文件内容哈希（解析失败的内容也算，避免反复告警）。
+    seen_hash: Option<u64>,
+    /// 最近一次成功解析的完整配置，用于提示「其它字段变化但需重启」。
+    snapshot: Option<Config>,
+    /// 最近一次已打印的告警 key；相同 key 不重复刷屏。
+    warned: Option<String>,
+}
+
 /// realm 引擎的收敛器。生命周期与 native supervisor 一样跨 websocket 重连保留。
 pub struct RealmSupervisor {
     bin: PathBuf,
@@ -1297,6 +1321,9 @@ pub struct RealmSupervisor {
     workers: HashMap<String, RealmWorker>,
     /// 退出信号清理句柄（记录 worker PID / 配置目录）。
     cleanup: RealmCleanup,
+    /// Agent 主配置文件路径；配置后每轮 poll 只热应用 realm 相关字段。
+    agent_config_path: Option<PathBuf>,
+    agent_config_watch: AgentConfigWatch,
 }
 
 impl RealmSupervisor {
@@ -1332,6 +1359,8 @@ impl RealmSupervisor {
             status: RealmStatusHandle::default(),
             workers: HashMap::new(),
             cleanup,
+            agent_config_path: None,
+            agent_config_watch: AgentConfigWatch::default(),
         }
     }
 
@@ -1340,8 +1369,9 @@ impl RealmSupervisor {
         self.cleanup.clone()
     }
 
-    /// 选择进程模型。必须在首次 `apply` 之前调用（生产在
-    /// `ForwardEngines::new` 里设置）；运行中切换由 Agent 重启完成。
+    /// 设置进程模型。启动时由 `ForwardEngines::new` 调用；运行中切换走
+    /// [`Self::poll_config_file`] / [`Self::reconfigure_runtime`]，由后者按
+    /// 当前规则停旧进程并按新模式重建。
     pub fn set_process_mode(&mut self, mode: RealmProcessMode) {
         self.process_mode = mode;
     }
@@ -1349,6 +1379,182 @@ impl RealmSupervisor {
     /// `per_rule` worker 上限；0 按 1 处理，避免配置笔误静默停掉全部 realm 规则。
     pub fn set_max_workers(&mut self, max_workers: usize) {
         self.max_workers = max_workers.max(1);
+    }
+
+    /// 注册 Agent 主配置文件路径，启用 `realm_process_mode` /
+    /// `realm_max_workers` 的运行时热加载。
+    ///
+    /// 路径不变时重复调用保留已观察到的内容哈希，避免重复解析/告警。
+    pub fn watch_config_file(&mut self, path: impl Into<PathBuf>) {
+        let path = path.into();
+        if self.agent_config_path.as_deref() != Some(path.as_path()) {
+            self.agent_config_path = Some(path);
+            self.agent_config_watch = AgentConfigWatch::default();
+        }
+    }
+
+    /// 轮询 Agent 主配置文件并热应用 realm 字段。
+    ///
+    /// 只应用 `realm_process_mode` 与 `realm_max_workers`；其它字段变化只
+    /// 提示需要重启（同一内容只提示一次）。读取失败或 TOML 解析失败时保留
+    /// 当前进程模型与上限，不重启任何 realm 进程。内容哈希未变化时直接返回，
+    /// 所以对同一份坏配置每个轮询周期不会重复刷日志。
+    pub async fn poll_config_file(&mut self) {
+        let Some(path) = self.agent_config_path.clone() else {
+            return;
+        };
+        let raw = match std::fs::read_to_string(&path) {
+            Ok(raw) => raw,
+            Err(error) => {
+                let key = format!("read:{}", error.kind());
+                if self.agent_config_watch.warned.as_deref() != Some(key.as_str()) {
+                    tracing::warn!(
+                        path = %path.display(),
+                        %error,
+                        "读取 Agent 配置文件失败，保留当前 realm 进程模型与 worker 上限 / failed to read the agent config; keeping the current realm process mode and worker limit"
+                    );
+                    self.agent_config_watch.warned = Some(key);
+                }
+                return;
+            }
+        };
+        if self
+            .agent_config_watch
+            .warned
+            .as_deref()
+            .is_some_and(|key| key.starts_with("read:"))
+        {
+            self.agent_config_watch.warned = None;
+        }
+        let hash = config_hash(&raw);
+        if self.agent_config_watch.seen_hash == Some(hash) {
+            return;
+        }
+        // 先记录内容哈希：解析失败时同一份内容后续轮询不再重试/刷日志；
+        // 文件修好（内容变化）会得到新哈希并重新解析。
+        self.agent_config_watch.seen_hash = Some(hash);
+        let parsed: Config = match toml::from_str(&raw) {
+            Ok(parsed) => parsed,
+            Err(error) => {
+                let key = format!("parse:{hash}");
+                if self.agent_config_watch.warned.as_deref() != Some(key.as_str()) {
+                    tracing::warn!(
+                        path = %path.display(),
+                        %error,
+                        "解析 Agent 配置文件失败，保留当前 realm 进程模型与 worker 上限 / failed to parse the agent config; keeping the current realm process mode and worker limit"
+                    );
+                    self.agent_config_watch.warned = Some(key);
+                }
+                return;
+            }
+        };
+        let previous = self.agent_config_watch.snapshot.replace(parsed.clone());
+        let mode = parsed.realm_process_mode;
+        let max_workers = parsed.realm_max_workers.max(1);
+        if mode != self.process_mode || max_workers != self.max_workers {
+            tracing::info!(
+                path = %path.display(),
+                from_mode = ?self.process_mode,
+                to_mode = ?mode,
+                from_max_workers = self.max_workers,
+                to_max_workers = max_workers,
+                "Agent 配置文件中的 realm 参数已变化，热应用新值 / realm settings changed; applying hot reload"
+            );
+            self.reconfigure_runtime(mode, max_workers).await;
+        }
+        if let Some(previous) = previous {
+            let mut comparable = previous;
+            comparable.realm_process_mode = parsed.realm_process_mode;
+            comparable.realm_max_workers = parsed.realm_max_workers;
+            if comparable != parsed {
+                let key = format!("other:{hash}");
+                if self.agent_config_watch.warned.as_deref() != Some(key.as_str()) {
+                    tracing::warn!(
+                        path = %path.display(),
+                        "Agent 配置文件中的其它字段已变化；热加载只应用 realm_process_mode / realm_max_workers，其余字段需重启 Agent 生效 / non-realm config fields changed; restart the agent to apply them"
+                    );
+                    self.agent_config_watch.warned = Some(key);
+                }
+            } else if self
+                .agent_config_watch
+                .warned
+                .as_deref()
+                .is_some_and(|key| key.starts_with("parse:") || key.starts_with("other:"))
+            {
+                self.agent_config_watch.warned = None;
+            }
+        }
+    }
+
+    /// 热应用 realm 运行参数。返回是否有任何变化。
+    ///
+    /// 模式切换先停旧模型进程，再按当前 `rules` 在新模型下重建（legacy →
+    /// per_rule 停单进程后建 per-rule workers；per_rule → legacy 停全部 worker、
+    /// 清 worker 配置后合并配置起单进程）。只改上限时立即按当前规则重新评估
+    /// 准入（此前被上限拒绝的规则可补上），不重启未变化的 worker；降低上限
+    /// 不会杀掉已在运行的 worker，只约束后续准入/退避重试。
+    pub async fn reconfigure_runtime(
+        &mut self,
+        mode: RealmProcessMode,
+        max_workers: usize,
+    ) -> bool {
+        let max_workers = max_workers.max(1);
+        let mode_changed = self.process_mode != mode;
+        let max_changed = self.max_workers != max_workers;
+        if !mode_changed && !max_changed {
+            return false;
+        }
+        if max_changed {
+            self.max_workers = max_workers;
+            tracing::info!(
+                max_workers = self.max_workers,
+                "realm worker 上限已热更新（只约束后续准入，不杀正在运行的 worker） / realm worker limit updated"
+            );
+        }
+        if mode_changed {
+            tracing::info!(
+                from = ?self.process_mode,
+                to = ?mode,
+                "realm 进程模型热切换：按当前规则重建 / hot switching realm process mode"
+            );
+            self.switch_process_mode(mode).await;
+        } else if max_changed
+            && self.process_mode == RealmProcessMode::PerRule
+            && !self.rules.is_empty()
+        {
+            let desired = self.rules.clone();
+            self.apply_per_rule(&desired).await;
+            self.sync_realm_traffic().await;
+        }
+        true
+    }
+
+    /// 切换进程模型并按当前规则收敛；调用方已把 `max_workers` 更新为新值。
+    async fn switch_process_mode(&mut self, mode: RealmProcessMode) {
+        if mode == self.process_mode {
+            return;
+        }
+        match mode {
+            RealmProcessMode::PerRule => {
+                // 先停掉 legacy 单进程并等它退出释放端口，再按当前 rules 建 worker。
+                self.stop("realm 热切换为 per_rule").await;
+                self.content_hash = None;
+                self.process_mode = RealmProcessMode::PerRule;
+                let desired = self.rules.clone();
+                self.apply_per_rule(&desired).await;
+            }
+            RealmProcessMode::Legacy => {
+                // 先停全部 worker 并删掉 per-rule 配置，再合并当前 rules 起单进程。
+                self.stop_all_workers("realm 热切换为 legacy").await;
+                cleanup_worker_dir(&self.worker_dir);
+                self.status.clear_all();
+                self.process_mode = RealmProcessMode::Legacy;
+                self.content_hash = None;
+                let desired = self.rules.clone();
+                self.apply_inner(&desired).await;
+            }
+        }
+        self.sync_realm_traffic().await;
     }
 
     /// 配置 `nft` 路径以启用 realm 端口流量统计。
@@ -1826,7 +2032,12 @@ impl RealmSupervisor {
                     return;
                 }
             };
-        if self.workers.len() >= self.max_workers {
+        let occupied = self
+            .workers
+            .values()
+            .filter(|worker| worker.occupies_slot())
+            .count();
+        if occupied >= self.max_workers {
             let reason = format!(
                 "realm worker 数量已达上限（realm_max_workers={}）",
                 self.max_workers
@@ -1851,6 +2062,7 @@ impl RealmSupervisor {
                 "写入 realm worker 配置失败，本 worker 暂不启动"
             );
             worker.backoff.record_failure(Instant::now());
+            worker.slot = false;
             let status = inactive_forward_status(&id, &format!("写入 realm 配置失败: {error}"));
             *worker
                 .status
@@ -1957,6 +2169,7 @@ impl RealmSupervisor {
                     worker.rule = rule.clone();
                     worker.content_hash = None;
                     worker.backoff.record_failure(now);
+                    worker.slot = false;
                     *worker
                         .status
                         .lock()
@@ -1978,6 +2191,8 @@ impl RealmSupervisor {
         if worker.process_alive() {
             return false;
         }
+        // 申请/保住名额：新准入的 worker 与从退避中重试的 worker 都走这里。
+        worker.slot = true;
         let mut command = tokio::process::Command::new(&bin);
         command
             .arg("-c")
@@ -2047,6 +2262,7 @@ impl RealmSupervisor {
                 );
                 worker.started_at = None;
                 worker.backoff.record_failure(Instant::now());
+                worker.slot = false;
                 let status =
                     inactive_forward_status(&worker.rule_id, &format!("realm 启动失败: {error}"));
                 *worker
@@ -2082,6 +2298,7 @@ impl RealmSupervisor {
                     // 子进程任务已结束：回收句柄、停探针、记录这一轮失败并按独立退避重试。
                     worker.process = None;
                     worker.stop_probe();
+                    worker.slot = false;
                     if let Some(since) = worker.started_at.take() {
                         if now.saturating_duration_since(since) >= WORKER_STABLE_UPTIME {
                             worker.backoff.failures = 0;
@@ -2093,6 +2310,21 @@ impl RealmSupervisor {
                 if !worker.backoff.due(now) {
                     continue;
                 }
+            }
+            // 失败退避中的 worker 不占名额；名额已被运行中/首次启动的 worker
+            // 占满时延后它的重试（状态与退避都保留，等名额释放后再来）。
+            let occupied = self
+                .workers
+                .values()
+                .filter(|worker| worker.occupies_slot())
+                .count();
+            if !self
+                .workers
+                .get(&id)
+                .is_some_and(RealmWorker::occupies_slot)
+                && occupied >= self.max_workers
+            {
+                continue;
             }
             let (rule, path, content_hash) = match self.workers.get(&id) {
                 Some(worker) => (
@@ -2313,6 +2545,7 @@ impl RealmSupervisor {
                             worker.stop_probe();
                             worker.started_at = None;
                         }
+                        worker.slot = false;
                     }
                 }
             }
@@ -2331,6 +2564,7 @@ impl RealmSupervisor {
         if worker.process_alive() {
             return false;
         }
+        worker.slot = false;
         if worker.process.is_some() {
             worker.process = None;
             worker.stop_probe();
@@ -5178,6 +5412,22 @@ remote = \"10.0.0.2:443\"\n";
         supervisor
     }
 
+    /// 写一份最小的 Agent 主配置：只有 master_url/token 是必填的，其余走默认。
+    #[cfg(unix)]
+    fn write_agent_config(path: &Path, mode: &str, max_workers: usize, extra: &str) {
+        std::fs::write(
+            path,
+            format!(
+                "master_url = \"http://127.0.0.1:8787\"\n\
+                 token = \"test-token\"\n\
+                 realm_process_mode = \"{mode}\"\n\
+                 realm_max_workers = {max_workers}\n\
+                 {extra}"
+            ),
+        )
+        .unwrap();
+    }
+
     /// per-rule 测试用假 realm：每行记录 `pid config_path`，方便按配置路径精确
     /// 统计某个 worker 的启动次数与 PID。`fail_listen_port` 命中时模拟启动即退出。
     #[cfg(unix)]
@@ -5528,6 +5778,348 @@ remote = \"10.0.0.2:443\"\n";
         assert!(supervisor.workers.contains_key("limit-b"));
         assert!(status_for(&supervisor, "limit-a").is_none());
         supervisor.apply(&[]).await;
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn config_poll_hot_switches_realm_mode_and_max_workers() {
+        let dir = TempDir::new();
+        let launches = dir.path().join("launches");
+        let script = fake_realm_worker(dir.path(), &launches, None);
+        let agent_config = dir.path().join("agent-config.toml");
+        write_agent_config(&agent_config, "per_rule", 2, "");
+        let mut supervisor = new_per_rule_supervisor(dir.path(), &script);
+        supervisor.set_max_workers(2);
+        supervisor.watch_config_file(&agent_config);
+
+        let worker_dir = dir.path().join(WORKER_CONFIG_DIR);
+        let config_a = worker_config_path(&worker_dir, "hot-a");
+        let config_b = worker_config_path(&worker_dir, "hot-b");
+        let target = free_port();
+        let a = realm_rule("hot-a", free_port(), &[("127.0.0.1", target)]);
+        let b = realm_rule("hot-b", free_port(), &[("127.0.0.1", target)]);
+        supervisor.apply(&[a.clone(), b.clone()]).await;
+        wait_for_worker_launches(&launches, &config_a, 1).await;
+        wait_for_worker_launches(&launches, &config_b, 1).await;
+
+        // 内容没变的轮询：不解析新配置、不重启任何 worker。
+        supervisor.poll_config_file().await;
+        assert_eq!(worker_launch_count(&launches, &config_a), 1);
+        assert_eq!(worker_launch_count(&launches, &config_b), 1);
+
+        // per_rule → legacy：停全部 worker 并清 per-rule 配置，再起合并的单进程。
+        write_agent_config(&agent_config, "legacy", 1, "");
+        supervisor.poll_config_file().await;
+        assert_eq!(supervisor.process_mode, RealmProcessMode::Legacy);
+        assert_eq!(supervisor.max_workers, 1);
+        assert!(
+            supervisor.workers.is_empty(),
+            "切 legacy 必须停掉所有 worker"
+        );
+        assert!(!worker_dir.exists(), "per-rule 配置目录必须清掉");
+        assert!(supervisor.process_alive(), "legacy 单进程必须已启动");
+        let legacy_config = dir.path().join(CONFIG_FILE_NAME);
+        assert!(legacy_config.exists());
+        wait_for_worker_launches(&launches, &legacy_config, 1).await;
+        let legacy_pid = worker_launches(&launches)
+            .into_iter()
+            .find(|(_, recorded)| recorded == &legacy_config.to_string_lossy())
+            .expect("legacy 启动记录")
+            .0;
+        assert_eq!(supervisor.rules.len(), 2, "模式切换必须保留当前规则集合");
+        let rule_ids: Vec<&str> = supervisor
+            .rules
+            .iter()
+            .map(|rule| rule.id.as_str())
+            .collect();
+        assert!(rule_ids.contains(&"hot-a") && rule_ids.contains(&"hot-b"));
+        let ids: Vec<String> = supervisor
+            .status_handle()
+            .snapshot()
+            .into_iter()
+            .map(|status| status.id)
+            .collect();
+        assert!(
+            ids.contains(&"hot-a".to_string()) && ids.contains(&"hot-b".to_string()),
+            "legacy 模式下状态仍按 rule id 上报：{ids:?}"
+        );
+
+        // 只改非 realm 字段：忽略并 warn 一次，不能重启/切换。
+        write_agent_config(&agent_config, "legacy", 1, "probe_interval_secs = 17\n");
+        supervisor.poll_config_file().await;
+        assert_eq!(supervisor.process_mode, RealmProcessMode::Legacy);
+        assert!(supervisor.process_alive());
+        assert_eq!(worker_launch_count(&launches, &legacy_config), 1);
+        assert!(supervisor
+            .agent_config_watch
+            .warned
+            .as_deref()
+            .is_some_and(|key| key.starts_with("other:")));
+        let warned = supervisor.agent_config_watch.warned.clone();
+        supervisor.poll_config_file().await;
+        assert_eq!(
+            supervisor.agent_config_watch.warned, warned,
+            "同内容只 warn 一次"
+        );
+
+        // legacy → per_rule：停旧单进程，按当前两条规则重建 worker（上限 2）。
+        write_agent_config(&agent_config, "per_rule", 2, "probe_interval_secs = 17\n");
+        supervisor.poll_config_file().await;
+        assert_eq!(supervisor.process_mode, RealmProcessMode::PerRule);
+        assert_eq!(supervisor.max_workers, 2);
+        assert!(!supervisor.process_alive(), "legacy 单进程必须已停止");
+        assert!(supervisor.process.is_none());
+        wait_for_worker_launches(&launches, &config_a, 2).await;
+        wait_for_worker_launches(&launches, &config_b, 2).await;
+        assert_eq!(supervisor.workers.len(), 2);
+        assert!(config_a.exists() && config_b.exists());
+        assert_eq!(supervisor.status_handle().snapshot().len(), 2);
+        assert_eq!(
+            worker_launch_count(&launches, &legacy_config),
+            1,
+            "旧的 legacy 进程不能再被拉起"
+        );
+        assert!(legacy_pid > 0);
+        supervisor.apply(&[]).await;
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn config_poll_keeps_current_realm_mode_for_unreadable_or_invalid_config() {
+        let dir = TempDir::new();
+        let launches = dir.path().join("launches");
+        let script = fake_realm_worker(dir.path(), &launches, None);
+        let agent_config = dir.path().join("agent-config.toml");
+        write_agent_config(&agent_config, "per_rule", 2, "");
+        let mut supervisor = new_per_rule_supervisor(dir.path(), &script);
+        supervisor.set_max_workers(2);
+        supervisor.watch_config_file(&agent_config);
+        let config_a = worker_config_path(&dir.path().join(WORKER_CONFIG_DIR), "safe-a");
+        let rule = realm_rule("safe-a", free_port(), &[("127.0.0.1", free_port())]);
+        supervisor.apply(std::slice::from_ref(&rule)).await;
+        wait_for_worker_launches(&launches, &config_a, 1).await;
+        assert!(supervisor
+            .workers
+            .get("safe-a")
+            .is_some_and(RealmWorker::process_alive));
+
+        // 坏 TOML：保留当前模式/上限与正在运行的 worker，并只 warn 一次。
+        std::fs::write(&agent_config, "realm_process_mode = [not valid toml").unwrap();
+        supervisor.poll_config_file().await;
+        assert_eq!(supervisor.process_mode, RealmProcessMode::PerRule);
+        assert_eq!(supervisor.max_workers, 2);
+        assert!(supervisor
+            .workers
+            .get("safe-a")
+            .is_some_and(RealmWorker::process_alive));
+        assert_eq!(worker_launch_count(&launches, &config_a), 1);
+        let warned = supervisor.agent_config_watch.warned.clone();
+        assert!(warned
+            .as_deref()
+            .is_some_and(|key| key.starts_with("parse:")));
+        supervisor.poll_config_file().await;
+        assert_eq!(
+            supervisor.agent_config_watch.warned, warned,
+            "同一份坏配置每个轮询周期不能重复刷日志"
+        );
+        assert_eq!(worker_launch_count(&launches, &config_a), 1);
+
+        // 修好后正常热切到 legacy。
+        write_agent_config(&agent_config, "legacy", 1, "");
+        supervisor.poll_config_file().await;
+        assert_eq!(supervisor.process_mode, RealmProcessMode::Legacy);
+        assert!(supervisor.process_alive());
+        let legacy_config = dir.path().join(CONFIG_FILE_NAME);
+        wait_for_worker_launches(&launches, &legacy_config, 1).await;
+
+        // 配置文件读不了：保留 legacy 模式与单进程，不重启。
+        std::fs::remove_file(&agent_config).unwrap();
+        supervisor.poll_config_file().await;
+        assert_eq!(supervisor.process_mode, RealmProcessMode::Legacy);
+        assert_eq!(supervisor.max_workers, 1);
+        assert!(supervisor.process_alive());
+        assert_eq!(worker_launch_count(&launches, &legacy_config), 1);
+        assert!(supervisor
+            .agent_config_watch
+            .warned
+            .as_deref()
+            .is_some_and(|key| key.starts_with("read:")));
+        let warned = supervisor.agent_config_watch.warned.clone();
+        supervisor.poll_config_file().await;
+        assert_eq!(supervisor.agent_config_watch.warned, warned);
+        assert_eq!(worker_launch_count(&launches, &legacy_config), 1);
+        supervisor.apply(&[]).await;
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn config_poll_max_workers_change_admits_waiting_rule_without_restart() {
+        let dir = TempDir::new();
+        let launches = dir.path().join("launches");
+        let script = fake_realm_worker(dir.path(), &launches, None);
+        let agent_config = dir.path().join("agent-config.toml");
+        write_agent_config(&agent_config, "per_rule", 1, "");
+        let mut supervisor = new_per_rule_supervisor(dir.path(), &script);
+        supervisor.set_max_workers(1);
+        supervisor.watch_config_file(&agent_config);
+
+        let worker_dir = dir.path().join(WORKER_CONFIG_DIR);
+        let config_a = worker_config_path(&worker_dir, "cap-a");
+        let config_b = worker_config_path(&worker_dir, "cap-b");
+        let config_c = worker_config_path(&worker_dir, "cap-c");
+        let target = free_port();
+        let a = realm_rule("cap-a", free_port(), &[("127.0.0.1", target)]);
+        let b = realm_rule("cap-b", free_port(), &[("127.0.0.1", target)]);
+        let c = realm_rule("cap-c", free_port(), &[("127.0.0.1", target)]);
+        supervisor.apply(&[a.clone(), b.clone()]).await;
+        wait_for_worker_launches(&launches, &config_a, 1).await;
+        assert!(supervisor.workers.contains_key("cap-a"));
+        assert!(!supervisor.workers.contains_key("cap-b"));
+        assert!(status_for(&supervisor, "cap-b")
+            .unwrap()
+            .error
+            .contains("realm_max_workers=1"));
+
+        // 上限 1 → 2：之前被拒的规则立即补上；运行中的 A 不重启。
+        write_agent_config(&agent_config, "per_rule", 2, "");
+        supervisor.poll_config_file().await;
+        wait_for_worker_launches(&launches, &config_b, 1).await;
+        assert_eq!(supervisor.max_workers, 2);
+        assert_eq!(worker_launch_count(&launches, &config_a), 1);
+        assert!(supervisor
+            .workers
+            .get("cap-a")
+            .is_some_and(RealmWorker::process_alive));
+        assert!(supervisor
+            .workers
+            .get("cap-b")
+            .is_some_and(RealmWorker::process_alive));
+        let admitted = status_for(&supervisor, "cap-b").unwrap();
+        assert!(
+            !admitted.error.contains("realm_max_workers"),
+            "{admitted:?}"
+        );
+
+        // 上限 2 → 1：已在运行的 worker 不杀，只约束后续准入。
+        write_agent_config(&agent_config, "per_rule", 1, "");
+        supervisor.poll_config_file().await;
+        assert_eq!(supervisor.max_workers, 1);
+        assert_eq!(worker_launch_count(&launches, &config_a), 1);
+        assert_eq!(worker_launch_count(&launches, &config_b), 1);
+        assert!(supervisor
+            .workers
+            .get("cap-a")
+            .is_some_and(RealmWorker::process_alive));
+        assert!(supervisor
+            .workers
+            .get("cap-b")
+            .is_some_and(RealmWorker::process_alive));
+
+        // 正常满载（两条运行中，上限 1）仍拒绝新规则。
+        supervisor.apply(&[a.clone(), b.clone(), c]).await;
+        assert!(!supervisor.workers.contains_key("cap-c"));
+        assert!(!config_c.exists());
+        assert!(status_for(&supervisor, "cap-c")
+            .unwrap()
+            .error
+            .contains("realm_max_workers=1"));
+        supervisor.apply(&[]).await;
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn failed_backoff_worker_releases_slot_but_keeps_retry_state() {
+        let dir = TempDir::new();
+        let launches = dir.path().join("launches");
+        let fail_port = free_port();
+        let script = fake_realm_worker(dir.path(), &launches, Some(fail_port));
+        let mut supervisor = new_per_rule_supervisor(dir.path(), &script);
+        supervisor.set_max_workers(1);
+        let worker_dir = dir.path().join(WORKER_CONFIG_DIR);
+        let config_bad = worker_config_path(&worker_dir, "slot-bad");
+        let config_good = worker_config_path(&worker_dir, "slot-good");
+        let target = free_port();
+        let bad = realm_rule("slot-bad", fail_port, &[("127.0.0.1", target)]);
+        let good = realm_rule("slot-good", free_port(), &[("127.0.0.1", target)]);
+
+        supervisor.apply(std::slice::from_ref(&bad)).await;
+        wait_for_worker_launches(&launches, &config_bad, 1).await;
+        wait_for_status(&supervisor, "失败 worker 的退出状态", |statuses| {
+            statuses
+                .iter()
+                .find(|status| status.id == "slot-bad")
+                .is_some_and(|status| !status.listening && status.error.contains("退出码 7"))
+        })
+        .await;
+
+        // 进程退出后名额立即释放（不依赖下一轮 retry tick 才腾位置）。
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while supervisor
+            .workers
+            .get("slot-bad")
+            .is_some_and(RealmWorker::process_alive)
+        {
+            assert!(Instant::now() < deadline, "等待失败 worker 进程结束超时");
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert!(
+            !supervisor
+                .workers
+                .get("slot-bad")
+                .expect("失败 worker 不能丢状态")
+                .occupies_slot(),
+            "失败退避 worker 不再占名额"
+        );
+
+        // 名额 1：直接新增规则（无需先等 retry tick），新 worker 正常跑起来。
+        supervisor.apply(&[bad.clone(), good.clone()]).await;
+        wait_for_worker_launches(&launches, &config_good, 1).await;
+        assert!(supervisor
+            .workers
+            .get("slot-good")
+            .is_some_and(RealmWorker::process_alive));
+        let still_failed = supervisor.workers.get("slot-bad").unwrap();
+        assert!(
+            still_failed.backoff.failures >= 1,
+            "失败 worker 必须保留退避状态：{:?}",
+            still_failed.backoff
+        );
+        assert!(
+            still_failed.backoff.next_attempt.is_some(),
+            "失败 worker 的退避状态不能在名额复用后丢失"
+        );
+
+        // 名额被健康 worker 占满时，旧的失败规则到期也不能越限拉起。
+        let bad_launches = worker_launch_count(&launches, &config_bad);
+        {
+            let failed = supervisor.workers.get_mut("slot-bad").unwrap();
+            failed.backoff.next_attempt = Some(Instant::now() - Duration::from_secs(1));
+        }
+        supervisor.retry_due().await;
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        assert_eq!(
+            worker_launch_count(&launches, &config_bad),
+            bad_launches,
+            "名额占满时失败退避 worker 的到期重试必须延后"
+        );
+        assert!(supervisor
+            .workers
+            .get("slot-good")
+            .is_some_and(RealmWorker::process_alive));
+
+        // 删掉健康规则释放名额 → 旧失败规则按保留的退避状态重新启动。
+        supervisor.apply(std::slice::from_ref(&bad)).await;
+        wait_for_worker_launches(&launches, &config_bad, bad_launches + 1).await;
+        assert!(!supervisor.workers.contains_key("slot-good"));
+        assert!(!config_good.exists());
+        assert!(supervisor.workers.contains_key("slot-bad"));
+
+        // 清空期望态：失败 worker 的 map 条目/配置/状态都不能泄漏。
+        supervisor.apply(&[]).await;
+        assert!(supervisor.workers.is_empty());
+        assert!(supervisor.status_handle().snapshot().is_empty());
+        assert!(!config_bad.exists());
+        assert!(!worker_dir.exists());
     }
 
     #[cfg(unix)]

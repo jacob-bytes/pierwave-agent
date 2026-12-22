@@ -45,6 +45,8 @@ const LISTEN_BUFFER: usize = 65_535;
 /// 每条会话的上游收包缓冲。16 KiB 覆盖所有 MTU 内的数据报（含 9K 巨帧），
 /// 同时把「4096 会话 × 缓冲」的最坏内存压在 64 MiB——按 65535 分配会是 256 MiB。
 const SESSION_BUFFER: usize = 16 * 1024;
+/// 新客户端建连期间最多缓存多少个数据报（超过就丢新包，靠上层重传）。
+const PENDING_BUFFER: usize = 8;
 /// 关闭时等收包循环退出的上限，超时就强制中止任务。
 const SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(2);
 /// 收包 / 读上游出错后的退避，避免空转烧 CPU。
@@ -82,6 +84,13 @@ struct Session {
     reader: JoinHandle<()>,
 }
 
+/// 正在异步建连的新客户端：建连期间到达的数据报先攒在这里。
+struct Pending {
+    buffered: Vec<Vec<u8>>,
+    /// 建连任务句柄；规则关闭时 abort + await，确保 fd 与 Arc 都释放。
+    task: Option<JoinHandle<()>>,
+}
+
 impl Session {
     fn last_active(&self) -> u64 {
         self.last_active_ms.load(Ordering::Relaxed)
@@ -105,6 +114,9 @@ impl Session {
 #[derive(Default)]
 struct SessionTable {
     sessions: HashMap<SocketAddr, Session>,
+    /// 新客户端建连中（**不阻塞收包循环**）。收包循环只做查表/入队，
+    /// DNS 解析与 socket connect 由独立 task 完成。
+    pending: HashMap<SocketAddr, Pending>,
     /// 超限告警只打一次：被打爆的规则不能每来一个包就刷一行日志。
     capacity_warned: bool,
 }
@@ -112,6 +124,11 @@ struct SessionTable {
 impl SessionTable {
     fn len(&self) -> usize {
         self.sessions.len()
+    }
+
+    /// 已建立 + 建连中的会话总数（两者都占会话名额）。
+    fn total(&self) -> usize {
+        self.sessions.len() + self.pending.len()
     }
 
     /// 命中已有会话：刷新活跃时间并返回上游 socket。
@@ -148,6 +165,10 @@ impl SessionTable {
     fn take_all(&mut self) -> Vec<(SocketAddr, Session)> {
         self.sessions.drain().collect()
     }
+
+    fn take_all_pending(&mut self) -> Vec<(SocketAddr, Pending)> {
+        self.pending.drain().collect()
+    }
 }
 
 /// 一条正在运行的 UDP 转发（一条规则一个）。
@@ -171,6 +192,9 @@ struct UdpInner {
     connect_failures: Arc<AtomicU64>,
     sessions: Mutex<SessionTable>,
     limits: Limits,
+    /// 测试专用建连闸门：生产恒为 `None`。测试可把它占满来模拟
+    /// 「新客户端 DNS/connect 很慢」，验证旧客户端数据报仍被处理。
+    connect_gate: Option<Arc<tokio::sync::Semaphore>>,
     /// 会话活跃时间的基准点；表里只存相对毫秒数。
     epoch: Instant,
 }
@@ -204,6 +228,18 @@ async fn start_with_limits(
     connect_failures: Arc<AtomicU64>,
     limits: Limits,
 ) -> io::Result<UdpForward> {
+    start_with_limits_and_gate(id, bind_host, port, targets, connect_failures, limits, None).await
+}
+
+async fn start_with_limits_and_gate(
+    id: String,
+    bind_host: &str,
+    port: u16,
+    targets: Arc<[ForwardTarget]>,
+    connect_failures: Arc<AtomicU64>,
+    limits: Limits,
+    connect_gate: Option<Arc<tokio::sync::Semaphore>>,
+) -> io::Result<UdpForward> {
     if targets.is_empty() {
         return Err(io::Error::new(
             io::ErrorKind::InvalidInput,
@@ -220,6 +256,7 @@ async fn start_with_limits(
         connect_failures,
         sessions: Mutex::new(SessionTable::default()),
         limits,
+        connect_gate,
         epoch: Instant::now(),
     });
     let (shutdown_tx, shutdown_rx) = watch::channel(false);
@@ -254,6 +291,16 @@ impl UdpForward {
         }
         self.sweeper.abort();
         let _ = self.sweeper.await;
+        // 收包循环退出后，在途建连的 task 也一个不能留：abort 并等它真正
+        // 退出，否则它持有的 Arc<UdpSocket> 会把端口拖到 DNS/connect 超时。
+        let pending = self.inner.lock_sessions().take_all_pending();
+        for (client, pending) in pending {
+            if let Some(task) = pending.task {
+                task.abort();
+                let _ = task.await;
+            }
+            tracing::debug!(id = %self.inner.id, %client, "UDP 建连会话随规则关闭");
+        }
         // 收包循环已经退出，不会再新建会话；剩下的全部收尾。
         let sessions = self.inner.take_all_sessions();
         let count = sessions.len();
@@ -285,35 +332,14 @@ impl UdpInner {
         self.lock_sessions().take_all()
     }
 
-    /// 取（或新建）客户端对应的上游会话；超限 / 建连失败返回 `None`。
+    /// 建立到目标的上游 socket（含 DNS 解析 + connect，带超时）。
     ///
-    /// 调用方只有收包循环一个（单生产者），所以「查表 → 建会话 → 插入」之间
-    /// 不需要处理同客户端并发建会话的问题；回收任务只做删除，插不进来。
-    async fn session_for(&self, client: SocketAddr) -> Option<Arc<UdpSocket>> {
-        let now = self.now_ms();
-        {
-            let mut sessions = self.lock_sessions();
-            // 命中：只刷新活跃时间。同一客户端绝不会在这里换上游。
-            if let Some(upstream) = sessions.touch(&client, now) {
-                return Some(upstream);
-            }
-            // 超限：拒绝新会话，已经存在的会话一个都不挤掉。
-            if sessions.len() >= self.limits.max_sessions {
-                let warn = !sessions.capacity_warned;
-                sessions.capacity_warned = true;
-                drop(sessions);
-                if warn {
-                    tracing::warn!(
-                        id = %self.id,
-                        %client,
-                        limit = self.limits.max_sessions,
-                        "UDP 会话数达到上限，新会话被丢弃（已有会话不受影响）"
-                    );
-                }
-                return None;
-            }
-        }
-
+    /// 测试可注入的 `connect_gate` 只用于模拟慢建连；生产恒为 `None`。
+    async fn connect_to_target(&self, client: SocketAddr) -> Option<(usize, Arc<UdpSocket>)> {
+        let _gate_permit = match &self.connect_gate {
+            Some(gate) => Some(gate.acquire().await.ok()?),
+            None => None,
+        };
         // 同一会话固定同一上游：哈希只看客户端地址，不轮询、不看健康快照。
         let index = pick_target(client, self.targets.len());
         let Some(target) = self.targets.get(index) else {
@@ -347,6 +373,41 @@ impl UdpInner {
                 return None;
             }
         };
+        Some((index, upstream))
+    }
+
+    /// 取（或新建）客户端对应的上游会话；超限 / 建连失败返回 `None`。
+    ///
+    /// 这是**测试/同步路径**的便利方法：它会 await 建连。生产收包循环不再
+    /// 调用它（见 [`Self::classify_datagram`] + 独立建连 task），避免新客户端
+    /// 的慢 DNS/connect 阻塞整条规则的收包。
+    #[cfg(test)]
+    async fn session_for(&self, client: SocketAddr) -> Option<Arc<UdpSocket>> {
+        let now = self.now_ms();
+        {
+            let mut sessions = self.lock_sessions();
+            // 命中：只刷新活跃时间。同一客户端绝不会在这里换上游。
+            if let Some(upstream) = sessions.touch(&client, now) {
+                return Some(upstream);
+            }
+            // 超限：拒绝新会话，已经存在的会话一个都不挤掉。
+            if sessions.total() >= self.limits.max_sessions {
+                let warn = !sessions.capacity_warned;
+                sessions.capacity_warned = true;
+                drop(sessions);
+                if warn {
+                    tracing::warn!(
+                        id = %self.id,
+                        %client,
+                        limit = self.limits.max_sessions,
+                        "UDP 会话数达到上限，新会话被丢弃（已有会话不受影响）"
+                    );
+                }
+                return None;
+            }
+        }
+
+        let (index, upstream) = self.connect_to_target(client).await?;
 
         let last_active_ms = Arc::new(AtomicU64::new(self.now_ms()));
         let reader = tokio::spawn(read_upstream(
@@ -370,17 +431,137 @@ impl UdpInner {
         if let Some(previous) = previous {
             previous.shutdown().await;
         }
+        let target_label = self
+            .targets
+            .get(index)
+            .map(|target| format!("{}:{}", target.host, target.port))
+            .unwrap_or_default();
         tracing::debug!(
             id = %self.id,
             %client,
             target = %target_label,
-            server_id = %target.server_id,
             index,
             sessions = self.lock_sessions().len(),
             "UDP 会话已建立"
         );
         Some(upstream)
     }
+
+    /// 收包循环对单个数据报的同步判定：只查表/入队，绝不 await 建连。
+    fn classify_datagram(&self, client: SocketAddr, payload: &[u8]) -> DatagramAction {
+        let now = self.now_ms();
+        let mut table = self.lock_sessions();
+        if let Some(upstream) = table.touch(&client, now) {
+            return DatagramAction::Send(upstream);
+        }
+        if let Some(pending) = table.pending.get_mut(&client) {
+            if pending.buffered.len() < PENDING_BUFFER {
+                pending.buffered.push(payload.to_vec());
+            }
+            return DatagramAction::Buffered;
+        }
+        if table.total() >= self.limits.max_sessions {
+            let warn = !table.capacity_warned;
+            table.capacity_warned = true;
+            drop(table);
+            if warn {
+                tracing::warn!(
+                    id = %self.id,
+                    %client,
+                    limit = self.limits.max_sessions,
+                    "UDP 会话数达到上限，新会话被丢弃（已有会话不受影响）"
+                );
+            }
+            return DatagramAction::Rejected;
+        }
+        table.pending.insert(
+            client,
+            Pending {
+                buffered: vec![payload.to_vec()],
+                task: None,
+            },
+        );
+        DatagramAction::Connect
+    }
+
+    /// 独立 task：为 pending 客户端完成慢建连，装上会话并补发缓存的数据报。
+    async fn finish_pending_connect(self: &Arc<Self>, client: SocketAddr) {
+        let Some((index, upstream)) = self.connect_to_target(client).await else {
+            self.lock_sessions().pending.remove(&client);
+            return;
+        };
+        let last_active_ms = Arc::new(AtomicU64::new(self.now_ms()));
+        let reader = tokio::spawn(read_upstream(
+            self.id.clone(),
+            client,
+            upstream.clone(),
+            self.listener.clone(),
+            last_active_ms.clone(),
+            self.epoch,
+        ));
+        let (buffered, previous, orphan_reader) = {
+            let mut table = self.lock_sessions();
+            if let Some(pending) = table.pending.remove(&client) {
+                let previous = table.insert(
+                    client,
+                    Session {
+                        upstream: upstream.clone(),
+                        target_index: index,
+                        last_active_ms,
+                        reader,
+                    },
+                );
+                (pending.buffered, previous, None)
+            } else {
+                // 规则已在建连期间关闭 / 该客户端已被清理：不安装孤儿会话。
+                (Vec::new(), None, Some(reader))
+            }
+        };
+        if let Some(reader) = orphan_reader {
+            reader.abort();
+            let _ = reader.await;
+            return;
+        }
+        if let Some(previous) = previous {
+            previous.shutdown().await;
+        }
+        for payload in buffered {
+            if let Err(error) = upstream.send(&payload).await {
+                // 单个包发不出去只丢这个包：会话与后续数据报保留。
+                tracing::debug!(
+                    id = %self.id,
+                    %client,
+                    %error,
+                    "UDP 建连期间缓存的数据报转发失败"
+                );
+            }
+        }
+        let target_label = self
+            .targets
+            .get(index)
+            .map(|target| format!("{}:{}", target.host, target.port))
+            .unwrap_or_default();
+        tracing::debug!(
+            id = %self.id,
+            %client,
+            target = %target_label,
+            index,
+            sessions = self.lock_sessions().total(),
+            "UDP 会话已建立（异步建连）"
+        );
+    }
+}
+
+/// 收包循环对数据报的动作判定（与 IO 分离，锁只短暂持有）。
+enum DatagramAction {
+    /// 命中已有会话：直接向上游 send。
+    Send(Arc<UdpSocket>),
+    /// 该客户端正在建连：数据报已缓存。
+    Buffered,
+    /// 超会话上限：丢弃。
+    Rejected,
+    /// 新客户端：需要起独立建连 task。
+    Connect,
 }
 
 /// 收包循环：客户端数据报 → 对应会话的上游 socket。
@@ -405,18 +586,30 @@ async fn receive_loop(inner: Arc<UdpInner>, mut shutdown: watch::Receiver<bool>)
                     }
                 };
                 // 0 字节数据报在 UDP 里是合法的（部分游戏拿它做心跳），照常转发。
-                let Some(upstream) = inner.session_for(client).await else {
-                    continue;
-                };
-                if let Err(error) = upstream.send(&buf[..size]).await {
-                    // 单个包发不出去（EMSGSIZE / 目标临时不可达）只丢这个包：
-                    // 会话保留，等上层的重传，绝不 panic、也不关监听。
-                    tracing::debug!(
-                        id = %inner.id,
-                        %client,
-                        %error,
-                        "UDP 数据报转发到上游失败"
-                    );
+                match inner.classify_datagram(client, &buf[..size]) {
+                    DatagramAction::Send(upstream) => {
+                        if let Err(error) = upstream.send(&buf[..size]).await {
+                            // 单个包发不出去（EMSGSIZE / 目标临时不可达）只丢这个包：
+                            // 会话保留，等上层的重传，绝不 panic、也不关监听。
+                            tracing::debug!(
+                                id = %inner.id,
+                                %client,
+                                %error,
+                                "UDP 数据报转发到上游失败"
+                            );
+                        }
+                    }
+                    DatagramAction::Buffered | DatagramAction::Rejected => {}
+                    DatagramAction::Connect => {
+                        // 新客户端在建连期间不能卡住整条规则的收包循环。
+                        let task_inner = Arc::clone(&inner);
+                        let handle = tokio::spawn(async move {
+                            task_inner.finish_pending_connect(client).await;
+                        });
+                        if let Some(pending) = inner.lock_sessions().pending.get_mut(&client) {
+                            pending.task = Some(handle);
+                        }
+                    }
                 }
             }
         }
@@ -1128,5 +1321,109 @@ mod tests {
             1,
             "close 返回前读任务必须已经被 drop（fd 已释放）"
         );
+    }
+
+    /// 新客户端首次建连（DNS/connect）再慢也不能阻塞整条规则的收包循环：
+    /// 建连独立 task 进行时，已有客户端的数据报必须照常立即转发并回包。
+    #[tokio::test]
+    async fn slow_new_client_connect_does_not_block_existing_client_packets() {
+        let echo = spawn_udp_echo(None).await;
+        let gate = Arc::new(tokio::sync::Semaphore::new(1));
+        let forward = start_with_limits_and_gate(
+            "udp-slow-connect".into(),
+            "127.0.0.1",
+            0,
+            targets(&[echo]),
+            failures(),
+            Limits::default(),
+            Some(Arc::clone(&gate)),
+        )
+        .await
+        .expect("UDP 端口应能绑定");
+        let listen: SocketAddr = format!("127.0.0.1:{}", forward.bound_port).parse().unwrap();
+
+        // 先让旧客户端真正建立会话。
+        let old = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        old.send_to(b"old-before", listen).await.unwrap();
+        let mut buf = [0u8; 64];
+        let (size, _) = timeout(Duration::from_secs(2), old.recv_from(&mut buf))
+            .await
+            .expect("旧客户端首次回显超时")
+            .unwrap();
+        assert_eq!(&buf[..size], b"old-before");
+
+        // 占满建连闸门：此后任何新客户端的 connect 都会停在独立 task 里。
+        let held = gate.acquire().await.unwrap();
+        let new_client = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        new_client.send_to(b"new-slow", listen).await.unwrap();
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while forward.inner.lock_sessions().pending.len() != 1 {
+            assert!(Instant::now() < deadline, "新客户端应进入 pending 建连");
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+
+        // 新客户端仍卡在 connect：旧客户端现在发包必须立刻得到回包。
+        old.send_to(b"old-after", listen).await.unwrap();
+        let (size, _) = timeout(Duration::from_millis(800), old.recv_from(&mut buf))
+            .await
+            .expect("新客户端建连把整条规则的收包循环卡住了")
+            .unwrap();
+        assert_eq!(&buf[..size], b"old-after");
+        assert_eq!(
+            forward.inner.lock_sessions().pending.len(),
+            1,
+            "旧客户端的数据报不能把新客户端建连带完/取消"
+        );
+
+        // 放行建连：缓存的新客户端数据报必须补发并回显。
+        drop(held);
+        let (size, _) = timeout(Duration::from_secs(2), new_client.recv_from(&mut buf))
+            .await
+            .expect("放行后新客户端回显超时")
+            .unwrap();
+        assert_eq!(&buf[..size], b"new-slow");
+        assert!(forward.inner.lock_sessions().pending.is_empty());
+
+        forward.close().await;
+    }
+
+    /// 规则关闭时，仍在 pending 建连中的 task 必须被 abort + await，
+    /// 不能继续持有 listener socket 把端口拖到建连超时。
+    #[tokio::test]
+    async fn close_aborts_pending_connects_and_releases_port() {
+        let echo = spawn_udp_echo(None).await;
+        let gate = Arc::new(tokio::sync::Semaphore::new(1));
+        let forward = start_with_limits_and_gate(
+            "udp-close-pending".into(),
+            "127.0.0.1",
+            0,
+            targets(&[echo]),
+            failures(),
+            Limits::default(),
+            Some(Arc::clone(&gate)),
+        )
+        .await
+        .expect("UDP 端口应能绑定");
+        let listen: SocketAddr = format!("127.0.0.1:{}", forward.bound_port).parse().unwrap();
+        let _held = gate.acquire().await.unwrap();
+        let client = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        client.send_to(b"blocked", listen).await.unwrap();
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while forward.inner.lock_sessions().pending.len() != 1 {
+            assert!(Instant::now() < deadline, "新客户端应进入 pending 建连");
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+
+        let started = Instant::now();
+        timeout(Duration::from_secs(2), forward.close())
+            .await
+            .expect("close 不能被在途建连卡住");
+        assert!(
+            started.elapsed() < Duration::from_secs(2),
+            "close 必须很快返回：{:?}",
+            started.elapsed()
+        );
+        let rebound = UdpSocket::bind(listen).await;
+        assert!(rebound.is_ok(), "close 返回后 UDP 端口必须已释放");
     }
 }

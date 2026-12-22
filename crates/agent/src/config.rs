@@ -3,7 +3,7 @@ use std::path::Path;
 use anyhow::{bail, Context, Result};
 use serde::Deserialize;
 
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, Deserialize, PartialEq)]
 #[allow(dead_code)] // 部分字段留待 P1 使用
 pub struct Config {
     #[serde(default = "default_mode")]

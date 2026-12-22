@@ -38,6 +38,7 @@ use pierwave_proto::{
     TunnelSpec, TunnelTargetRule,
 };
 use rustls::pki_types::ServerName;
+use sha2::{Digest, Sha256};
 use tokio::net::{lookup_host, TcpListener, TcpStream};
 use tokio::task::JoinHandle;
 use tokio::time::timeout;
@@ -145,6 +146,10 @@ impl UdpStats {
 /// 一个正在运行的 tunnel 端点。
 struct RunningTunnel {
     spec: TunnelSpec,
+    /// 启动时凭据文件（Listener 证书/私钥、Dialer CA、downstream CA）的
+    /// 内容指纹。文件被主控重签（内容变化）时 `sync` 会重建端点，让新的
+    /// TLS/QUIC 握手用上新证书，而不是继续使用启动时加载的旧证书。
+    credentials: CredentialFingerprint,
     task: JoinHandle<()>,
     /// Listener 才有；心跳/测试用。
     stats: Option<TunnelStatsHandle>,
@@ -154,6 +159,61 @@ struct RunningTunnel {
     bound_addr: SocketAddr,
     /// 启动时刻；停止日志与「reconcile 没有重建」的测试断言用。
     started_at: Instant,
+}
+
+/// 凭据文件内容指纹：`(路径, Option<SHA-256>)`。读取失败记为 `None`，
+/// 这样文件被删除/暂不可读也会触发一次重建尝试，而不是悄悄沿用旧证书。
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+struct CredentialFingerprint(Vec<(String, Option<[u8; 32]>)>);
+
+/// 与给定 TLS 隧道配置相关的凭据文件：Listener 的 cert/key、Dialer 的 CA，
+/// 以及中间跳 downstream 的 CA。Noise 模式不读证书文件，返回空指纹。
+fn tunnel_credential_files(tunnel: &TunnelSpec) -> Vec<String> {
+    if tunnel.security != TunnelSecurity::Tls {
+        return Vec::new();
+    }
+    let mut files: Vec<String> = Vec::new();
+    match tunnel.role {
+        TunnelRole::Listener => {
+            if !tunnel.cert_pem_path.trim().is_empty() {
+                files.push(tunnel.cert_pem_path.clone());
+            }
+            if !tunnel.key_pem_path.trim().is_empty() {
+                files.push(tunnel.key_pem_path.clone());
+            }
+        }
+        TunnelRole::Dialer => {
+            if !tunnel.ca_pem_path.trim().is_empty() {
+                files.push(tunnel.ca_pem_path.clone());
+            }
+        }
+    }
+    if let Some(downstream) = tunnel.downstream.as_deref() {
+        if !downstream.ca_pem_path.trim().is_empty() {
+            files.push(downstream.ca_pem_path.clone());
+        }
+    }
+    files.sort_unstable();
+    files.dedup();
+    files
+}
+
+/// 读取凭据文件内容并算 SHA-256。用内容而不是只看 mtime：同一秒内重签
+/// （mtime 精度不够）也能被发现，且不会因 touch 改动误判。
+fn credential_fingerprint(tunnel: &TunnelSpec) -> CredentialFingerprint {
+    CredentialFingerprint(
+        tunnel_credential_files(tunnel)
+            .into_iter()
+            .map(|path| {
+                let digest = std::fs::read(&path).ok().map(|bytes| {
+                    let mut hasher = Sha256::new();
+                    hasher.update(&bytes);
+                    hasher.finalize().into()
+                });
+                (path, digest)
+            })
+            .collect(),
+    )
 }
 
 impl RunningTunnel {
@@ -312,6 +372,16 @@ impl TunnelSupervisor {
         // spec 里只有小字符串（证书路径、hop_secret），每 15 秒 clone 一次
         // 远比重建/加锁便宜；这样循环里可以同时借用 `self` 的其它字段。
         let wanted = self.desired.clone();
+        // 凭据文件内容变化（主控重签证书/轮换 CA）时也要重建对应端点：
+        // `TunnelSpec` 里的路径不变，仅靠 spec 比较发现不了。
+        let wanted_credentials: HashMap<String, CredentialFingerprint> = wanted
+            .iter()
+            .filter_map(|spec| {
+                spec.tunnel
+                    .as_ref()
+                    .map(|tunnel| (spec.id.clone(), credential_fingerprint(tunnel)))
+            })
+            .collect();
 
         // 1. 关掉已删除 / 参数变化 / 任务已退出的端点。先释放端口，再绑新端口。
         let stale: Vec<String> = self
@@ -321,6 +391,7 @@ impl TunnelSupervisor {
                 !wanted.iter().any(|spec| {
                     spec.id == **id
                         && spec.tunnel.as_ref() == Some(&running.spec)
+                        && wanted_credentials.get(*id) == Some(&running.credentials)
                         && !running.task.is_finished()
                 })
             })
@@ -374,6 +445,10 @@ impl TunnelSupervisor {
                         spec.id.clone(),
                         RunningTunnel {
                             spec: spec_tunnel,
+                            credentials: wanted_credentials
+                                .get(&spec.id)
+                                .cloned()
+                                .unwrap_or_default(),
                             task,
                             stats,
                             udp_stats,
@@ -995,24 +1070,36 @@ async fn dialer_accept_loop(
     stats: TunnelStatsHandle,
 ) {
     tracing::info!(%id, %bound_addr, ?target, "隧道 Dialer 开始监听 / tunnel dialer listening");
+    // 已建立连接归当前端点所有：端点任务 abort（规则删除/更新）时 JoinSet
+    // 被 drop，所有连接 task 一并 abort，客户端 TCP 与上行隧道连接立即关闭。
+    let mut connections = tokio::task::JoinSet::new();
     loop {
-        let (stream, peer) = match listener.accept().await {
-            Ok(accepted) => accepted,
-            Err(error) => {
-                tracing::warn!(%id, %error, "隧道 Dialer accept 失败 / tunnel dialer accept failed");
-                tokio::time::sleep(Duration::from_millis(100)).await;
-                continue;
+        tokio::select! {
+            accepted = listener.accept() => {
+                let (stream, peer) = match accepted {
+                    Ok(accepted) => accepted,
+                    Err(error) => {
+                        tracing::warn!(%id, %error, "隧道 Dialer accept 失败 / tunnel dialer accept failed");
+                        tokio::time::sleep(Duration::from_millis(100)).await;
+                        continue;
+                    }
+                };
+                let client = Arc::clone(&client);
+                let target = target.clone();
+                let id = id.clone();
+                let stats = stats.clone();
+                connections.spawn(async move {
+                    if let Err(error) = dialer_connection(&id, client, target, stream, peer, stats).await {
+                        tracing::debug!(%id, %peer, "隧道 Dialer 连接结束 / tunnel dialer connection ended: {error:#}");
+                    }
+                });
             }
-        };
-        let client = Arc::clone(&client);
-        let target = target.clone();
-        let id = id.clone();
-        let stats = stats.clone();
-        tokio::spawn(async move {
-            if let Err(error) = dialer_connection(&id, client, target, stream, peer, stats).await {
-                tracing::debug!(%id, %peer, "隧道 Dialer 连接结束 / tunnel dialer connection ended: {error:#}");
+            Some(result) = connections.join_next(), if !connections.is_empty() => {
+                if let Err(error) = result {
+                    tracing::debug!(%id, "隧道 Dialer 连接任务退出异常 / tunnel dialer connection task failed: {error}");
+                }
             }
-        });
+        }
     }
 }
 
@@ -1070,6 +1157,9 @@ mod tests {
     const CA_PEM: &str = include_str!("../../tests/fixtures/tunnel-ca.pem");
     const SERVER_CERT_PEM: &str = include_str!("../../tests/fixtures/tunnel-server.pem");
     const SERVER_KEY_PEM: &str = include_str!("../../tests/fixtures/tunnel-server-key.pem");
+    const ROTATED_CERT_PEM: &str = include_str!("../../tests/fixtures/tunnel-server-rotated.pem");
+    const ROTATED_KEY_PEM: &str =
+        include_str!("../../tests/fixtures/tunnel-server-rotated-key.pem");
     const HOP_ID: &str = "hop-1";
     const HOP_SECRET: &[u8] = b"test-hop-secret-32-bytes-long!!!";
 
@@ -2064,6 +2154,169 @@ mod tests {
             .await
             .expect("reconcile 后端口必须已释放");
         drop(rebound);
+    }
+
+    /// 已建立的隧道 TCP 连接属于当前规则：删除/更新规则必须把它们关掉，
+    /// 不能留下继续转发旧目标的脱离任务。
+    #[tokio::test]
+    async fn removing_or_updating_a_rule_closes_established_tcp_connections() {
+        let (echo_addr, echo_task) = spawn_echo().await;
+        let (_dir, cert, key, ca) = certs();
+        let listener_port = free_port();
+        let dialer_port = free_port();
+        let allowed = [
+            format!("127.0.0.1:{listener_port}").parse().unwrap(),
+            echo_addr,
+        ];
+        let listener = listener_spec_allowed("listener", listener_port, &cert, &key, &[echo_addr]);
+        let dialer = dialer_spec("dialer", dialer_port, listener_port, &ca, &allowed);
+        let mut supervisor = TunnelSupervisor::new();
+        supervisor.apply(&[listener.clone(), dialer.clone()]).await;
+
+        async fn open(port: u16) -> TcpStream {
+            let mut stream = timeout(
+                Duration::from_secs(5),
+                TcpStream::connect(("127.0.0.1", port)),
+            )
+            .await
+            .expect("连接 Dialer 超时")
+            .expect("连接 Dialer 失败");
+            stream.write_all(b"alive").await.unwrap();
+            let mut echoed = [0u8; 5];
+            timeout(Duration::from_secs(5), stream.read_exact(&mut echoed))
+                .await
+                .expect("读回显超时")
+                .expect("读回显失败");
+            assert_eq!(&echoed, b"alive");
+            stream
+        }
+
+        async fn assert_closed(stream: &mut TcpStream, what: &str) {
+            let mut buf = [0u8; 16];
+            match timeout(Duration::from_secs(2), stream.read(&mut buf)).await {
+                Ok(Ok(0)) => {}
+                Ok(Err(_)) => {}
+                Ok(Ok(n)) => panic!("{what}：连接仍能读到 {n} 字节"),
+                Err(_) => panic!("{what}：规则已删除/更新但连接仍保持打开"),
+            }
+        }
+
+        // 1) 删除 Dialer 规则：入口连接必须关闭。
+        let mut via_dialer = open(dialer_port).await;
+        supervisor.apply(std::slice::from_ref(&listener)).await;
+        assert_closed(&mut via_dialer, "删除 Dialer 规则").await;
+
+        // 2) 删除 Listener 规则：经入口转发的已建立连接同样必须关闭。
+        supervisor.apply(&[listener.clone(), dialer.clone()]).await;
+        let mut via_listener = open(dialer_port).await;
+        supervisor.apply(std::slice::from_ref(&dialer)).await;
+        assert_closed(&mut via_listener, "删除 Listener 规则").await;
+
+        // 3) 参数变化（更新）走同一关闭旧端点的路径。
+        supervisor.apply(&[listener.clone(), dialer.clone()]).await;
+        let mut before_update = open(dialer_port).await;
+        let mut updated = dialer.clone();
+        updated.tunnel.as_mut().unwrap().allowed_targets.insert(
+            0,
+            TunnelTargetRule {
+                host: "127.0.0.2".into(),
+                ports: Some((1, 1)),
+            },
+        );
+        supervisor.apply(&[listener, updated]).await;
+        assert_closed(&mut before_update, "更新 Dialer 规则").await;
+
+        // 新规则仍能正常建连、转发（关闭旧连接不能弄坏新端点）。
+        assert_eq!(
+            roundtrip(dialer_port, b"after-update").await,
+            b"after-update"
+        );
+        supervisor.apply(&[]).await;
+        echo_task.abort();
+    }
+
+    /// 主控重签证书（文件内容变化、spec 路径不变）后，heartbeat/apply 的对账
+    /// 必须重载 TLS 配置：新握手用新证书，旧连接随端点重建被关闭。
+    #[tokio::test]
+    async fn rotating_certificate_files_reloads_tls_for_new_handshakes() {
+        use crate::tunnel::{FrameKind, TunnelConnection};
+        use rustls::pki_types::ServerName;
+
+        let (echo_addr, echo_task) = spawn_echo().await;
+        let dir = TempDir::new();
+        let cert = dir.write("server.pem", SERVER_CERT_PEM);
+        let key = dir.write("server-key.pem", SERVER_KEY_PEM);
+        let ca = dir.write("ca.pem", CA_PEM);
+        let listener_port = free_port();
+        let listener = listener_spec_allowed("listener", listener_port, &cert, &key, &[echo_addr]);
+        let mut supervisor = TunnelSupervisor::new();
+        supervisor.apply(std::slice::from_ref(&listener)).await;
+        assert!(status_of(&supervisor, "listener").listening);
+
+        async fn client_for(ca: &Path, sni: &str, port: u16) -> TunnelClient {
+            TunnelClient::trusting_ca_file(
+                format!("127.0.0.1:{port}").parse().unwrap(),
+                ServerName::try_from(sni.to_string()).expect("SNI 必须合法"),
+                HOP_ID,
+                HOP_SECRET.to_vec(),
+                ca,
+            )
+            .expect("CA 夹具必须能加载")
+        }
+
+        async fn echo_once(connection: &mut TunnelConnection, payload: &[u8]) {
+            connection.send_data(payload).await.expect("发送数据帧失败");
+            let frame = timeout(Duration::from_secs(5), connection.recv())
+                .await
+                .expect("等待隧道回包超时")
+                .expect("读取隧道回包失败")
+                .expect("隧道连接在回包前被关闭");
+            assert_eq!(frame.kind, FrameKind::Data);
+            assert_eq!(frame.payload, payload);
+        }
+
+        // 旧证书：SNI = tunnel.test。
+        let original = client_for(&ca, "tunnel.test", listener_port).await;
+        let mut old_connection = original
+            .connect(&TargetAddr::Ip(echo_addr))
+            .await
+            .expect("旧证书必须能完成握手");
+        echo_once(&mut old_connection, b"before-rotation").await;
+
+        // 模拟主控重签：把同一路径的 cert/key 换成新证书（SAN 改为
+        // rotated.tunnel.test），spec 完全没有变化。
+        std::fs::write(&cert, ROTATED_CERT_PEM).unwrap();
+        std::fs::write(&key, ROTATED_KEY_PEM).unwrap();
+
+        supervisor.reconcile().await;
+        let status = status_of(&supervisor, "listener");
+        assert!(status.listening, "重签后端点应自动重建成功：{status:?}");
+
+        // 旧连接随端点重建被关闭（不再继续用旧证书的 TLS 会话转发）。
+        let old_closed = timeout(Duration::from_secs(2), old_connection.recv()).await;
+        match old_closed {
+            Err(_) => panic!("证书重载后旧连接仍保持打开"),
+            Ok(Ok(Some(frame))) => {
+                panic!("旧连接在规则重建后仍收到帧：{frame:?}");
+            }
+            Ok(_) => {}
+        }
+
+        // 新握手必须使用新证书：SNI = rotated.tunnel.test 成功，而旧 SNI 失败。
+        let rotated = client_for(&ca, "rotated.tunnel.test", listener_port).await;
+        let mut new_connection = rotated
+            .connect(&TargetAddr::Ip(echo_addr))
+            .await
+            .expect("重签后的新证书必须对新握手生效");
+        echo_once(&mut new_connection, b"after-rotation").await;
+        let stale = client_for(&ca, "tunnel.test", listener_port).await;
+        assert!(
+            stale.connect(&TargetAddr::Ip(echo_addr)).await.is_err(),
+            "端点不应继续使用旧证书（旧 SNI 应握手失败）"
+        );
+
+        supervisor.apply(&[]).await;
+        echo_task.abort();
     }
 
     /// 一条规则绑定失败时：状态有可读 error，其它规则照常监听且不被重建。

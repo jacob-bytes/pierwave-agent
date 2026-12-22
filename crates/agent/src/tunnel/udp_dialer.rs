@@ -50,14 +50,15 @@
 use std::collections::HashMap;
 use std::net::SocketAddr;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, Weak};
 use std::time::{Duration, Instant};
 
 use anyhow::{bail, Context, Result};
 use tokio::net::UdpSocket;
+use tokio::sync::watch;
 use tokio::task::JoinHandle;
 
-use super::quic::QuicUdpClient;
+use super::quic::{PacketSendError, QuicUdpClient};
 use super::whitelist::TargetRule;
 use super::TunnelClient;
 
@@ -272,6 +273,10 @@ struct Inner {
     target_rules: Vec<TargetRule>,
     limits: Limits,
     metrics: Arc<Metrics>,
+    /// 端点停止（`serve` future 被 drop / abort）时唤醒所有在途建连与回包任务。
+    /// 任务本身只持 [`Weak<Inner>`]，不用强引用把 UDP 端口钉死；这个信号让
+    /// 在途 QUIC 握手立刻取消，而不是等到握手超时。
+    cancel: watch::Sender<bool>,
 }
 
 /// 入口跳的 UDP 监听 + 会话表。
@@ -301,6 +306,7 @@ impl DialerUdp {
             .context("读取隧道 UDP 入口地址失败 / failed to read the UDP dialer address")?;
         let limits = config.limits;
         let metrics = Arc::new(Metrics::default());
+        let (cancel, _) = watch::channel(false);
         tracing::info!(
             bind = %bound_addr,
             targets = config.target_rules.len(),
@@ -318,6 +324,7 @@ impl DialerUdp {
                 target_rules: config.target_rules,
                 limits,
                 metrics,
+                cancel,
             }),
             stats,
         })
@@ -343,6 +350,16 @@ impl DialerUdp {
             "隧道 UDP 入口开始服务 / tunnel UDP dialer serving"
         );
         let inner = self.inner;
+        // `serve` 由 supervisor 的端点任务持有；规则删除/重建时该任务被 abort，
+        // 这个 guard 在 future drop 时把取消信号发给所有子任务。子任务只持
+        // Weak<Inner>，信号 + 最后一个强引用释放后 listener socket 立即关闭。
+        struct CancelOnDrop(watch::Sender<bool>);
+        impl Drop for CancelOnDrop {
+            fn drop(&mut self) {
+                let _ = self.0.send_replace(true);
+            }
+        }
+        let _cancel_guard = CancelOnDrop(inner.cancel.clone());
         tokio::join!(receive_loop(Arc::clone(&inner)), sweep_loop(inner));
     }
 }
@@ -408,14 +425,25 @@ impl Inner {
 
         match action {
             Action::Send(connection) => {
-                match connection.send_from(client, payload) {
+                match connection.send_from_packet(client, payload) {
                     Ok(_) => {
                         // 只计成功写入 QUIC 的 payload 字节。
                         self.metrics
                             .uplink
                             .fetch_add(payload.len() as u64, Ordering::Relaxed);
                     }
-                    Err(error) => {
+                    Err(PacketSendError::TooLarge { size, max }) => {
+                        // 单包超过当前 QUIC datagram / 路径 MTU 上限：只丢弃这个包，
+                        // 会话与连接保持不动，后续数据报继续转发。
+                        self.metrics.send_errors.fetch_add(1, Ordering::Relaxed);
+                        tracing::debug!(
+                            %client,
+                            size,
+                            max,
+                            "隧道 UDP 单包超限，丢弃该包（会话保留）/ tunnel UDP datagram too large, dropping the packet (session kept)"
+                        );
+                    }
+                    Err(PacketSendError::Other(error)) => {
                         // 连接可能刚断（回包任务还没感知到）：丢掉这个包并清掉会话，
                         // 下一个包重新建连；绝不 panic、也不关整个监听。
                         self.metrics.send_errors.fetch_add(1, Ordering::Relaxed);
@@ -440,84 +468,140 @@ impl Inner {
                 }
             }
             Action::Connect => {
-                let inner = Arc::clone(self);
+                let cancel = self.cancel.subscribe();
+                let weak = Arc::downgrade(self);
                 let handle = tokio::spawn(async move {
-                    inner.connect_session(client).await;
+                    connect_session(weak, client, cancel).await;
                 });
                 self.metrics.lock_state().connectors.insert(client, handle);
             }
         }
     }
+}
 
-    /// 取（或新建）一个客户端的 QUIC 连接。
-    async fn connect_session(self: Arc<Self>, client: SocketAddr) {
-        // 这个任务已经跑起来了，表里的句柄不再需要（drop = detach，不影响自己）。
-        let _ = self.metrics.lock_state().connectors.remove(&client);
-        let result = self.client.with_udp(self.target_rules.clone()).await;
-        let connection = match result {
-            Ok(connection) => Arc::new(connection),
-            Err(error) => {
-                self.metrics.connect_errors.fetch_add(1, Ordering::Relaxed);
-                self.metrics.lock_state().pending.remove(&client);
-                if warn_due(&self.metrics.last_connect_warn) {
-                    tracing::warn!(
-                        %client,
-                        %error,
-                        "隧道 UDP 建连失败，丢弃该客户端的数据报 / tunnel UDP session connect failed, dropping the datagram"
-                    );
-                }
-                return;
-            }
-        };
+/// 取（或新建）一个客户端的 QUIC 连接。
+///
+/// 任务只持 [`Weak<Inner>`] + 取消信号：端点任务被 abort 后 `Inner` 立即
+/// 释放（UDP 端口随之释放），在途的 QUIC 握手由 `select!` 取消，不会把
+/// listener socket 拖到握手超时。
+async fn connect_session(weak: Weak<Inner>, client: SocketAddr, mut cancel: watch::Receiver<bool>) {
+    // 这个任务已经跑起来了，表里的句柄不再需要（drop = detach，不影响自己）。
+    let Some(inner) = weak.upgrade() else {
+        return;
+    };
+    let _ = inner.metrics.lock_state().connectors.remove(&client);
+    let tunnel = Arc::clone(&inner.client);
+    let target_rules = inner.target_rules.clone();
+    drop(inner);
 
-        let last_active_ms = Arc::new(AtomicU64::new(self.metrics.now_ms()));
-        let reader = spawn_reader(
-            Arc::clone(&self),
-            client,
-            Arc::clone(&connection),
-            Arc::clone(&last_active_ms),
-        );
-        let buffered = {
-            let mut state = self.metrics.lock_state();
-            let buffered = state
-                .pending
-                .remove(&client)
-                .map(|pending| pending.buffered)
-                .unwrap_or_default();
-            state.sessions.insert(
-                client,
-                Session {
-                    connection: Arc::clone(&connection),
-                    last_active_ms,
-                    reader: Some(reader),
-                },
-            );
-            buffered
-        };
-        // 建连期间攒下的数据报按到达顺序补发。单个包失败不影响会话。
-        for payload in buffered {
-            match connection.send_from(client, &payload) {
-                Ok(_) => {
-                    self.metrics
-                        .uplink
-                        .fetch_add(payload.len() as u64, Ordering::Relaxed);
-                }
-                Err(error) => {
-                    self.metrics.send_errors.fetch_add(1, Ordering::Relaxed);
-                    tracing::debug!(%client, %error, "隧道 UDP 补发失败，会话将被清理 / tunnel UDP buffered send failed, dropping the session");
-                    self.drop_session(client).await;
-                    return;
-                }
+    let result = tokio::select! {
+        biased;
+        _ = wait_cancelled(&mut cancel) => {
+            // 端点已停止：把该客户端的占位清掉（若 Inner 还在，例如未来有内部
+            // 取消路径），然后直接退出；握手 future 被 drop，QUIC endpoint 释放。
+            if let Some(inner) = weak.upgrade() {
+                inner.metrics.lock_state().pending.remove(&client);
             }
+            return;
         }
-        tracing::debug!(
-            %client,
-            remote = %connection.remote_address(),
-            sessions = self.metrics.session_count(),
-            "隧道 UDP 会话已建立 / tunnel UDP session established"
-        );
+        result = tunnel.with_udp(target_rules) => result,
+    };
+    let connection = match result {
+        Ok(connection) => Arc::new(connection),
+        Err(error) => {
+            let Some(inner) = weak.upgrade() else {
+                return;
+            };
+            inner.metrics.connect_errors.fetch_add(1, Ordering::Relaxed);
+            inner.metrics.lock_state().pending.remove(&client);
+            if warn_due(&inner.metrics.last_connect_warn) {
+                tracing::warn!(
+                    %client,
+                    %error,
+                    "隧道 UDP 建连失败，丢弃该客户端的数据报 / tunnel UDP session connect failed, dropping the datagram"
+                );
+            }
+            return;
+        }
+    };
+
+    let Some(inner) = weak.upgrade() else {
+        connection.close();
+        return;
+    };
+    // select 可能和取消同时就绪（biased 优先取消，但握手完成与取消之间仍有
+    // 窗口）：已取消就关掉刚建好的连接，不留孤儿会话。
+    if *cancel.borrow() {
+        drop(inner);
+        connection.close();
+        return;
     }
 
+    let last_active_ms = Arc::new(AtomicU64::new(inner.metrics.now_ms()));
+    let reader = spawn_reader(
+        weak.clone(),
+        client,
+        Arc::clone(&connection),
+        Arc::clone(&last_active_ms),
+        inner.cancel.subscribe(),
+    );
+    let buffered = {
+        let mut state = inner.metrics.lock_state();
+        let buffered = state
+            .pending
+            .remove(&client)
+            .map(|pending| pending.buffered)
+            .unwrap_or_default();
+        state.sessions.insert(
+            client,
+            Session {
+                connection: Arc::clone(&connection),
+                last_active_ms,
+                reader: Some(reader),
+            },
+        );
+        buffered
+    };
+    // 建连期间攒下的数据报按到达顺序补发。单个包超限/失败只丢这个包，
+    // 不能因此拆掉整条会话（后续数据报继续走同一条 QUIC 连接）。
+    for payload in buffered {
+        match connection.send_from_packet(client, &payload) {
+            Ok(_) => {
+                inner
+                    .metrics
+                    .uplink
+                    .fetch_add(payload.len() as u64, Ordering::Relaxed);
+            }
+            Err(PacketSendError::TooLarge { size, max }) => {
+                inner.metrics.send_errors.fetch_add(1, Ordering::Relaxed);
+                tracing::debug!(
+                    %client,
+                    size,
+                    max,
+                    "隧道 UDP 补发单包超限，丢弃该包（会话保留）/ tunnel UDP buffered datagram too large, dropping the packet (session kept)"
+                );
+            }
+            Err(PacketSendError::Other(error)) => {
+                inner.metrics.send_errors.fetch_add(1, Ordering::Relaxed);
+                tracing::debug!(
+                    %client,
+                    %error,
+                    "隧道 UDP 补发失败，会话将被清理 / tunnel UDP buffered send failed, dropping the session"
+                );
+                inner.drop_session(client).await;
+                return;
+            }
+        }
+    }
+    tracing::debug!(
+        %client,
+        remote = %connection.remote_address(),
+        sessions = inner.metrics.session_count(),
+        "隧道 UDP 会话已建立 / tunnel UDP session established"
+    );
+}
+
+impl Inner {
     /// 摘掉一个客户端的会话并关闭 QUIC 连接。
     async fn drop_session(&self, client: SocketAddr) {
         let session = self.metrics.lock_state().sessions.remove(&client);
@@ -532,52 +616,76 @@ impl Inner {
 ///
 /// 连接断了就清掉会话（只在表里仍是自己时删，避免误删重连后的新会话）。
 fn spawn_reader(
-    inner: Arc<Inner>,
+    weak: Weak<Inner>,
     client: SocketAddr,
     connection: Arc<QuicUdpClient>,
     last_active_ms: Arc<AtomicU64>,
+    mut cancel: watch::Receiver<bool>,
 ) -> JoinHandle<()> {
     tokio::spawn(async move {
         loop {
-            match connection.recv().await {
-                Ok(datagram) => {
-                    last_active_ms.store(inner.metrics.now_ms(), Ordering::Relaxed);
-                    match inner.listener.send_to(&datagram.payload, client).await {
-                        Ok(_) => {
-                            inner.metrics.datagrams_out.fetch_add(1, Ordering::Relaxed);
-                            inner
-                                .metrics
-                                .downlink
-                                .fetch_add(datagram.payload.len() as u64, Ordering::Relaxed);
+            let datagram = tokio::select! {
+                biased;
+                _ = wait_cancelled(&mut cancel) => return,
+                result = connection.recv() => match result {
+                    Ok(datagram) => datagram,
+                    Err(error) => {
+                        // 连接断开：清掉该客户端会话，下一个包重新建连。
+                        tracing::debug!(%client, %error, "隧道 UDP 连接断开，清理会话 / tunnel UDP connection closed, dropping the session");
+                        let Some(inner) = weak.upgrade() else {
+                            return;
+                        };
+                        let removed = {
+                            let mut state = inner.metrics.lock_state();
+                            let is_current = state
+                                .sessions
+                                .get(&client)
+                                .is_some_and(|session| Arc::ptr_eq(&session.connection, &connection));
+                            is_current.then(|| state.sessions.remove(&client)).flatten()
+                        };
+                        if let Some(session) = removed {
+                            // 不 abort `session.reader`：那正是当前任务，直接返回即可。
+                            drop(session);
                         }
-                        Err(error) => {
-                            inner.metrics.send_errors.fetch_add(1, Ordering::Relaxed);
-                            // 客户端已经走了（ICMP port unreachable 等）不是会话
-                            // 错误：继续读，让空闲回收来收尾。
-                            tracing::debug!(%client, %error, "隧道 UDP 回包写回客户端失败 / tunnel UDP reply to client failed");
-                        }
+                        return;
                     }
-                }
-                Err(error) => {
-                    // 连接断开：清掉该客户端会话，下一个包重新建连。
-                    tracing::debug!(%client, %error, "隧道 UDP 连接断开，清理会话 / tunnel UDP connection closed, dropping the session");
-                    let removed = {
-                        let mut state = inner.metrics.lock_state();
-                        let is_current = state
-                            .sessions
-                            .get(&client)
-                            .is_some_and(|session| Arc::ptr_eq(&session.connection, &connection));
-                        is_current.then(|| state.sessions.remove(&client)).flatten()
-                    };
-                    if let Some(session) = removed {
-                        // 不 abort `session.reader`：那正是当前任务，直接返回即可。
-                        drop(session);
+                },
+            };
+            let Some(inner) = weak.upgrade() else {
+                return;
+            };
+            {
+                last_active_ms.store(inner.metrics.now_ms(), Ordering::Relaxed);
+                match inner.listener.send_to(&datagram.payload, client).await {
+                    Ok(_) => {
+                        inner.metrics.datagrams_out.fetch_add(1, Ordering::Relaxed);
+                        inner
+                            .metrics
+                            .downlink
+                            .fetch_add(datagram.payload.len() as u64, Ordering::Relaxed);
                     }
-                    return;
+                    Err(error) => {
+                        inner.metrics.send_errors.fetch_add(1, Ordering::Relaxed);
+                        // 客户端已经走了（ICMP port unreachable 等）不是会话
+                        // 错误：继续读，让空闲回收来收尾。
+                        tracing::debug!(%client, %error, "隧道 UDP 回包写回客户端失败 / tunnel UDP reply to client failed");
+                    }
                 }
             }
         }
     })
+}
+
+/// 等取消信号；发送端被 drop（`Inner` 释放）同样视为取消。
+async fn wait_cancelled(cancel: &mut watch::Receiver<bool>) {
+    loop {
+        if *cancel.borrow_and_update() {
+            return;
+        }
+        if cancel.changed().await.is_err() {
+            return;
+        }
+    }
 }
 
 /// 会话回收循环：每 [`Limits::sweep_interval`] 扫一次。
@@ -950,5 +1058,99 @@ mod tests {
             b"still-working"
         );
         println!("[udp dialer limit] {:?}", harness.dialer_stats.snapshot());
+    }
+
+    /// 端点停止/重建时必须能取消在途建连并立即释放 UDP 端口。
+    ///
+    /// 用一个只收不回的数据黑洞模拟 QUIC 握手卡住（真实握手超时是 10s）：
+    /// abort serve 任务后，同一地址必须能马上重新绑定，而不是等握手超时。
+    #[tokio::test]
+    async fn cancelling_in_flight_connect_releases_the_udp_port() {
+        let echo = spawn_udp_echo().await;
+        let dir = TempDir::new();
+        let ca_path = dir.write("ca.pem", CA_PEM);
+        // 绑定但不读，避免 ICMP port unreachable 让握手快速失败。
+        let blackhole = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let blackhole_addr = blackhole.local_addr().unwrap();
+        let client = TunnelClient::trusting_ca_file(
+            blackhole_addr,
+            ServerName::try_from(TEST_SNI).expect("测试 SNI 必须合法"),
+            HOP_ID,
+            HOP_SECRET.to_vec(),
+            &ca_path,
+        )
+        .expect("CA 夹具必须能加载");
+        let dialer = DialerUdp::bind(DialerUdpConfig {
+            bind: "127.0.0.1:0".parse().unwrap(),
+            client: Arc::new(client),
+            target_rules: vec![localhost_rule(echo.addr)],
+            limits: Limits::default(),
+        })
+        .await
+        .expect("入口 UDP 监听必须能绑定");
+        let dialer_addr = dialer.bound_addr();
+        let stats = dialer.stats_handle();
+        let task = tokio::spawn(dialer.serve());
+
+        let local = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        local
+            .send_to(b"make-in-flight-connect", dialer_addr)
+            .await
+            .unwrap();
+        wait_until("在途建连占位", || stats.snapshot().sessions == 1).await;
+
+        let started = Instant::now();
+        task.abort();
+        let _ = task.await;
+        let rebound = timeout(Duration::from_secs(2), UdpSocket::bind(dialer_addr)).await;
+        let rebound_ok = matches!(&rebound, Ok(Ok(_)));
+        assert!(
+            rebound_ok,
+            "取消在途建连后端口必须立刻释放（耗时 {:?}，结果 {:?}）",
+            started.elapsed(),
+            rebound.as_ref().err().map(|_| "timeout")
+        );
+        // 黑洞 socket 活着：确认测试不是靠握手快速失败通过的。
+        drop(blackhole);
+        drop(echo);
+    }
+
+    /// 单个 UDP 数据报超过 QUIC datagram / 路径 MTU 上限时只能丢这个包：
+    /// 会话与连接必须保留，后续小包仍走同一条会话并正常回显。
+    #[tokio::test]
+    async fn oversized_datagram_is_dropped_without_killing_the_session() {
+        let echo = spawn_udp_echo().await;
+        let harness = start(echo.addr, Limits::default()).await;
+        let client = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+
+        assert_eq!(
+            roundtrip(&client, harness.dialer_addr, b"warm-up").await,
+            b"warm-up"
+        );
+        assert_eq!(harness.dialer_stats.snapshot().sessions, 1);
+
+        // 8000 字节远大于 QUIC datagram 的 MTU 上限（quinn 默认发现上限
+        // 1452），又小于 macOS UDP 的最大数据报（约 9 KiB），能真的被入口收到。
+        let oversized = vec![b'x'; 8_000];
+        client
+            .send_to(&oversized, harness.dialer_addr)
+            .await
+            .expect("发送超大数据报失败");
+        wait_until("超限计数到 1", || {
+            harness.dialer_stats.snapshot().send_errors >= 1
+        })
+        .await;
+        assert_eq!(
+            harness.dialer_stats.snapshot().sessions,
+            1,
+            "单包超限必须保留会话/连接，不能拆掉整个 UDP 会话"
+        );
+        assert_eq!(
+            roundtrip(&client, harness.dialer_addr, b"still-alive").await,
+            b"still-alive",
+            "超限包之后同一会话必须继续转发"
+        );
+        assert_eq!(harness.dialer_stats.snapshot().sessions, 1);
+        assert_eq!(echo.received.load(Ordering::Relaxed), 2);
     }
 }

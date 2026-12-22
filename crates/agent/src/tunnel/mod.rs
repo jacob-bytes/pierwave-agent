@@ -750,29 +750,44 @@ impl TunnelServer {
 
     /// TCP accept 循环；每条连接一个 task，连接槽由 RAII 守卫归还。
     async fn serve_tcp(self, listener: TcpListener) -> io::Result<()> {
+        // 每条已建立的连接都归属当前端点：`JoinSet` 被 drop（端点任务被
+        // abort / 规则删除或更新）时会 abort 所有连接 task，TLS/Noise 流
+        // 随之 drop、TCP 立即关闭。以前 `tokio::spawn` 的脱离任务会让
+        // 已建立连接在规则删除后继续存活。
+        let mut connections = tokio::task::JoinSet::new();
         loop {
-            let (stream, peer) = match listener.accept().await {
-                Ok(accepted) => accepted,
-                Err(error) => {
-                    tracing::warn!("接受隧道连接失败 / tunnel accept failed: {error}");
-                    tokio::time::sleep(ACCEPT_BACKOFF).await;
-                    continue;
-                }
-            };
+            tokio::select! {
+                accepted = listener.accept() => {
+                    let (stream, peer) = match accepted {
+                        Ok(accepted) => accepted,
+                        Err(error) => {
+                            tracing::warn!("接受隧道连接失败 / tunnel accept failed: {error}");
+                            tokio::time::sleep(ACCEPT_BACKOFF).await;
+                            continue;
+                        }
+                    };
 
-            // 超限在 TLS 握手前就拒绝：不为必然失败的连接付加密开销。
-            let Some(guard) = self.inner.metrics.admit(self.inner.max_connections) else {
-                drop(stream);
-                continue;
-            };
+                    // 超限在 TLS 握手前就拒绝：不为必然失败的连接付加密开销。
+                    let Some(guard) = self.inner.metrics.admit(self.inner.max_connections) else {
+                        drop(stream);
+                        continue;
+                    };
 
-            let server = self.clone();
-            tokio::spawn(async move {
-                if let Err(error) = server.handle_connection(stream, peer).await {
-                    tracing::debug!(peer = %peer, "隧道连接结束 / tunnel connection ended: {error:#}");
+                    let server = self.clone();
+                    connections.spawn(async move {
+                        if let Err(error) = server.handle_connection(stream, peer).await {
+                            tracing::debug!(peer = %peer, "隧道连接结束 / tunnel connection ended: {error:#}");
+                        }
+                        drop(guard);
+                    });
                 }
-                drop(guard);
-            });
+                // 回收已结束的连接 task，避免长期运行时句柄无限累积。
+                Some(result) = connections.join_next(), if !connections.is_empty() => {
+                    if let Err(error) = result {
+                        tracing::debug!("隧道连接任务退出异常 / tunnel connection task failed: {error}");
+                    }
+                }
+            }
         }
     }
 
@@ -1379,7 +1394,7 @@ impl TunnelClient {
     /// 启用 UDP 中继（P16.3）：在**同一个端口**上用 QUIC datagram 连服务端。
     ///
     /// `target_rules` 是候选目标列表（顺序即一致性哈希的桶顺序），
-    /// [`QuicUdpClient::send_from`] 按本地 UDP 客户端地址哈希选目标。
+    /// `QuicUdpClient::send_from` 按本地 UDP 客户端地址哈希选目标。
     /// TCP 路径不受影响：返回的 [`QuicUdpClient`] 是独立的 QUIC 连接。
     ///
     /// `tls` 用显式 CA；`noise` 用 `hop_secret` 派生证书的指纹固定，不读
