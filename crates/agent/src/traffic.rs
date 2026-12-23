@@ -425,6 +425,40 @@ impl TrafficSampler {
         Ok(())
     }
 
+    /// 独立采样循环（连接无关的周期采样）使用的入口。
+    ///
+    /// 与 [`Self::freeze`] 相同：没有 pending 时暂存报告，已有 pending 时
+    /// 把新快照排进冻结队列，绝不覆盖已发出的 `seq`。区别是队列里已有
+    /// 多个快照时，如果队尾到新快照之间所有计数器只增不减（没有 Xray
+    /// 重启 / 计数归零），就用最新快照替换队尾——两次快照之间的增量总和
+    /// 不变，但长期断线时缓存不会随采样周期无限增长。检测到计数器回退 /
+    /// email 消失时保留旧队尾并追加，确保重启前的增量不会丢。
+    pub fn sample_periodic(&mut self, command: &str) -> Result<()> {
+        let snapshot = query_stats(command, self.query_timeout)?;
+        let latest = self
+            .frozen
+            .back()
+            .or_else(|| self.staged.as_ref().map(|staged| &staged.snapshot));
+        if latest == Some(&snapshot) {
+            return Ok(());
+        }
+        if self.staged.is_none() && self.frozen.is_empty() {
+            self.stage(snapshot);
+            return Ok(());
+        }
+        if let Some(previous) = self.frozen.back() {
+            if counters_monotonic(previous, &snapshot) {
+                self.frozen.pop_back();
+                self.frozen.push_back(snapshot);
+                self.persist();
+                return Ok(());
+            }
+        }
+        self.frozen.push_back(snapshot);
+        self.persist();
+        Ok(())
+    }
+
     /// 是否还有已冻结、等 pending ack 后待转成报告的计数快照。
     pub fn has_frozen(&self) -> bool {
         !self.frozen.is_empty()
@@ -586,6 +620,19 @@ impl TrafficSampler {
         self.stage(now);
         self.pending().cloned()
     }
+}
+
+/// `next` 相对 `previous` 是否只增不减（含 email 未消失）。
+///
+/// 用于周期采样时判断能否合并冻结快照：只要有一个方向回退或某个非零
+/// email 消失，就视为可能发生了 Xray 重启，不能覆盖旧快照。
+fn counters_monotonic(previous: &Snapshot, next: &Snapshot) -> bool {
+    previous
+        .iter()
+        .all(|(email, &(up, down))| match next.get(email) {
+            Some(&(next_up, next_down)) => next_up >= up && next_down >= down,
+            None => up == 0 && down == 0,
+        })
 }
 
 impl PendingReport {
@@ -1267,6 +1314,77 @@ mod tests {
         assert!(!sampler.has_frozen());
         assert!(sampler.confirm(3));
         assert_eq!(sampler.baseline().get(EMAIL), Some(&(5000, 4600)));
+    }
+
+    /// 独立周期采样：pending 期间单调增长的快照可以合并进队尾（总量不变、
+    /// 长期断线队列不无限增长）；遇到计数器回退 / email 消失必须保留边界，
+    /// ack 后按顺序上报，重启前的增量仍被计费。
+    #[cfg(unix)]
+    #[test]
+    fn periodic_sampling_coalesces_monotonic_snapshots_and_keeps_reset_boundaries() {
+        let dir = TempDir::new();
+        let script = dir.script();
+        let command = format!("sh {}", script.display());
+        let mut sampler = TrafficSampler::new();
+
+        write_script(
+            &script,
+            &format!("#!/bin/sh\ncat <<'JSON'\n{}\nJSON\n", json(1000, 500)),
+        );
+        assert!(sampler.next_report(&command).unwrap().is_none());
+        write_script(
+            &script,
+            &format!("#!/bin/sh\ncat <<'JSON'\n{}\nJSON\n", json(1500, 700)),
+        );
+        let first = sampler.next_report(&command).unwrap().unwrap();
+        assert_eq!(first.seq, 1);
+        assert_eq!(sampler.sent(true), Some(1));
+
+        write_script(
+            &script,
+            &format!("#!/bin/sh\ncat <<'JSON'\n{}\nJSON\n", json(2000, 800)),
+        );
+        sampler.sample_periodic(&command).unwrap();
+        assert_eq!(sampler.frozen.len(), 1);
+        write_script(
+            &script,
+            &format!("#!/bin/sh\ncat <<'JSON'\n{}\nJSON\n", json(3000, 900)),
+        );
+        sampler.sample_periodic(&command).unwrap();
+        assert_eq!(
+            sampler.frozen.len(),
+            1,
+            "单调增长的快照应合并进队尾，断线期间缓存不能无限堆积"
+        );
+
+        // 计数器回退（Xray 重启）必须作为新边界追加，不能覆盖队尾。
+        write_script(
+            &script,
+            &format!("#!/bin/sh\ncat <<'JSON'\n{}\nJSON\n", json(100, 50)),
+        );
+        sampler.sample_periodic(&command).unwrap();
+        assert_eq!(
+            sampler.frozen.len(),
+            2,
+            "计数器回退必须保留旧快照，重启前增量不能丢"
+        );
+
+        assert!(sampler.confirm(1));
+        let second = sampler
+            .next_report("   ")
+            .expect("有冻结快照时不应执行采样命令")
+            .expect("ack 后必须生成下一份报告");
+        assert_eq!(second.seq, 2);
+        assert_eq!(pending_delta_of(&second, EMAIL), (1500, 200));
+        assert!(!second.reset);
+        assert!(sampler.confirm(2));
+        let third = sampler
+            .next_report("   ")
+            .expect("有冻结快照时不应执行采样命令")
+            .expect("回退边界必须产生 reset 报告");
+        assert_eq!(third.seq, 3);
+        assert_eq!(pending_delta_of(&third, EMAIL), (100, 50));
+        assert!(third.reset);
     }
 
     /// 没有 pending 时 freeze 等价于采样暂存，供 apply/升级前立刻发送。

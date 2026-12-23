@@ -1316,6 +1316,9 @@ async fn accept_loop(
 /// 失败本身已经说明该成员此刻不可用；交给下一次新连接（探测结果更新后）
 /// 重新选路代价更小。
 async fn handle_connection(runtime: ForwardRuntime, client: TcpStream, peer: SocketAddr) {
+    // 入口连接关闭 Nagle，避免小帧被延迟 ACK 拖慢；keepalive 用来回收半开连接。
+    // 失败只 warn，不影响已经 accept 的连接转发。
+    crate::tcp_opts::tune_tcp_stream_best_effort(&client, "forward client");
     // 健康快照与选路都在连接开始时取一次：同一连接不会中途换目标。
     // 旧主控的单目标规则不做健康门控，保持升级前的行为：总是尝试连接。
     // UDP 规则同样不做门控：它没有 TCP 探测结果（见 `apply`），而 TCP 只是
@@ -1473,6 +1476,8 @@ async fn proxy(
             ))
         }
     };
+    // 与入口连接共用同一组 TCP 选项（realm 探测也走这个 helper）。
+    crate::tcp_opts::tune_tcp_stream_best_effort(&upstream, "forward upstream");
     if proxy_protocol {
         // 源 = 入口连接的 peer；dst = 同一条客户端连接的 local_addr（入口监听
         // 地址），即客户端原本要连的目的地址，不能用 upstream.peer_addr()。

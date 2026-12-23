@@ -457,6 +457,8 @@ pub struct TcManager {
     /// iface -> 原始根队列快照。
     origins: BTreeMap<String, OriginalRoot>,
     applied: Option<Applied>,
+    /// 最近一次 apply/show 的错误（仅用于诊断；不改变 applied 的跟踪状态）。
+    last_error: Option<String>,
     run: Runner,
     detect: Detector,
 }
@@ -476,6 +478,7 @@ impl TcManager {
             origins: read_origins(&state_path),
             state_path,
             applied: None,
+            last_error: None,
             run: Box::new(run_tc),
             detect: Box::new(detect_interface),
         }
@@ -495,6 +498,7 @@ impl TcManager {
             origins: read_origins(&state_path),
             state_path,
             applied: None,
+            last_error: None,
             run,
             detect,
         }
@@ -545,24 +549,47 @@ impl TcManager {
             if let Some(previous) = self.applied.take() {
                 self.drop_and_restore(&previous.interface);
             }
+            self.last_error = None;
             return Ok(());
         }
 
         let interface = match self.interface.clone().or_else(|| (self.detect)()) {
             Some(interface) => interface,
-            None => anyhow::bail!("无法探测出口网卡，跳过节点限速（可用 tc_interface 配置指定）"),
-        };
-
-        // 换网卡/重配前先清旧规则，避免旧规则残留在另一张网卡上。
-        if let Some(previous) = self.applied.take() {
-            if previous.interface != interface {
-                self.drop_and_restore(&previous.interface);
+            None => {
+                let message =
+                    "无法探测出口网卡，跳过节点限速（可用 tc_interface 配置指定）".to_string();
+                self.last_error = Some(message.clone());
+                anyhow::bail!("{message}");
             }
-        }
+        };
 
         // 快照必须发生在替换 root 之前；如果当前 root 已经是我们的 handle，
         // 说明这是重复 apply 或上次进程的残留，不能把 htb 当成「原始」。
-        let current = self.show_root(&interface)?;
+        //
+        // 先只读 show。show 失败时不能提前把 `applied` take 掉：旧规则此时
+        // 仍在网卡上运行，失去跟踪会让安全阀 / cleanup 都找不到它。保留旧
+        // `applied` 并记录错误，下一次 apply（或安全阀）仍能清理 / 重试。
+        let current = match self.show_root(&interface) {
+            Ok(current) => current,
+            Err(error) => {
+                self.last_error = Some(format!("{error:#}"));
+                return Err(error);
+            }
+        };
+
+        // 换网卡：确认新网卡的 show 成功后才清旧网卡上的规则，避免 show 失败
+        // 时旧规则既在运行又脱离跟踪。同一网卡的 applied 保留到新规则成功。
+        if let Some(previous) = self
+            .applied
+            .as_ref()
+            .map(|applied| applied.interface.clone())
+        {
+            if previous != interface {
+                self.drop_and_restore(&previous);
+                self.applied = None;
+            }
+        }
+
         let ours = current
             .as_ref()
             .is_some_and(|qdisc| is_our_handle(&qdisc.handle));
@@ -589,11 +616,13 @@ impl TcManager {
                 // 半应用比不限速更危险：删掉半成品并把根队列恢复原状。
                 self.drop_and_restore(&interface);
                 self.applied = None;
+                self.last_error = Some(format!("{error:#}"));
                 return Err(error)
                     .with_context(|| format!("应用节点限速失败（网卡 {interface}），已尝试清理"));
             }
         }
 
+        self.last_error = None;
         self.applied = Some(Applied {
             interface: interface.clone(),
             last_contact: now,
@@ -702,6 +731,7 @@ impl TcManager {
 
 #[cfg(test)]
 mod tests {
+    use std::sync::atomic::{AtomicBool, Ordering};
     use std::sync::{Arc, Mutex};
 
     use super::*;
@@ -745,7 +775,7 @@ mod tests {
         root: Arc<Mutex<String>>,
         all: Arc<Mutex<String>>,
         fail_classes: bool,
-        fail_show: bool,
+        show_fails: Arc<AtomicBool>,
         fail_restore_params: Arc<Mutex<bool>>,
     }
 
@@ -758,7 +788,7 @@ mod tests {
                 )),
                 all: Arc::new(Mutex::new(String::new())),
                 fail_classes: false,
-                fail_show: false,
+                show_fails: Arc::new(AtomicBool::new(false)),
                 fail_restore_params: Arc::new(Mutex::new(false)),
             }
         }
@@ -778,9 +808,13 @@ mod tests {
             self
         }
 
-        fn failing_show(mut self) -> Self {
-            self.fail_show = true;
+        fn failing_show(self) -> Self {
+            self.show_fails.store(true, Ordering::SeqCst);
             self
+        }
+
+        fn set_failing_show(&self, failing: bool) {
+            self.show_fails.store(failing, Ordering::SeqCst);
         }
 
         fn set_failing_restore_params(&self) {
@@ -792,14 +826,14 @@ mod tests {
             let root = self.root.clone();
             let all = self.all.clone();
             let fail_classes = self.fail_classes;
-            let fail_show = self.fail_show;
+            let show_fails = self.show_fails.clone();
             let fail_restore_params = self.fail_restore_params.clone();
             Box::new(move |args: &[String]| {
                 calls.lock().unwrap().push(args.to_vec());
                 let is_show = args.get(1).map(String::as_str) == Some("qdisc")
                     && args.get(2).map(String::as_str) == Some("show");
                 if is_show {
-                    if fail_show {
+                    if show_fails.load(Ordering::SeqCst) {
                         return Err(io::Error::other("show boom"));
                     }
                     if args.len() > 3 {
@@ -1165,6 +1199,96 @@ mod tests {
         // 只看 root，不能删/替换：没有快照就不该动别人的根队列。
         let calls = fake.calls();
         assert_eq!(calls, vec![show_root_args("eth0")]);
+    }
+
+    /// show 失败不能把已应用的 applied 清掉：旧规则仍在网卡上，安全阀与清理
+    /// 必须继续跟踪它；同时记录错误，供下一轮 apply 重试。
+    #[test]
+    fn show_failure_keeps_applied_rules_tracked_and_safety_cleans_them() {
+        let fake = FakeTc::new();
+        let state = TempState::new();
+        let mut manager = manager(&fake, &state);
+        let start = Instant::now();
+        manager.apply(&[node(443, 100_000)], start).unwrap();
+        assert!(manager.is_applied());
+
+        fake.set_failing_show(true);
+        fake.clear_calls();
+        let error = manager
+            .apply(&[node(443, 100_000)], start + Duration::from_secs(1))
+            .unwrap_err();
+        assert!(error.to_string().contains("原始根队列"), "{error}");
+        assert!(
+            manager.is_applied(),
+            "show 失败后必须保留上一次已应用的规则跟踪"
+        );
+        assert!(
+            manager
+                .last_error
+                .as_deref()
+                .is_some_and(|error| error.contains("show boom")),
+            "必须记录 show 失败原因：{:?}",
+            manager.last_error
+        );
+        assert_eq!(
+            fake.calls(),
+            vec![show_root_args("eth0")],
+            "show 失败后不能删除/重建仍在上限速中的旧规则：{:?}",
+            fake.calls()
+        );
+
+        // 安全阀仍按上一份 applied 的 last_contact 计时并完成清理。
+        fake.set_failing_show(false);
+        assert!(manager.safety_check(start + Duration::from_secs(31)));
+        assert!(!manager.is_applied());
+        let calls = fake.calls();
+        assert_eq!(calls[0], show_root_args("eth0"));
+        assert_eq!(
+            calls.last().and_then(|call| restore_kind(call)),
+            Some("fq_codel"),
+            "安全阀必须继续删除自己的 handle 并恢复原始根队列：{calls:?}"
+        );
+        assert!(calls.iter().any(|call| *call == delete_args("eth0")));
+    }
+
+    /// show 恢复后下一次 apply 要能正常重建并重新武装；随后的清理仍按
+    /// 原始 root 恢复、状态文件清空。
+    #[test]
+    fn show_recovery_reapplies_and_cleanup_restores_original_root() {
+        let fake = FakeTc::new();
+        let state = TempState::new();
+        let mut manager = manager(&fake, &state);
+        let start = Instant::now();
+        manager.apply(&[node(443, 100_000)], start).unwrap();
+
+        fake.set_failing_show(true);
+        manager
+            .apply(&[node(443, 100_000)], start + Duration::from_secs(1))
+            .unwrap_err();
+        assert!(manager.is_applied());
+        assert!(manager.last_error.is_some());
+
+        // 后续 show 恢复：重试成功，错误标记清除，仍然跟踪新规则。
+        fake.set_failing_show(false);
+        fake.clear_calls();
+        manager
+            .apply(&[node(443, 100_000)], start + Duration::from_secs(2))
+            .unwrap();
+        assert!(manager.is_applied(), "show 恢复后必须继续跟踪已应用规则");
+        assert!(manager.last_error.is_none(), "成功 apply 后应清除错误标记");
+        let calls = fake.calls();
+        assert_eq!(calls[0], show_root_args("eth0"), "重试仍要先快照");
+        assert!(calls.contains(&delete_args("eth0")));
+
+        // 后续清理（apply 空列表）正确删除 handle 并恢复原始 fq_codel。
+        fake.clear_calls();
+        manager.apply(&[], start + Duration::from_secs(3)).unwrap();
+        assert!(!manager.is_applied());
+        let calls = fake.calls();
+        assert_eq!(calls.len(), 2, "清理 = 删 handle + 恢复 root：{calls:?}");
+        assert_eq!(calls[0], delete_args("eth0"));
+        assert_eq!(restore_kind(&calls[1]), Some("fq_codel"));
+        assert!(read_state(&state).is_empty(), "清理后状态文件应清空");
     }
 
     #[test]

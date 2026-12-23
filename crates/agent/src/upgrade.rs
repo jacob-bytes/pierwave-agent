@@ -25,7 +25,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use anyhow::{anyhow, bail, Context, Result};
-use pierwave_common::release::{is_newer, verify_asset, verify_manifest};
+use pierwave_common::release::{is_newer, is_valid_version, verify_asset, verify_manifest};
 use pierwave_proto::AgentUpgradePlan;
 use serde::{Deserialize, Serialize};
 use tokio::io::AsyncWriteExt;
@@ -91,9 +91,9 @@ impl HttpDownloader {
 impl Downloader for HttpDownloader {
     fn download<'a>(&'a self, url: &'a str) -> DownloadFuture<'a> {
         Box::pin(async move {
-            if !(url.starts_with("http://") || url.starts_with("https://")) {
-                bail!("升级下载地址必须是 http(s)：{url}");
-            }
+            // 下载抽象也可能被直接调用（测试 / 未来的其它入口），这里再校验一次
+            // scheme，不能只依赖上层 `run` 里的计划校验。
+            split_https_url(url)?;
             let token = self.token.trim();
             if token.is_empty() {
                 bail!("server token 为空，无法下载升级文件");
@@ -108,7 +108,9 @@ impl Downloader for HttpDownloader {
                     "--show-error",
                     "--location",
                     "--proto",
-                    "=http,https",
+                    "=https",
+                    "--proto-redir",
+                    "=https",
                     "--connect-timeout",
                     "10",
                     "--max-time",
@@ -396,6 +398,103 @@ pub fn asset_name_from_url(url: &str) -> Result<String> {
     Ok(name.to_string())
 }
 
+/// 把 https URL 拆成 `(authority, path)`；其它 scheme、带凭据的 URL 一律拒绝。
+///
+/// 不引入 url crate：升级下载地址由主控固定拼成
+/// `https://<host>/api/agent/release/<version>/<file>`，这里只需要够用的
+/// 严格校验（scheme、host、path），并且在任何 curl 进程启动之前完成。
+fn split_https_url(url: &str) -> Result<(&str, &str)> {
+    let Some(rest) = url.strip_prefix("https://") else {
+        bail!("升级下载地址只允许 https：{url}");
+    };
+    if rest.is_empty() || rest.chars().any(|c| c.is_whitespace() || c.is_control()) {
+        bail!("升级下载地址非法：{url}");
+    }
+    let (authority, path) = match rest.split_once('/') {
+        Some((authority, path)) => (authority, path),
+        None => (rest, ""),
+    };
+    if authority.is_empty()
+        || authority.contains('@')
+        || authority.contains('?')
+        || authority.contains('#')
+    {
+        bail!("升级下载地址缺少合法主机（不能带凭据）：{url}");
+    }
+    let path = path.split(['?', '#']).next().unwrap_or("");
+    if path.is_empty() {
+        bail!("升级下载地址缺少路径：{url}");
+    }
+    Ok((authority, path))
+}
+
+fn url_path_segments(path: &str) -> Vec<&str> {
+    path.split('/')
+        .filter(|segment| !segment.is_empty())
+        .collect()
+}
+
+/// 校验升级计划：只允许 https，且清单 / 签名 / 产物必须同源、同目标版本目录。
+///
+/// 发布清单（`SHA256SUMS-*`）是 `sha256sum` 格式，历史产物里没有版本字段；
+/// 为兼容旧 manifest，版本绑定落在**地址与目标版本的绑定**上：
+/// * 三条 URL 必须同源（同一主控）；
+/// * 清单的父目录最后一段必须等于 `plan.version`；
+/// * 签名 URL 必须正好是清单 URL 加 `.sig`，且清单文件名以 `SHA256SUMS` 开头；
+/// * 产物 URL 必须与清单在同一个版本目录下。
+///
+/// 主控把不同版本的产物放在各自的版本目录里，因此旧版本的清单/签名（或
+/// 混合版本的 URL）无法被复用来给另一个目标版本升级。
+fn validate_upgrade_plan(plan: &AgentUpgradePlan) -> Result<()> {
+    if !is_valid_version(&plan.version) {
+        bail!("升级目标版本非法：{}", plan.version);
+    }
+    let (sums_origin, sums_path) = split_https_url(&plan.sums_url)?;
+    let (sig_origin, sig_path) = split_https_url(&plan.sig_url)?;
+    let (asset_origin, asset_path) = split_https_url(&plan.asset_url)?;
+    if sums_origin != sig_origin || sums_origin != asset_origin {
+        bail!("升级清单、签名与产物必须来自同一主控（URL 源不一致）");
+    }
+
+    let sums = url_path_segments(sums_path);
+    let asset = url_path_segments(asset_path);
+    let Some(sums_file) = sums.last() else {
+        bail!("升级清单地址缺少文件名：{}", plan.sums_url);
+    };
+    if sums.len() < 2 {
+        bail!("升级清单地址缺少版本目录：{}", plan.sums_url);
+    }
+    let release_dir = &sums[..sums.len() - 1];
+    if release_dir.last().copied() != Some(plan.version.as_str()) {
+        bail!(
+            "升级清单 URL 的版本目录与目标版本 {} 不一致（拒绝跨版本复用清单）：{}",
+            plan.version,
+            plan.sums_url
+        );
+    }
+    if !sums_file.starts_with("SHA256SUMS") {
+        bail!("升级清单文件名不合法：{}", plan.sums_url);
+    }
+    let expected_sig = format!("{}.sig", sums_path.trim_end_matches('/'));
+    if sig_path != expected_sig {
+        bail!(
+            "升级签名地址必须与清单同目录且以 .sig 结尾：{}",
+            plan.sig_url
+        );
+    }
+    if asset.len() < 2 || asset[..asset.len() - 1] != *release_dir {
+        bail!(
+            "升级产物 URL 与目标版本 {} 的清单不在同一目录（拒绝跨版本复用清单）：{}",
+            plan.version,
+            plan.asset_url
+        );
+    }
+    if asset.last() == Some(sums_file) {
+        bail!("升级产物 URL 不能指向清单文件：{}", plan.asset_url);
+    }
+    Ok(())
+}
+
 /// 主流程：只有校验全部通过才会写磁盘。
 pub async fn run<D: Downloader + ?Sized>(
     plan: &AgentUpgradePlan,
@@ -410,6 +509,10 @@ pub async fn run<D: Downloader + ?Sized>(
         );
         return Ok(UpgradeOutcome::Noop);
     }
+
+    // 下载任何内容（包括清单）之前先做地址与目标版本绑定校验：http 地址、
+    // 混合版本目录或跨版本复用的清单都直接拒绝，不启动 curl、不写磁盘。
+    validate_upgrade_plan(plan)?;
 
     std::fs::create_dir_all(&ctx.state_dir)
         .with_context(|| format!("创建升级状态目录失败: {}", ctx.state_dir.display()))?;
@@ -1310,6 +1413,94 @@ mod tests {
         assert_eq!(read(&live), b"old-agent");
     }
 
+    #[test]
+    fn upgrade_plan_requires_https_and_target_version_urls() {
+        assert!(validate_upgrade_plan(&plan("0.6.0")).is_ok());
+
+        let mut http = plan("0.6.0");
+        http.asset_url = http.asset_url.replacen("https://", "http://", 1);
+        let error = validate_upgrade_plan(&http).unwrap_err();
+        assert!(error.to_string().contains("https"), "{error}");
+
+        let mut other_scheme = plan("0.6.0");
+        other_scheme.sums_url = other_scheme.sums_url.replacen("https://", "ftp://", 1);
+        assert!(validate_upgrade_plan(&other_scheme).is_err());
+
+        // 清单/签名来自旧版本目录：目标版本与 URL 不一致，必须拒绝。
+        let mut old_manifest = plan("0.6.0");
+        old_manifest.sums_url = old_manifest.sums_url.replace("/0.6.0/", "/0.5.0/");
+        old_manifest.sig_url = old_manifest.sig_url.replace("/0.6.0/", "/0.5.0/");
+        let error = validate_upgrade_plan(&old_manifest).unwrap_err();
+        assert!(error.to_string().contains("版本"), "{error}");
+
+        // 产物指向另一个版本（与清单混用）同样拒绝。
+        let mut mixed_version = plan("0.6.0");
+        mixed_version.asset_url = mixed_version.asset_url.replace("/0.6.0/", "/0.5.0/");
+        assert!(validate_upgrade_plan(&mixed_version).is_err());
+
+        // 签名必须与清单同名 + .sig。
+        let mut bad_sig = plan("0.6.0");
+        bad_sig.sig_url = bad_sig.sig_url.replacen(".sig", ".not-sig", 1);
+        assert!(validate_upgrade_plan(&bad_sig).is_err());
+
+        // 清单文件名与版本目录必须配套。
+        let mut bad_manifest_name = plan("0.6.0");
+        bad_manifest_name.sums_url = bad_manifest_name
+            .sums_url
+            .replace("SHA256SUMS", "OTHERSUMS");
+        bad_manifest_name.sig_url = format!("{}.sig", bad_manifest_name.sums_url);
+        assert!(validate_upgrade_plan(&bad_manifest_name).is_err());
+    }
+
+    #[tokio::test]
+    async fn http_upgrade_plan_is_rejected_before_any_download() {
+        let dir = TempDir::new();
+        let live = live_binary(&dir);
+        let state = dir.path().join("state");
+        let (_secret, public) = keypair();
+        let mut target = plan("0.6.0");
+        target.asset_url = target.asset_url.replacen("https://", "http://", 1);
+        let downloader = FakeDownloader::new();
+        let ctx = context(&live, &state, "0.5.0", &public);
+
+        let error = run(&target, &ctx, &downloader).await.unwrap_err();
+        assert!(error.to_string().contains("https"), "{error}");
+        assert!(
+            downloader.calls().is_empty(),
+            "http 升级地址必须在任何下载之前拒绝：{:?}",
+            downloader.calls()
+        );
+        assert_eq!(read(&live), b"old-agent");
+        assert!(!state.join(PENDING_MARKER_FILE).exists());
+    }
+
+    #[tokio::test]
+    async fn manifest_from_another_version_is_rejected_before_download() {
+        let dir = TempDir::new();
+        let live = live_binary(&dir);
+        let state = dir.path().join("state");
+        let (secret, public) = keypair();
+        // 旧版本的合法签名清单（内容本身没有版本字段）。
+        let (manifest, sig) = signed_manifest(&secret, ASSET, b"old-agent");
+        let old = plan("0.5.0");
+        let mut target = plan("0.6.0");
+        target.sums_url = old.sums_url.clone();
+        target.sig_url = old.sig_url.clone();
+        let downloader = FakeDownloader::new()
+            .with(&target.sums_url, manifest)
+            .with(&target.sig_url, sig);
+        let ctx = context(&live, &state, "0.5.0", &public);
+
+        let error = run(&target, &ctx, &downloader).await.unwrap_err();
+        assert!(error.to_string().contains("版本"), "{error}");
+        assert!(
+            downloader.calls().is_empty(),
+            "旧版本清单必须在下载清单之前按版本不一致拒绝：{:?}",
+            downloader.calls()
+        );
+        assert_eq!(read(&live), b"old-agent");
+    }
+
     #[tokio::test]
     async fn signature_failure_leaves_live_binary_untouched() {
         let dir = TempDir::new();
@@ -1980,6 +2171,28 @@ mod tests {
             "token 不能出现在 argv（ps 可见）: {args}"
         );
         assert!(args.contains("--config"), "{args}");
+        assert!(
+            args.contains("--proto\n=https"),
+            "curl 只允许 https：{args}"
+        );
+        assert!(
+            args.contains("--proto-redir\n=https"),
+            "curl 重定向也必须限制在 https：{args}"
+        );
+        assert!(
+            !args.contains("=http,https"),
+            "不能允许明文 http 下载：{args}"
+        );
+    }
+
+    #[tokio::test]
+    async fn http_download_is_rejected_before_spawning_curl() {
+        let downloader = HttpDownloader::new("/nonexistent/curl", "secret-token");
+        let error = downloader
+            .download("http://127.0.0.1:8787/api/agent/release/0.6.0/agent")
+            .await
+            .unwrap_err();
+        assert!(error.to_string().contains("https"), "{error}");
     }
 
     #[tokio::test]
