@@ -38,11 +38,6 @@ jobs:
           status=${PIPESTATUS[0]}
           set -e
           if [ "$status" -ne 0 ]; then
-            python3 - <<'EOF'
-from pathlib import Path
-lines = Path('/tmp/agent-test.log').read_text(errors='replace').splitlines()
-excerpt = '\n'.join(lines[-120:])
-print('::error::' + excerpt.replace('%', '%25').replace('\r', '').replace('\n', '%0A')[:15000])
-EOF
+            python3 -c "from pathlib import Path; lines=Path('/tmp/agent-test.log').read_text(errors='replace').splitlines(); excerpt='\\n'.join(lines[-120:]); print('::error::' + excerpt.replace('%','%25').replace('\\r','').replace('\\n','%0A')[:15000])"
           fi
           exit "$status"
