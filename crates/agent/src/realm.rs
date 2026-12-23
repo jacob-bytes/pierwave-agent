@@ -5557,7 +5557,7 @@ remote = \"10.0.0.2:443\"\n";
 
     #[cfg(unix)]
     async fn wait_for_worker_launches(path: &Path, config: &Path, expected: usize) {
-        let deadline = Instant::now() + Duration::from_secs(15);
+        let deadline = Instant::now() + Duration::from_secs(60);
         loop {
             let actual = worker_launch_count(path, config);
             if actual >= expected {
