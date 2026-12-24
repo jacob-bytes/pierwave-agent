@@ -546,8 +546,16 @@ impl TcManager {
         let rates = rates_from(nodes);
         if rates.is_empty() {
             // 旧规则存在时清掉并恢复原始根队列；从未应用过就一个写命令都不发。
-            if let Some(previous) = self.applied.take() {
-                self.drop_and_restore(&previous.interface);
+            // 删除失败必须保留 applied，下一次（或安全阀）继续重试，不能把仍在
+            // 网卡上的限速规则丢掉跟踪。
+            if let Some(previous) = self
+                .applied
+                .as_ref()
+                .map(|applied| applied.interface.clone())
+            {
+                if self.drop_and_restore(&previous) {
+                    self.applied = None;
+                }
             }
             self.last_error = None;
             return Ok(());
@@ -584,8 +592,15 @@ impl TcManager {
             .as_ref()
             .map(|applied| applied.interface.clone())
         {
+            if previous != interface && !self.drop_and_restore(&previous) {
+                // 旧网卡的规则还在、删除失败：直接失败，保留旧 applied 与原始
+                // root 快照让下一次重试；不能带着旧规则覆盖 tracked applied。
+                let message =
+                    format!("切换节点限速网卡前清理旧网卡 {previous} 失败，保留旧规则跟踪并重试");
+                self.last_error = Some(message.clone());
+                return Err(anyhow::anyhow!(message));
+            }
             if previous != interface {
-                self.drop_and_restore(&previous);
                 self.applied = None;
             }
         }
@@ -614,8 +629,10 @@ impl TcManager {
         for command in &plan.commands {
             if let Err(error) = (self.run)(command) {
                 // 半应用比不限速更危险：删掉半成品并把根队列恢复原状。
-                self.drop_and_restore(&interface);
-                self.applied = None;
+                // 只有删除成功才清 applied；失败就保留跟踪，交给下一轮 / 安全阀。
+                if self.drop_and_restore(&interface) {
+                    self.applied = None;
+                }
                 self.last_error = Some(format!("{error:#}"));
                 return Err(error)
                     .with_context(|| format!("应用节点限速失败（网卡 {interface}），已尝试清理"));
@@ -642,10 +659,17 @@ impl TcManager {
         }
     }
 
-    /// 主动清理（升级退出 / SIGTERM 退出前用）。失败只告警。
+    /// 主动清理（升级退出 / SIGTERM 退出前用）。失败只告警并保留 applied，
+    /// 下次清理 / 安全阀会重试（不能在失败后假装规则已经拆掉）。
     pub fn cleanup(&mut self) {
-        if let Some(applied) = self.applied.take() {
-            self.drop_and_restore(&applied.interface);
+        if let Some(interface) = self
+            .applied
+            .as_ref()
+            .map(|applied| applied.interface.clone())
+        {
+            if self.drop_and_restore(&interface) {
+                self.applied = None;
+            }
         }
     }
 
@@ -660,13 +684,15 @@ impl TcManager {
             return false;
         }
         let interface = applied.interface.clone();
-        self.applied = None;
         tracing::warn!(
             %interface,
             ttl_secs = SAFETY_TTL.as_secs(),
             "安全阀触发：超过时限没有收到主控消息，删除节点限速并恢复原始根队列"
         );
-        self.drop_and_restore(&interface);
+        // 删除成功才清 applied；失败保留，下一次安全阀检查继续重试。
+        if self.drop_and_restore(&interface) {
+            self.applied = None;
+        }
         true
     }
 
@@ -676,12 +702,16 @@ impl TcManager {
         Ok(parse_root_qdisc(&output))
     }
 
-    /// 先删自己的 handle，再恢复原始根队列。
-    fn drop_and_restore(&mut self, interface: &str) {
+    /// 先删自己的 handle，再恢复原始根队列。删除失败返回 `false` 且不恢复
+    /// 原始 root（否则会先把原始快照清掉，失败后无从重试），调用方必须保留
+    /// applied 并在下一轮 / 安全阀重试。
+    fn drop_and_restore(&mut self, interface: &str) -> bool {
         if let Err(error) = (self.run)(&delete_args(interface)) {
-            tracing::warn!(%interface, %error, "删除自己的 qdisc 失败（可能本来就不存在）");
+            tracing::warn!(%interface, %error, "删除自己的 qdisc 失败，保留 applied 等待重试");
+            return false;
         }
         self.restore_root(interface);
+        true
     }
 
     fn restore_root(&mut self, interface: &str) {
@@ -777,6 +807,7 @@ mod tests {
         fail_classes: bool,
         show_fails: Arc<AtomicBool>,
         fail_restore_params: Arc<Mutex<bool>>,
+        fail_delete: Arc<Mutex<bool>>,
     }
 
     impl FakeTc {
@@ -790,6 +821,7 @@ mod tests {
                 fail_classes: false,
                 show_fails: Arc::new(AtomicBool::new(false)),
                 fail_restore_params: Arc::new(Mutex::new(false)),
+                fail_delete: Arc::new(Mutex::new(false)),
             }
         }
 
@@ -821,6 +853,10 @@ mod tests {
             *self.fail_restore_params.lock().unwrap() = true;
         }
 
+        fn set_failing_delete(&self, failing: bool) {
+            *self.fail_delete.lock().unwrap() = failing;
+        }
+
         fn runner(&self) -> Runner {
             let calls = self.calls.clone();
             let root = self.root.clone();
@@ -828,6 +864,7 @@ mod tests {
             let fail_classes = self.fail_classes;
             let show_fails = self.show_fails.clone();
             let fail_restore_params = self.fail_restore_params.clone();
+            let fail_delete = self.fail_delete.clone();
             Box::new(move |args: &[String]| {
                 calls.lock().unwrap().push(args.to_vec());
                 let is_show = args.get(1).map(String::as_str) == Some("qdisc")
@@ -843,6 +880,12 @@ mod tests {
                 }
                 if fail_classes && args.get(1).map(String::as_str) == Some("class") {
                     return Err(io::Error::other("class boom"));
+                }
+                if *fail_delete.lock().unwrap()
+                    && args.get(1).map(String::as_str) == Some("qdisc")
+                    && args.get(2).map(String::as_str) == Some("del")
+                {
+                    return Err(io::Error::other("delete boom"));
                 }
                 // 模拟「带参数恢复被内核拒绝」：只接受裸 fq_codel。
                 if *fail_restore_params.lock().unwrap()
@@ -1081,6 +1124,47 @@ mod tests {
         // 已经拆干净后继续检查是 no-op。
         assert!(!manager.safety_check(start + Duration::from_secs(600)));
         assert_eq!(fake.calls().len(), 2);
+    }
+
+    /// 安全阀删除失败不能提前清 applied：规则仍在网卡上，必须保留跟踪并让
+    /// 下一次检查重试；删除恢复成功后才清 applied / 恢复原始 root。
+    #[test]
+    fn safety_valve_retries_after_delete_failure_and_keeps_applied() {
+        let fake = FakeTc::new();
+        let state = TempState::new();
+        let mut manager = manager(&fake, &state);
+        let start = Instant::now();
+        manager.apply(&[node(443, 100_000)], start).unwrap();
+        assert!(manager.is_applied());
+        fake.clear_calls();
+
+        fake.set_failing_delete(true);
+        assert!(manager.safety_check(start + Duration::from_secs(31)));
+        assert!(
+            manager.is_applied(),
+            "删除失败后 applied 必须保留，否则规则会永久脱离安全阀跟踪"
+        );
+        let calls = fake.calls();
+        assert_eq!(
+            calls,
+            vec![delete_args("eth0")],
+            "失败这一轮只尝试删除：{calls:?}"
+        );
+        assert!(
+            !read_state(&state).is_empty(),
+            "删除失败时不能清掉原始 root 快照，重试后还要靠它恢复"
+        );
+
+        // 下一次检查（TTL 已过）重试删除并成功恢复。
+        fake.set_failing_delete(false);
+        fake.clear_calls();
+        assert!(manager.safety_check(start + Duration::from_secs(32)));
+        assert!(!manager.is_applied(), "删除成功后必须清 applied");
+        let calls = fake.calls();
+        assert_eq!(calls.len(), 2, "重试 = 删 handle + 恢复 root：{calls:?}");
+        assert_eq!(calls[0], delete_args("eth0"));
+        assert_eq!(restore_kind(&calls[1]), Some("fq_codel"));
+        assert!(read_state(&state).is_empty());
     }
 
     #[test]

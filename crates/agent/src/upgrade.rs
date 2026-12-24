@@ -610,6 +610,23 @@ pub async fn run<D: Downloader + ?Sized>(
         ));
     }
 
+    // 暂存的必须是计划版本本身：下载清单 / 路径绑定只能证明「文件来自
+    // 目标版本的目录」，不能证明二进制自报的版本一致（旧产物、误打包都
+    // 可能署名正确却版本不符）。在备份 / rename 之前直接执行新二进制
+    // `--version`；失败、超时、无版本输出或不等于 plan.version 一律拒绝，
+    // 清掉 staging / pending，线上文件与备份保持原样。
+    if let Err(error) = verify_staged_binary_version(&new_path, &plan.version).await {
+        cleanup_staging(&new_path, &pending_marker, &helper_path);
+        return Err(error);
+    }
+    if stop_requested(ctx) {
+        cleanup_staging(&new_path, &pending_marker, &helper_path);
+        tracing::warn!("升级在版本校验后被撤销/停服停止，已清理暂存文件 / upgrade stopped after version check; staging cleaned up");
+        return Err(anyhow!(
+            "升级已停止（撤销/停服），已清理暂存文件 / upgrade stopped after version check; staging cleaned up"
+        ));
+    }
+
     let backup_path = with_suffix(&ctx.current_exe, BACKUP_SUFFIX);
     if let Err(e) = publish_backup(&ctx.current_exe, &backup_path) {
         cleanup_staging(&new_path, &pending_marker, &helper_path);
@@ -782,6 +799,62 @@ fn stage_binary(path: &Path, bytes: &[u8]) -> Result<()> {
         let _ = std::fs::remove_file(path);
     }
     result
+}
+
+/// 新二进制 `--version` 探测的超时；正常 agent 只打印一行版本立刻退出，
+/// 10s 足够覆盖慢机器 / 首次 exec 的磁盘读取，也避免卡死的二进制无限阻塞。
+const STAGED_VERSION_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// 去掉可选的 `v` / `V` 前缀，便于比较计划版本与二进制自报版本。
+fn normalize_cli_version(raw: &str) -> &str {
+    let trimmed = raw.trim();
+    trimmed
+        .strip_prefix('v')
+        .or_else(|| trimmed.strip_prefix('V'))
+        .unwrap_or(trimmed)
+}
+
+/// 在执行 rename 之前核对暂存二进制自报的版本：`--version` 必须成功退出，
+/// 输出一行版本号，且语义上等于升级计划的目标版本。任何异常都拒绝升级。
+async fn verify_staged_binary_version(path: &Path, expected: &str) -> Result<()> {
+    let mut command = tokio::process::Command::new(path);
+    command
+        .arg("--version")
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .kill_on_drop(true);
+    let output = match tokio::time::timeout(STAGED_VERSION_TIMEOUT, command.output()).await {
+        Ok(Ok(output)) => output,
+        Ok(Err(error)) => {
+            bail!(
+                "无法执行新二进制 `--version`（{}）：{error}；拒绝替换 / failed to run the staged binary --version; refusing to replace",
+                path.display()
+            )
+        }
+        Err(_) => bail!(
+            "新二进制 `--version` 超时（{}s），拒绝替换 / staged binary --version timed out after {}s; refusing to replace",
+            STAGED_VERSION_TIMEOUT.as_secs(),
+            STAGED_VERSION_TIMEOUT.as_secs()
+        ),
+    };
+    if !output.status.success() {
+        let detail = crate::command_output(&output);
+        bail!(
+            "新二进制 `--version` 失败（{}）：{detail}；拒绝替换 / staged binary --version failed; refusing to replace",
+            output.status
+        );
+    }
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let Some(line) = stdout.lines().map(str::trim).find(|line| !line.is_empty()) else {
+        bail!("新二进制 `--version` 没有输出版本号，拒绝替换 / staged binary --version printed no version; refusing to replace");
+    };
+    if normalize_cli_version(line) != normalize_cli_version(expected) {
+        bail!(
+            "新二进制版本与升级计划不一致：期望 {expected}，实际 {line}，拒绝替换 / staged binary version mismatch: expected {expected}, got {line}; refusing to replace"
+        );
+    }
+    Ok(())
 }
 
 /// 原子备份：先写 `.bak.tmp` 并核对长度，再 rename 成 `.bak`。
@@ -1393,6 +1466,14 @@ mod tests {
         live
     }
 
+    /// 伪装成一个可执行的 agent：`--version` 打印给定版本，其余参数直接退出 0。
+    fn versioned_asset(version: &str) -> Vec<u8> {
+        format!(
+            "#!/bin/sh\nif [ \"$1\" = \"--version\" ]; then\n  echo {version}\n  exit 0\nfi\nexit 0\n"
+        )
+        .into_bytes()
+    }
+
     #[tokio::test]
     async fn same_or_older_version_is_noop() {
         let dir = TempDir::new();
@@ -1634,13 +1715,13 @@ mod tests {
         let live = live_binary(&dir);
         let state = dir.path().join("state");
         let (secret, public) = keypair();
-        let asset = b"new-agent";
-        let (manifest, sig) = signed_manifest(&secret, ASSET, asset);
+        let asset = versioned_asset("0.6.0");
+        let (manifest, sig) = signed_manifest(&secret, ASSET, &asset);
         let target = plan("0.6.0");
         let downloader = FakeDownloader::new()
             .with(&target.sums_url, manifest)
             .with(&target.sig_url, sig)
-            .with(&target.asset_url, asset);
+            .with(&target.asset_url, asset.clone());
 
         let marker = dir.path().join("restart-started");
         let script = dir.path().join("restart.sh");
@@ -1741,14 +1822,14 @@ mod tests {
         let live = live_binary(&dir);
         let state = dir.path().join("state");
         let (secret, public) = keypair();
-        let asset = b"new-agent";
-        let (manifest, sig) = signed_manifest(&secret, ASSET, asset);
+        let asset = versioned_asset("0.6.0");
+        let (manifest, sig) = signed_manifest(&secret, ASSET, &asset);
         let target = plan("0.6.0");
 
         let downloader = FakeDownloader::new()
             .with(&target.sums_url, manifest)
             .with(&target.sig_url, sig)
-            .with(&target.asset_url, asset);
+            .with(&target.asset_url, asset.clone());
         let ctx = context(&live, &state, "0.5.0", &public);
         let outcome = run(&target, &ctx, &downloader).await.unwrap();
 
@@ -1774,6 +1855,93 @@ mod tests {
         assert!(!state.join(OK_MARKER_FILE).exists(), "Ack 之前不能写 ok");
     }
 
+    /// 清单 / URL 都指向 0.6.0，但二进制自报 0.5.9：必须在 rename 前拒绝，
+    /// 线上文件不动、staging 与 pending 清干净、不写持久失败冷却。
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn staged_binary_with_wrong_version_is_rejected_without_replacing_live() {
+        let dir = TempDir::new();
+        let live = live_binary(&dir);
+        let state = dir.path().join("state");
+        let (secret, public) = keypair();
+        let asset = versioned_asset("0.5.9");
+        let (manifest, sig) = signed_manifest(&secret, ASSET, &asset);
+        let target = plan("0.6.0");
+        let downloader = FakeDownloader::new()
+            .with(&target.sums_url, manifest)
+            .with(&target.sig_url, sig)
+            .with(&target.asset_url, asset);
+        let ctx = context(&live, &state, "0.5.0", &public);
+
+        let error = run(&target, &ctx, &downloader).await.unwrap_err();
+        let message = format!("{error:#}");
+        assert!(
+            message.contains("版本") || message.contains("version"),
+            "错误必须说明版本不匹配：{message}"
+        );
+        assert_eq!(read(&live), b"old-agent", "错版本二进制绝不能替换线上文件");
+        assert!(
+            !with_suffix(&live, NEW_SUFFIX).exists(),
+            "拒绝后必须清掉暂存 .new"
+        );
+        assert!(
+            !state.join(PENDING_MARKER_FILE).exists(),
+            "拒绝后必须清掉 pending"
+        );
+        assert!(
+            !state.join(FAILED_MARKER_FILE).exists(),
+            "版本不符只走内存退避，不能写持久失败冷却"
+        );
+        assert!(
+            !with_suffix(&live, BACKUP_SUFFIX).exists(),
+            "版本校验应在备份前失败，不能留下无用的 .bak"
+        );
+    }
+
+    /// 旧二进制没有 `--version`（执行失败 / 无版本输出）同样拒绝替换。
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn staged_binary_without_version_support_is_rejected() {
+        let dir = TempDir::new();
+        let live = live_binary(&dir);
+        let state = dir.path().join("state");
+        let (secret, public) = keypair();
+        let asset = b"#!/bin/sh\nexit 1\n";
+        let (manifest, sig) = signed_manifest(&secret, ASSET, asset);
+        let target = plan("0.6.0");
+        let downloader = FakeDownloader::new()
+            .with(&target.sums_url, manifest)
+            .with(&target.sig_url, sig)
+            .with(&target.asset_url, asset.to_vec());
+        let ctx = context(&live, &state, "0.5.0", &public);
+
+        let error = run(&target, &ctx, &downloader).await.unwrap_err();
+        let message = format!("{error:#}");
+        assert!(message.contains("--version"), "{message}");
+        assert_eq!(read(&live), b"old-agent");
+        assert!(!with_suffix(&live, NEW_SUFFIX).exists());
+        assert!(!state.join(PENDING_MARKER_FILE).exists());
+        assert!(!state.join(FAILED_MARKER_FILE).exists());
+
+        // 退出码 0 但输出没有版本号同样拒绝。
+        let empty_output = b"#!/bin/sh\nexit 0\n";
+        let (manifest, sig) = signed_manifest(&secret, ASSET, empty_output);
+        let downloader = FakeDownloader::new()
+            .with(&target.sums_url, manifest)
+            .with(&target.sig_url, sig)
+            .with(&target.asset_url, empty_output.to_vec());
+        let error = run(&target, &ctx, &downloader).await.unwrap_err();
+        let message = format!("{error:#}");
+        assert!(
+            message.contains("没有输出版本号") || message.contains("no version"),
+            "空输出必须明确按无版本号拒绝：{message}"
+        );
+        assert_eq!(read(&live), b"old-agent");
+        assert!(!with_suffix(&live, NEW_SUFFIX).exists());
+        assert!(!state.join(PENDING_MARKER_FILE).exists());
+        assert!(!state.join(FAILED_MARKER_FILE).exists());
+    }
+
     #[tokio::test]
     async fn restart_command_failure_does_not_roll_back_verified_binary() {
         // systemctl restart 可能把自己所在的 cgroup 一起停掉，于是返回非 0。
@@ -1782,13 +1950,13 @@ mod tests {
         let live = live_binary(&dir);
         let state = dir.path().join("state");
         let (secret, public) = keypair();
-        let asset = b"new-agent";
-        let (manifest, sig) = signed_manifest(&secret, ASSET, asset);
+        let asset = versioned_asset("0.6.0");
+        let (manifest, sig) = signed_manifest(&secret, ASSET, &asset);
         let target = plan("0.6.0");
         let downloader = FakeDownloader::new()
             .with(&target.sums_url, manifest)
             .with(&target.sig_url, sig)
-            .with(&target.asset_url, asset);
+            .with(&target.asset_url, asset.clone());
         let mut ctx = context(&live, &state, "0.5.0", &public);
         ctx.restart_command = "false".into();
 

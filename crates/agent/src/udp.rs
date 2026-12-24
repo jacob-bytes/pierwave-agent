@@ -31,6 +31,8 @@ use tokio::sync::watch;
 use tokio::task::JoinHandle;
 use tokio::time::timeout;
 
+use crate::forward::TrafficCounters;
+
 /// 会话空闲多久回收（沿用 realm 的默认 UDP 超时量级）。
 pub(crate) const SESSION_IDLE: Duration = Duration::from_secs(60);
 /// 会话回收任务的扫描周期。
@@ -195,6 +197,9 @@ struct UdpInner {
     /// 测试专用建连闸门：生产恒为 `None`。测试可把它占满来模拟
     /// 「新客户端 DNS/connect 很慢」，验证旧客户端数据报仍被处理。
     connect_gate: Option<Arc<tokio::sync::Semaphore>>,
+    /// 与 TCP 共用的双向字节计数器：客户端 → 上游记 inbound，
+    /// 上游 → 客户端记 outbound；`both` 规则两个协议累加到同一组原子量。
+    traffic: TrafficCounters,
     /// 会话活跃时间的基准点；表里只存相对毫秒数。
     epoch: Instant,
 }
@@ -208,6 +213,7 @@ pub(crate) async fn start(
     port: u16,
     targets: Arc<[ForwardTarget]>,
     connect_failures: Arc<AtomicU64>,
+    traffic: TrafficCounters,
 ) -> io::Result<UdpForward> {
     start_with_limits(
         id,
@@ -215,6 +221,7 @@ pub(crate) async fn start(
         port,
         targets,
         connect_failures,
+        traffic,
         Limits::default(),
     )
     .await
@@ -226,17 +233,30 @@ async fn start_with_limits(
     port: u16,
     targets: Arc<[ForwardTarget]>,
     connect_failures: Arc<AtomicU64>,
+    traffic: TrafficCounters,
     limits: Limits,
 ) -> io::Result<UdpForward> {
-    start_with_limits_and_gate(id, bind_host, port, targets, connect_failures, limits, None).await
+    start_with_limits_and_gate(
+        id,
+        bind_host,
+        port,
+        targets,
+        connect_failures,
+        traffic,
+        limits,
+        None,
+    )
+    .await
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn start_with_limits_and_gate(
     id: String,
     bind_host: &str,
     port: u16,
     targets: Arc<[ForwardTarget]>,
     connect_failures: Arc<AtomicU64>,
+    traffic: TrafficCounters,
     limits: Limits,
     connect_gate: Option<Arc<tokio::sync::Semaphore>>,
 ) -> io::Result<UdpForward> {
@@ -254,6 +274,7 @@ async fn start_with_limits_and_gate(
         listener: Arc::new(listener),
         targets,
         connect_failures,
+        traffic,
         sessions: Mutex::new(SessionTable::default()),
         limits,
         connect_gate,
@@ -417,6 +438,7 @@ impl UdpInner {
             self.listener.clone(),
             last_active_ms.clone(),
             self.epoch,
+            self.traffic.clone(),
         ));
         let previous = self.lock_sessions().insert(
             client,
@@ -498,6 +520,7 @@ impl UdpInner {
             self.listener.clone(),
             last_active_ms.clone(),
             self.epoch,
+            self.traffic.clone(),
         ));
         let (buffered, previous, orphan_reader) = {
             let mut table = self.lock_sessions();
@@ -526,14 +549,22 @@ impl UdpInner {
             previous.shutdown().await;
         }
         for payload in buffered {
-            if let Err(error) = upstream.send(&payload).await {
-                // 单个包发不出去只丢这个包：会话与后续数据报保留。
-                tracing::debug!(
-                    id = %self.id,
-                    %client,
-                    %error,
-                    "UDP 建连期间缓存的数据报转发失败"
-                );
+            match upstream.send(&payload).await {
+                Ok(_) => {
+                    // 建连期间缓存的数据报在真正写向上游后才计入 inbound。
+                    self.traffic
+                        .inbound
+                        .fetch_add(payload.len() as u64, Ordering::Relaxed);
+                }
+                Err(error) => {
+                    // 单个包发不出去只丢这个包：会话与后续数据报保留。
+                    tracing::debug!(
+                        id = %self.id,
+                        %client,
+                        %error,
+                        "UDP 建连期间缓存的数据报转发失败"
+                    );
+                }
             }
         }
         let target_label = self
@@ -588,15 +619,24 @@ async fn receive_loop(inner: Arc<UdpInner>, mut shutdown: watch::Receiver<bool>)
                 // 0 字节数据报在 UDP 里是合法的（部分游戏拿它做心跳），照常转发。
                 match inner.classify_datagram(client, &buf[..size]) {
                     DatagramAction::Send(upstream) => {
-                        if let Err(error) = upstream.send(&buf[..size]).await {
-                            // 单个包发不出去（EMSGSIZE / 目标临时不可达）只丢这个包：
-                            // 会话保留，等上层的重传，绝不 panic、也不关监听。
-                            tracing::debug!(
-                                id = %inner.id,
-                                %client,
-                                %error,
-                                "UDP 数据报转发到上游失败"
-                            );
+                        match upstream.send(&buf[..size]).await {
+                            Ok(_) => {
+                                // 只统计真正写向上游的 payload 字节；失败/丢弃的不计。
+                                inner
+                                    .traffic
+                                    .inbound
+                                    .fetch_add(size as u64, Ordering::Relaxed);
+                            }
+                            Err(error) => {
+                                // 单个包发不出去（EMSGSIZE / 目标临时不可达）只丢这个包：
+                                // 会话保留，等上层的重传，绝不 panic、也不关监听。
+                                tracing::debug!(
+                                    id = %inner.id,
+                                    %client,
+                                    %error,
+                                    "UDP 数据报转发到上游失败"
+                                );
+                            }
                         }
                     }
                     DatagramAction::Buffered | DatagramAction::Rejected => {}
@@ -665,6 +705,7 @@ async fn read_upstream(
     listener: Arc<UdpSocket>,
     last_active_ms: Arc<AtomicU64>,
     epoch: Instant,
+    traffic: TrafficCounters,
 ) {
     let mut buf = vec![0u8; SESSION_BUFFER];
     loop {
@@ -674,10 +715,15 @@ async fn read_upstream(
                     u64::try_from(epoch.elapsed().as_millis()).unwrap_or(u64::MAX),
                     Ordering::Relaxed,
                 );
-                if let Err(error) = listener.send_to(&buf[..size], client).await {
-                    // 客户端已经走了（ICMP port unreachable 等）不是会话错误：
-                    // 继续读，让空闲回收来收尾。
-                    tracing::debug!(%id, %client, %error, "UDP 回包写回客户端失败");
+                match listener.send_to(&buf[..size], client).await {
+                    Ok(_) => {
+                        traffic.outbound.fetch_add(size as u64, Ordering::Relaxed);
+                    }
+                    Err(error) => {
+                        // 客户端已经走了（ICMP port unreachable 等）不是会话错误：
+                        // 继续读，让空闲回收来收尾。写回失败的包不计 outbound。
+                        tracing::debug!(%id, %client, %error, "UDP 回包写回客户端失败");
+                    }
                 }
             }
             // 目标没人在监听时，内核会把 ICMP unreachable 报成这两个错误。
@@ -852,6 +898,7 @@ mod tests {
             0,
             targets(&[target]),
             failures(),
+            TrafficCounters::default(),
             limits,
         )
         .await
@@ -1033,6 +1080,7 @@ mod tests {
             0,
             targets(&[echo_a, echo_b]),
             failures(),
+            TrafficCounters::default(),
             Limits::default(),
         )
         .await
@@ -1130,6 +1178,7 @@ mod tests {
             0,
             targets(&[echo]),
             failures(),
+            TrafficCounters::default(),
             Limits {
                 idle: SESSION_IDLE,
                 max_sessions: 2,
@@ -1174,6 +1223,7 @@ mod tests {
             0,
             Arc::from(Vec::new()),
             failures(),
+            TrafficCounters::default(),
             Limits::default(),
         )
         .await
@@ -1194,6 +1244,7 @@ mod tests {
             port,
             targets(&[echo]),
             failures(),
+            TrafficCounters::default(),
             Limits::default(),
         )
         .await
@@ -1335,6 +1386,7 @@ mod tests {
             0,
             targets(&[echo]),
             failures(),
+            TrafficCounters::default(),
             Limits::default(),
             Some(Arc::clone(&gate)),
         )
@@ -1399,6 +1451,7 @@ mod tests {
             0,
             targets(&[echo]),
             failures(),
+            TrafficCounters::default(),
             Limits::default(),
             Some(Arc::clone(&gate)),
         )

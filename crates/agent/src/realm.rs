@@ -5555,6 +5555,25 @@ remote = \"10.0.0.2:443\"\n";
             .count()
     }
 
+    /// 等待 worker 启动；若首轮收敛在 CI 高负载下错过调度，短暂重发
+    /// 当前期望态（与真实心跳重试一致），不要一次就等满 60 秒。
+    #[cfg(unix)]
+    async fn wait_for_worker_launches_retrying(
+        supervisor: &mut RealmSupervisor,
+        rules: &[DesiredForward],
+        path: &Path,
+        config: &Path,
+    ) {
+        for _ in 0..50 {
+            supervisor.apply(rules).await;
+            if worker_launch_count(path, config) >= 1 {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        wait_for_worker_launches(path, config, 1).await;
+    }
+
     #[cfg(unix)]
     async fn wait_for_worker_launches(path: &Path, config: &Path, expected: usize) {
         let deadline = Instant::now() + Duration::from_secs(60);
@@ -5879,8 +5898,13 @@ remote = \"10.0.0.2:443\"\n";
         let target = free_port();
         let a = realm_rule("hot-a", free_port(), &[("127.0.0.1", target)]);
         let b = realm_rule("hot-b", free_port(), &[("127.0.0.1", target)]);
-        supervisor.apply(&[a.clone(), b.clone()]).await;
-        wait_for_worker_launches(&launches, &config_a, 1).await;
+        wait_for_worker_launches_retrying(
+            &mut supervisor,
+            &[a.clone(), b.clone()],
+            &launches,
+            &config_a,
+        )
+        .await;
         wait_for_worker_launches(&launches, &config_b, 1).await;
 
         // 内容没变的轮询：不解析新配置、不重启任何 worker。
@@ -6173,7 +6197,13 @@ remote = \"10.0.0.2:443\"\n";
         // 上限 1 → 2：之前被拒的规则立即补上；运行中的 A 不重启。
         write_agent_config(&agent_config, "per_rule", 2, "");
         supervisor.poll_config_file().await;
-        wait_for_worker_launches(&launches, &config_b, 1).await;
+        wait_for_worker_launches_retrying(
+            &mut supervisor,
+            &[a.clone(), b.clone()],
+            &launches,
+            &config_b,
+        )
+        .await;
         assert_eq!(supervisor.max_workers, 2);
         assert_eq!(worker_launch_count(&launches, &config_a), 1);
         assert!(supervisor

@@ -19,12 +19,14 @@
 use std::collections::{HashMap, HashSet};
 use std::io;
 use std::net::SocketAddr;
+use std::pin::Pin;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
+use std::task::{Context, Poll};
 use std::time::{Duration, Instant};
 
 use pierwave_proto::{DesiredForward, ForwardStatus, ForwardStrategy, ForwardTarget, TargetProbe};
-use tokio::io::{copy_bidirectional, AsyncWriteExt};
+use tokio::io::{copy_bidirectional, AsyncWrite, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::{mpsc, oneshot};
 use tokio::task::JoinHandle;
@@ -74,8 +76,9 @@ struct StatusState {
     /// 规则 id → 选路策略。心跳据此判断要不要给目标打「当前选中」标记（协议 30）；
     /// 轮询 / 哈希 / 加权 / 最少连接没有唯一选中项，`current` 会返回 `None`。
     strategies: HashMap<String, ForwardStrategy>,
-    /// 规则 id → TCP 双向累计字节。只在 `native` 且有 TCP 监听时存在；
-    /// UDP-only / realm / nftables 没有这里的条目，心跳上报 null。
+    /// 规则 id → 双向累计字节（native 的 TCP 与 UDP 共用同一组计数器，
+    /// `both` 规则两个协议的总和）。只有 run 中的 native 规则有条目；
+    /// realm / nftables 没有，心跳上报 null。
     traffic: HashMap<String, TrafficCounters>,
     /// 规则 id → 自监听启动以来的目标探测累计次数 / 失败次数。
     ///
@@ -92,13 +95,16 @@ struct ProbeCounters {
     failures: u64,
 }
 
-/// 一条 native 转发规则的累计字节计数器（连接任务写、心跳读）。
+/// 一条 native 转发规则的累计字节计数器（连接 / UDP 会话任务写、心跳读）。
+///
+/// `inbound` = 客户端 → 目标，`outbound` = 目标 → 客户端；TCP 与 UDP
+/// 共用同一组原子量，`both` 规则上报的是两种协议的合计。
 #[derive(Debug, Clone, Default)]
-struct TrafficCounters {
+pub(crate) struct TrafficCounters {
     /// 客户端 → 目标（handle_connection 里 `copy_bidirectional` 的第一项）。
-    inbound: Arc<AtomicU64>,
+    pub(crate) inbound: Arc<AtomicU64>,
     /// 目标 → 客户端。
-    outbound: Arc<AtomicU64>,
+    pub(crate) outbound: Arc<AtomicU64>,
 }
 
 /// 一条规则绑定失败后的退避状态。
@@ -817,7 +823,17 @@ impl ForwardSupervisor {
                 let port = running.bound_port;
                 let targets = running.runtime.targets.clone();
                 let failures = running.runtime.connect_failures.clone();
-                match udp::start(spec.id.clone(), &bind_host, port, targets, failures).await {
+                let traffic = running.runtime.traffic.clone();
+                match udp::start(
+                    spec.id.clone(),
+                    &bind_host,
+                    port,
+                    targets,
+                    failures,
+                    traffic,
+                )
+                .await
+                {
                     Ok(forward) => {
                         running.udp = Some(forward);
                         // 带 UDP 的规则不再用 TCP 目标探测做健康门控。
@@ -975,6 +991,9 @@ impl ForwardSupervisor {
             // `protocol = udp / both`：在同一个端口号上绑 UDP socket。
             // 任一被选中的协议绑定失败都算这条规则没起来（listening=false），
             // 不会留下「TCP 通了但 UDP 没通」这种自相矛盾的状态。
+            // TCP / UDP 共用同一组计数器（`both` 为两协议合计）；规则监听
+            // 重建时才由上层 clear_traffic 丢弃旧值。
+            let traffic = self.status.register_traffic(&spec.id);
             let udp_forward = if wants_udp {
                 let udp_listen = Self::host_port(&bind_host, i64::from(bound_port));
                 match udp::start(
@@ -983,6 +1002,7 @@ impl ForwardSupervisor {
                     bound_port,
                     targets.clone(),
                     failures.clone(),
+                    traffic.clone(),
                 )
                 .await
                 {
@@ -996,6 +1016,9 @@ impl ForwardSupervisor {
                         // 释放已经绑上的 TCP 监听，避免占着端口却报失败。
                         drop(listener);
                         self.record_bind_failure(spec, &udp_listen, reason);
+                        // 绑定失败不算在跑：清掉刚注册的 0 值计数器，保持
+                        // 「非运行规则没有流量数据源」的旧语义。
+                        self.status.clear_traffic(&spec.id);
                         continue;
                     }
                 }
@@ -1004,19 +1027,13 @@ impl ForwardSupervisor {
             };
             if !wants_tcp && udp_forward.is_none() {
                 self.record_bind_failure(spec, &listen, "协议模式没有可监听的协议".into());
+                self.status.clear_traffic(&spec.id);
                 continue;
             }
 
             // 探测请求：连接失败时 accept 侧只发一个下标，
             // 由探测循环立即补测该目标（不必等 30 秒周期）。
             let (probe_tx, probe_rx) = mpsc::unbounded_channel();
-            // TCP 监听才有字节可计；UDP-only 规则显式清掉旧计数器。
-            let traffic = if wants_tcp {
-                self.status.register_traffic(&spec.id)
-            } else {
-                self.status.clear_traffic(&spec.id);
-                TrafficCounters::default()
-            };
             let runtime = ForwardRuntime {
                 id: spec.id.clone(),
                 targets: targets.clone(),
@@ -1353,19 +1370,30 @@ async fn handle_connection(runtime: ForwardRuntime, client: TcpStream, peer: Soc
         return;
     };
     let target_label = format!("{}:{}", target.host, target.port);
+    // 计数在 copy 过程中逐块写进原子量（见 `CountingWriter`），连接半途
+    // 断开 / RST / 超时也会留下已转发字节；这里只记录这条连接的增量用于日志。
+    let inbound_before = runtime.traffic.inbound.load(Ordering::Relaxed);
+    let outbound_before = runtime.traffic.outbound.load(Ordering::Relaxed);
     match proxy(
         client,
         target.connect_host(),
         target.port,
         runtime.proxy_protocol,
+        &runtime.traffic,
     )
     .await
     {
-        Ok((up, down)) => {
-            // 累计字节：up = 客户端 → 目标（入方向），down = 目标 → 客户端。
-            // 心跳只读原子量，不阻塞连接收尾。
-            runtime.traffic.inbound.fetch_add(up, Ordering::Relaxed);
-            runtime.traffic.outbound.fetch_add(down, Ordering::Relaxed);
+        Ok(()) => {
+            let up = runtime
+                .traffic
+                .inbound
+                .load(Ordering::Relaxed)
+                .saturating_sub(inbound_before);
+            let down = runtime
+                .traffic
+                .outbound
+                .load(Ordering::Relaxed)
+                .saturating_sub(outbound_before);
             tracing::debug!(
                 id = %runtime.id,
                 target = %target_label,
@@ -1378,7 +1406,8 @@ async fn handle_connection(runtime: ForwardRuntime, client: TcpStream, peer: Soc
         }
         Err(error) => {
             let count = runtime.connect_failures.fetch_add(1, Ordering::Relaxed) + 1;
-            // 目标不可达 / 超时 / 半路断开都走这里：只计数 + 日志，
+            // 目标不可达 / 超时 / 半路断开都走这里：已写出的字节在 copy 过程中
+            // 已经计入原子量（不会因走错误分支而丢），这里只记失败 + 日志，
             // 客户端连接随函数返回被关闭；不在这里换目标重试。
             tracing::warn!(
                 id = %runtime.id,
@@ -1445,19 +1474,58 @@ async fn write_proxy_header(
     upstream.flush().await
 }
 
+/// 在**成功写出**的每一块字节上增加计数的 `AsyncWrite` 包装。
+///
+/// 用写出而不是读入计数：只有真正写进对端 socket 的字节才算「已转发」，
+/// 写失败（连接被 RST / 超时）前已写出的部分仍保留；计数逐块原子累加，
+/// 所以连接半途被中断时也能把已转字节计入，不必等 copy 正常返回。
+struct CountingWriter<W> {
+    inner: W,
+    counter: Arc<AtomicU64>,
+}
+
+impl<W: AsyncWrite + Unpin> AsyncWrite for CountingWriter<W> {
+    fn poll_write(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &[u8],
+    ) -> Poll<io::Result<usize>> {
+        let this = self.get_mut();
+        match Pin::new(&mut this.inner).poll_write(cx, buf) {
+            Poll::Ready(Ok(size)) => {
+                if size > 0 {
+                    this.counter.fetch_add(size as u64, Ordering::Relaxed);
+                }
+                Poll::Ready(Ok(size))
+            }
+            other => other,
+        }
+    }
+
+    fn poll_flush(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.get_mut().inner).poll_flush(cx)
+    }
+
+    fn poll_shutdown(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.get_mut().inner).poll_shutdown(cx)
+    }
+}
+
 /// 一条连接：连目标 →（可选）写 PROXY v2 头 → 双向拷贝。
 ///
 /// 头只在 `proxy_protocol = true` 时写一次，位置严格在目标连接建立之后、
 /// 任何客户端载荷之前；关闭时一个字节也不多发，报文与升级前完全一致。
 /// 头的 dst 用入口连接的 `local_addr()`，不是上游目标地址。
-/// 任一方向结束/出错都由 `copy_bidirectional` 收尾。
+/// 任一方向结束/出错都由 `copy_bidirectional` 收尾；两个方向各自包一层
+/// [`CountingWriter`]，每成功写出一块就原子累加，成功、客户端断开、RST、
+/// 超时中断都只计已经写出的字节（不重复）。
 async fn proxy(
     client: TcpStream,
     target_host: &str,
     target_port: i64,
     proxy_protocol: bool,
-) -> io::Result<(u64, u64)> {
-    let mut client = client;
+    traffic: &TrafficCounters,
+) -> io::Result<()> {
     let port = u16::try_from(target_port).map_err(|_| {
         io::Error::new(
             io::ErrorKind::InvalidInput,
@@ -1486,7 +1554,26 @@ async fn proxy(
         let source = client.peer_addr()?;
         write_proxy_header(source, client.local_addr(), &mut upstream).await?;
     }
-    copy_bidirectional(&mut client, &mut upstream).await
+    // 拆成读 / 写半部，分别把「写向目标」的字节记到 inbound、把「写向客户端」
+    // 的字节记到 outbound。`copy_bidirectional` 仍然负责半关闭（FIN）语义。
+    let (client_read, client_write) = client.into_split();
+    let (upstream_read, upstream_write) = upstream.into_split();
+    let mut client_io = tokio::io::join(
+        client_read,
+        CountingWriter {
+            inner: client_write,
+            counter: Arc::clone(&traffic.outbound),
+        },
+    );
+    let mut upstream_io = tokio::io::join(
+        upstream_read,
+        CountingWriter {
+            inner: upstream_write,
+            counter: Arc::clone(&traffic.inbound),
+        },
+    );
+    copy_bidirectional(&mut client_io, &mut upstream_io).await?;
+    Ok(())
 }
 
 #[cfg(test)]
@@ -1648,6 +1735,35 @@ mod tests {
         }
     }
 
+    /// 等一条规则的累计字节**恰好**等于期望值（用来断言没有重复计数）。
+    async fn wait_for_traffic_exact(
+        supervisor: &ForwardSupervisor,
+        id: &str,
+        expected_in: u64,
+        expected_out: u64,
+    ) -> ForwardStatus {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            if let Some(status) = supervisor
+                .status_handle()
+                .snapshot()
+                .into_iter()
+                .find(|status| status.id == id)
+            {
+                if status.traffic_in == Some(expected_in)
+                    && status.traffic_out == Some(expected_out)
+                {
+                    return status;
+                }
+            }
+            assert!(
+                Instant::now() < deadline,
+                "等待 {id} 的流量累计恰为 ({expected_in}, {expected_out}) 超时"
+            );
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    }
+
     /// 等探测任务写回 target_ok（首次探测是立即执行的，通常几十毫秒内完成）。
     async fn wait_for_target_ok(supervisor: &ForwardSupervisor, id: &str) -> Option<bool> {
         let deadline = Instant::now() + Duration::from_secs(5);
@@ -1751,6 +1867,86 @@ mod tests {
         assert!(
             status.traffic_out.unwrap() > b"hello forward".len() as u64,
             "出方向至少包含 tag + 回显"
+        );
+    }
+
+    /// 被客户端 RST 半途打断的下载：已经写出的字节必须立即计入 outbound，
+    /// 不能只在 copy_bidirectional 正常返回 Ok 时才累加。
+    #[allow(deprecated)] // 用 SO_LINGER=0 触发 RST 才能确定性地模拟半途中断
+    #[tokio::test]
+    async fn interrupted_tcp_download_still_counts_bytes_already_sent() {
+        // 目标持续回写数据，不读客户端 → 客户端读一部分后 RST 即可模拟中断。
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let target = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            loop {
+                let Ok((mut stream, _)) = listener.accept().await else {
+                    break;
+                };
+                tokio::spawn(async move {
+                    let chunk = vec![b'x'; 64 * 1024];
+                    while stream.write_all(&chunk).await.is_ok() {
+                        // 持续发送，直到客户端 RST 让 write 失败。
+                    }
+                });
+            }
+        });
+
+        let mut supervisor = ForwardSupervisor::new("127.0.0.1");
+        supervisor.apply(&[rule("fwd-rst", 0, target)]).await;
+        let port = supervisor.bound_port("fwd-rst").unwrap();
+
+        const READ_PER_CONNECTION: u64 = 8 * 1024;
+        for round in 0..5 {
+            let mut client = TcpStream::connect(("127.0.0.1", port)).await.unwrap();
+            let mut buf = vec![0u8; READ_PER_CONNECTION as usize];
+            timeout(Duration::from_secs(3), client.read_exact(&mut buf))
+                .await
+                .expect("等下载数据超时")
+                .expect("客户端必须读到字节");
+            // 连接仍然开着时就应看到计数（逐块累计，不等连接收尾）。
+            wait_for_traffic(
+                &supervisor,
+                "fwd-rst",
+                0,
+                (round + 1) as u64 * READ_PER_CONNECTION,
+            )
+            .await;
+            // SO_LINGER=0 → close 发 RST，模拟半途被客户端强行中断。
+            client.set_linger(Some(Duration::ZERO)).unwrap();
+            drop(client);
+        }
+        let status = wait_for_traffic(&supervisor, "fwd-rst", 0, 5 * READ_PER_CONNECTION).await;
+        assert!(
+            status.traffic_in == Some(0),
+            "目标没有读客户端数据，入方向不能误计"
+        );
+        assert!(
+            status.traffic_out.unwrap() >= 5 * READ_PER_CONNECTION,
+            "5 次半途断开必须覆盖每次已经读到的字节"
+        );
+        server.abort();
+    }
+
+    /// 失败的目标建连（TCP connect refused）不能计入任何字节。
+    #[tokio::test]
+    async fn failed_tcp_connect_counts_no_bytes() {
+        let closed = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let target = closed.local_addr().unwrap();
+        drop(closed);
+        let mut supervisor = ForwardSupervisor::new("127.0.0.1");
+        supervisor.apply(&[rule("fwd-refused", 0, target)]).await;
+        let port = supervisor.bound_port("fwd-refused").unwrap();
+
+        let mut client = TcpStream::connect(("127.0.0.1", port)).await.unwrap();
+        let mut buf = [0u8; 8];
+        let _ = timeout(Duration::from_secs(3), client.read(&mut buf)).await;
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        let status = supervisor.status_handle().snapshot();
+        assert_eq!(
+            (status[0].traffic_in, status[0].traffic_out),
+            (Some(0), Some(0)),
+            "建连失败不能误计已转发字节"
         );
     }
 
@@ -2891,8 +3087,8 @@ mod tests {
         assert_eq!(status[0].target_ok, None, "UDP 规则不做 TCP 目标探测");
         assert_eq!(
             (status[0].traffic_in, status[0].traffic_out),
-            (None, None),
-            "UDP-only 没有字节统计源：必须上报 null，不能编造 0"
+            (Some(0), Some(0)),
+            "UDP-only 也有字节统计源：无流量时必须上报 0"
         );
 
         assert!(
@@ -2922,6 +3118,14 @@ mod tests {
             .expect("UDP 回显超时")
             .expect("UDP 回显失败");
         assert_eq!(&buf[..size], b"udp only");
+        let status = wait_for_traffic_exact(
+            &supervisor,
+            "fwd-udp-only",
+            b"udp only".len() as u64,
+            b"udp only".len() as u64,
+        )
+        .await;
+        assert_eq!(status.traffic_in, Some(b"udp only".len() as u64));
     }
 
     /// both 模式：同端口 TCP 与 UDP 都必须被占住，TCP 与 UDP 都能转发。
@@ -2965,6 +3169,107 @@ mod tests {
             .expect("UDP 回显超时")
             .expect("UDP 回显失败");
         assert_eq!(&buf[..size], b"both udp");
+    }
+
+    /// UDP 转发按每个数据报的 payload 字节累计入 / 出方向：N 个包各计一次，
+    /// 不重复、不漏包，心跳快照只是读原子量。
+    #[tokio::test]
+    async fn udp_forward_counts_each_datagram_payload_once() {
+        let target = spawn_dual_echo().await;
+        let mut supervisor = ForwardSupervisor::new("127.0.0.1");
+        let spec_port = next_test_port();
+        let mut spec = rule("fwd-udp-traffic", spec_port, target);
+        spec.protocol = pierwave_proto::ForwardProtocol::Udp;
+        spec.udp = false;
+        supervisor.apply(std::slice::from_ref(&spec)).await;
+        let port = supervisor.bound_port("fwd-udp-traffic").unwrap();
+
+        let zero = supervisor.status_handle().snapshot();
+        assert_eq!(
+            (zero[0].traffic_in, zero[0].traffic_out),
+            (Some(0), Some(0)),
+            "无流量时必须上报 0，而不是 null"
+        );
+
+        let client = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let payloads: [&[u8]; 4] = [b"a", b"bb", b"ccc", b"dddd"];
+        let expected: u64 = payloads.iter().map(|payload| payload.len() as u64).sum();
+        let mut buf = [0u8; 64];
+        for payload in payloads {
+            client.send_to(payload, ("127.0.0.1", port)).await.unwrap();
+            let (size, _) = timeout(Duration::from_secs(2), client.recv_from(&mut buf))
+                .await
+                .expect("UDP 回显超时")
+                .expect("UDP 回显失败");
+            assert_eq!(&buf[..size], payload);
+        }
+        let status =
+            wait_for_traffic_exact(&supervisor, "fwd-udp-traffic", expected, expected).await;
+        let before = (status.traffic_in, status.traffic_out);
+
+        // 快照只是读取累计值；重复读取不能让计数翻倍。
+        assert_eq!(
+            {
+                let repeat = supervisor.status_handle().snapshot();
+                (repeat[0].traffic_in, repeat[0].traffic_out)
+            },
+            before
+        );
+        // 重放同一份期望态是幂等的，不能清零也不能重复累计。
+        supervisor.apply(&[spec]).await;
+        let replay = supervisor.status_handle().snapshot();
+        assert_eq!((replay[0].traffic_in, replay[0].traffic_out), before);
+    }
+
+    /// both 规则：UDP 与 TCP 共用一组计数器，上报的是两种协议的合计，
+    /// 重放期望态 / 重复快照不会重复累计。
+    #[tokio::test]
+    async fn both_mode_traffic_is_the_sum_of_tcp_and_udp_bytes() {
+        let target = spawn_dual_echo().await;
+        let mut supervisor = ForwardSupervisor::new("127.0.0.1");
+        let spec_port = next_test_port();
+        let spec = udp_rule("fwd-both-traffic", spec_port, target);
+        supervisor.apply(std::slice::from_ref(&spec)).await;
+        let port = supervisor.bound_port("fwd-both-traffic").unwrap();
+
+        let (tag, echoed) = roundtrip(port, b"both tcp").await;
+        assert_eq!(tag, b'D');
+        assert_eq!(echoed, b"both tcp");
+        let client = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let udp_payload = b"both udp!";
+        client
+            .send_to(udp_payload, ("127.0.0.1", port))
+            .await
+            .unwrap();
+        let mut buf = [0u8; 64];
+        let (size, _) = timeout(Duration::from_secs(2), client.recv_from(&mut buf))
+            .await
+            .expect("UDP 回显超时")
+            .expect("UDP 回显失败");
+        assert_eq!(&buf[..size], udp_payload);
+
+        let tcp_in = b"both tcp".len() as u64;
+        let tcp_out = tcp_in + 1; // 目标在 TCP 回显前先写一个 tag 字节
+        let udp_in = udp_payload.len() as u64;
+        let status = wait_for_traffic_exact(
+            &supervisor,
+            "fwd-both-traffic",
+            tcp_in + udp_in,
+            tcp_out + udp_in,
+        )
+        .await;
+        let snapshot_before = (status.traffic_in, status.traffic_out);
+
+        // 重复快照、重放同一份期望态（无变化）都不能让计数翻倍或归零。
+        let again = supervisor.status_handle().snapshot();
+        assert_eq!((again[0].traffic_in, again[0].traffic_out), snapshot_before);
+        supervisor.apply(&[spec]).await;
+        let after_replay = supervisor.status_handle().snapshot();
+        assert_eq!(
+            (after_replay[0].traffic_in, after_replay[0].traffic_out),
+            snapshot_before,
+            "重放期望态不得重复累计"
+        );
     }
 
     /// TCP → 仅 UDP 的协议切换：旧 TCP 端口必须释放，新端口只开 UDP。
@@ -3656,7 +3961,15 @@ mod tests {
         let mut client_end = TcpStream::connect(gateway_addr).await.unwrap();
         let (accepted, _) = gateway.accept().await.unwrap();
         let proxy_task = tokio::spawn(async move {
-            proxy(accepted, "127.0.0.1", i64::from(target_addr.port()), true).await
+            let traffic = TrafficCounters::default();
+            proxy(
+                accepted,
+                "127.0.0.1",
+                i64::from(target_addr.port()),
+                true,
+                &traffic,
+            )
+            .await
         });
 
         client_end.write_all(b"hello").await.unwrap();
@@ -3710,7 +4023,15 @@ mod tests {
         let mut client = TcpStream::connect(entry_addr).await.unwrap();
         let (accepted, peer) = entry.accept().await.unwrap();
         let proxy_task = tokio::spawn(async move {
-            proxy(accepted, "127.0.0.1", i64::from(backend_addr.port()), true).await
+            let traffic = TrafficCounters::default();
+            proxy(
+                accepted,
+                "127.0.0.1",
+                i64::from(backend_addr.port()),
+                true,
+                &traffic,
+            )
+            .await
         });
 
         client.write_all(b"x").await.unwrap();
@@ -3769,7 +4090,15 @@ mod tests {
         let mut client = TcpStream::connect(entry_addr).await.unwrap();
         let (accepted, peer) = entry.accept().await.unwrap();
         let proxy_task = tokio::spawn(async move {
-            proxy(accepted, "::1", i64::from(backend_addr.port()), true).await
+            let traffic = TrafficCounters::default();
+            proxy(
+                accepted,
+                "::1",
+                i64::from(backend_addr.port()),
+                true,
+                &traffic,
+            )
+            .await
         });
 
         client.write_all(b"x").await.unwrap();
@@ -3879,7 +4208,15 @@ mod tests {
         let mut client_end = TcpStream::connect(gateway_addr).await.unwrap();
         let (accepted, _) = gateway.accept().await.unwrap();
         let proxy_task = tokio::spawn(async move {
-            proxy(accepted, "127.0.0.1", i64::from(target_addr.port()), false).await
+            let traffic = TrafficCounters::default();
+            proxy(
+                accepted,
+                "127.0.0.1",
+                i64::from(target_addr.port()),
+                false,
+                &traffic,
+            )
+            .await
         });
 
         client_end.write_all(b"hello").await.unwrap();

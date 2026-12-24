@@ -124,6 +124,18 @@ pub struct Config {
     /// 失败不回 Ack 时，当前连接不会永久停报，心跳照常。
     #[serde(default = "default_traffic_ack_timeout_ms")]
     pub traffic_ack_timeout_ms: u64,
+    /// 与主控 WebSocket 的应用层 Ping 间隔（毫秒）；默认 30000，0 按默认处理。
+    ///
+    /// Ping 用空 payload 的标准 WebSocket 控制帧发送；任何入站帧（Text /
+    /// 二进制 / Ping / Pong）都算链路存活。间隔不能太短，避免给主控和日志
+    /// 制造无谓流量。
+    #[serde(default = "default_ws_ping_interval_ms")]
+    pub ws_ping_interval_ms: u64,
+    /// WebSocket 读空闲超时（毫秒）：超过这么久没有收到任何帧（包括 Pong）
+    /// 就判定连接已死并重连。默认 90000，0 按默认处理；实际生效值不小于
+    /// Ping 间隔的 2 倍，避免 Ping 还没发出去就误判。
+    #[serde(default = "default_ws_idle_timeout_ms")]
+    pub ws_idle_timeout_ms: u64,
     /// 端口转发的监听地址；默认监听所有网卡。
     /// 只对内网开放转发时改成内网 IP（例如 `192.168.1.10` 或 `10.0.0.5`）。
     #[serde(default = "default_forward_bind")]
@@ -242,6 +254,14 @@ fn default_stats_query_timeout_ms() -> u64 {
 }
 fn default_traffic_ack_timeout_ms() -> u64 {
     10_000
+}
+pub const DEFAULT_WS_PING_INTERVAL_MS: u64 = 30_000;
+pub const DEFAULT_WS_IDLE_TIMEOUT_MS: u64 = 90_000;
+fn default_ws_ping_interval_ms() -> u64 {
+    DEFAULT_WS_PING_INTERVAL_MS
+}
+fn default_ws_idle_timeout_ms() -> u64 {
+    DEFAULT_WS_IDLE_TIMEOUT_MS
 }
 fn default_restart_timeout_secs() -> u64 {
     60
@@ -441,6 +461,8 @@ mod tests {
             stats_interval_secs: default_stats_interval_secs(),
             stats_query_timeout_ms: default_stats_query_timeout_ms(),
             traffic_ack_timeout_ms: default_traffic_ack_timeout_ms(),
+            ws_ping_interval_ms: default_ws_ping_interval_ms(),
+            ws_idle_timeout_ms: default_ws_idle_timeout_ms(),
             forward_bind: default_forward_bind(),
             realm_bin: default_realm_bin(),
             realm_log_level: default_realm_log_level(),
@@ -612,6 +634,32 @@ mod tests {
         assert_eq!(parsed.stats_interval_secs, 60);
         assert_eq!(parsed.stats_query_timeout_ms, 2_000);
         assert_eq!(parsed.traffic_ack_timeout_ms, 10_000);
+    }
+
+    #[test]
+    fn websocket_keepalive_defaults_are_reasonable_and_configurable() {
+        let parsed: Config =
+            toml::from_str("master_url = \"http://127.0.0.1:8787\"\ntoken = \"t\"\n").unwrap();
+        assert_eq!(parsed.ws_ping_interval_ms, 30_000);
+        assert_eq!(parsed.ws_idle_timeout_ms, 90_000);
+
+        let parsed: Config = toml::from_str(
+            "master_url = \"http://127.0.0.1:8787\"\ntoken = \"t\"\n\
+             ws_ping_interval_ms = 0\nws_idle_timeout_ms = 0\n",
+        )
+        .unwrap();
+        // 0 按默认处理发生在使用点（与 stats_query_timeout_ms 等字段一致）。
+        let (ping, idle) = crate::ws_keepalive_intervals(&parsed);
+        assert_eq!(ping, std::time::Duration::from_secs(30));
+        assert_eq!(idle, std::time::Duration::from_secs(90));
+
+        let parsed: Config = toml::from_str(
+            "master_url = \"http://127.0.0.1:8787\"\ntoken = \"t\"\n\
+             ws_ping_interval_ms = 20\nws_idle_timeout_ms = 100\n",
+        )
+        .unwrap();
+        assert_eq!(parsed.ws_ping_interval_ms, 20);
+        assert_eq!(parsed.ws_idle_timeout_ms, 100);
     }
 
     /// 重启/健康检查必须有有限预算：默认单次 2s × 5 次，而不是旧的总共 1.2s；

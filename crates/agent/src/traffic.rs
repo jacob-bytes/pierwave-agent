@@ -59,6 +59,7 @@
 use std::collections::{HashMap, VecDeque};
 use std::net::{IpAddr, SocketAddr, TcpStream, ToSocketAddrs};
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result};
@@ -96,10 +97,64 @@ pub struct PendingReport {
     pub reset: bool,
 }
 
+/// 一次采样得到的累计快照 + 产生它的 xray 进程 generation。
+///
+/// generation 是 pid + 启动时间（或 systemd 的 MainPID + 启动时间），每个
+/// xray 进程不同；变化就说明计数器从 0 重新开始，即使新值已经超过旧基线
+/// 也必须按整份新值上报，不能拿旧基线做差分。`None` = 当前平台读不到进程
+/// 身份（例如 macOS 测试机），退回旧的「计数器回退 = 重启」判断。
+#[derive(Debug, Clone)]
+pub struct Captured {
+    snapshot: Snapshot,
+    generation: Option<String>,
+    /// 采样开始时的状态代次；若期间发生 reset（换服务器 / token），结果必须
+    /// 丢弃，绝不把旧服务器的计数写进新服务器刚刚清空的基线。
+    epoch: u64,
+}
+
 #[derive(Debug)]
 struct Staged {
-    snapshot: Snapshot,
+    captured: Captured,
     report: PendingReport,
+}
+
+/// `TrafficSampler` 里保存的「读取当前 xray 进程 generation」探针。
+///
+/// 用闭包而不是每次传入有两个好处：所有采样入口（周期采样 / 发送前 /
+/// apply / 升级 / 看门狗冻结 / 重启后结算）自动带同一份判断，且单测可以
+/// 注入一个可变的 generation 模拟进程重启。手写 Debug，避免把闭包状态
+/// 误打出来。
+#[derive(Clone)]
+struct GenerationProbe(Arc<dyn Fn() -> Option<String> + Send + Sync>);
+
+impl std::fmt::Debug for GenerationProbe {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str("GenerationProbe")
+    }
+}
+
+/// 可以在锁外（`spawn_blocking`）执行的一次采样入口：只克隆了只读探针与
+/// 超时配置，不持有任何可变采样状态，因此子进程不会在采样锁内同步阻塞。
+#[derive(Clone)]
+pub struct TrafficProbe {
+    generation_probe: Option<GenerationProbe>,
+    query_timeout: Duration,
+    epoch: u64,
+}
+
+impl TrafficProbe {
+    /// 执行 statsquery 与 generation 探测并返回一份快照。
+    ///
+    /// 不修改采样器状态；调用方在锁外拿到结果后再用它推进 pending / 基线。
+    pub fn capture(&self, command: &str) -> Result<Captured> {
+        let snapshot = query_stats(command, self.query_timeout)?;
+        let generation = self.generation_probe.as_ref().and_then(|probe| (probe.0)());
+        Ok(Captured {
+            snapshot,
+            generation,
+            epoch: self.epoch,
+        })
+    }
 }
 
 /// 流量待确认状态在 state_dir 下的文件名。
@@ -113,6 +168,9 @@ struct PersistedStaged {
     deltas: Vec<TrafficDelta>,
     reset: bool,
     snapshot: Snapshot,
+    /// 产生这份快照的 xray 进程 generation（旧文件 / 未知时为 None）。
+    #[serde(default)]
+    generation: Option<String>,
 }
 
 /// `traffic-state.json` 的完整内容。
@@ -135,7 +193,12 @@ struct PersistedTraffic {
     #[serde(default)]
     staged: Option<PersistedStaged>,
     #[serde(default)]
+    last_generation: Option<String>,
+    #[serde(default)]
     frozen: Vec<Snapshot>,
+    /// 与 `frozen` 一一对应的 generation；旧状态文件没有该字段，按 None 处理。
+    #[serde(default)]
+    frozen_generations: Vec<Option<String>>,
 }
 
 impl PersistedTraffic {
@@ -168,13 +231,17 @@ pub struct TrafficSampler {
     last: Snapshot,
     /// 是否已经成功建立过基线。空快照也算建立，所以不能用 `last.is_empty()` 代替。
     baseline_established: bool,
+    /// 已确认基线（`last`）对应的 xray 进程 generation。
+    last_generation: Option<String>,
+    /// 每次采样时读取当前 xray 进程 generation；`None` = 未配置（纯测试默认）。
+    generation_probe: Option<GenerationProbe>,
     /// 已发送、尚未确认（或尚未发送成功）的报告。
     staged: Option<Staged>,
     /// 等当前 pending 被确认后才能分配 `seq` 的冻结快照，按时间先后排队。
     ///
     /// 只用于重启/升级前的 [`TrafficSampler::freeze`]：绝不能把新快照混进
     /// 已发出的 `seq`，也不能在未 ack 时覆盖 `staged`。
-    frozen: VecDeque<Snapshot>,
+    frozen: VecDeque<Captured>,
     /// 已分配的最大报告序号；只在 `ack` 之后继续递增。
     seq: u64,
     /// 进程/持久身份；主控用 `(server_id, boot_id, seq)` 去重。
@@ -186,6 +253,12 @@ pub struct TrafficSampler {
     server_id: String,
     /// 单次统计命令的执行超时；在 TCP 探测之后生效。
     query_timeout: Duration,
+    /// 串行化「锁外采样」：保证快照的先后顺序，且绝不把统计子进程放在
+    /// 采样状态锁内执行。状态锁只用于短暂读取 / 应用结果。
+    capture_gate: Arc<tokio::sync::Mutex<()>>,
+    /// 状态代次：reset（换服务器 / token）时递增，用于丢弃 reset 之前开始、
+    /// reset 之后才返回的锁外采样结果。
+    state_epoch: u64,
 }
 
 impl Default for TrafficSampler {
@@ -200,6 +273,8 @@ impl TrafficSampler {
         Self {
             last: Snapshot::new(),
             baseline_established: false,
+            last_generation: None,
+            generation_probe: None,
             staged: None,
             frozen: VecDeque::new(),
             seq: 0,
@@ -208,6 +283,8 @@ impl TrafficSampler {
             token_fingerprint: String::new(),
             server_id: String::new(),
             query_timeout: Duration::from_millis(DEFAULT_STATS_QUERY_TIMEOUT_MS),
+            capture_gate: Arc::new(tokio::sync::Mutex::new(())),
+            state_epoch: 0,
         }
     }
 
@@ -215,6 +292,31 @@ impl TrafficSampler {
     pub fn with_query_timeout(mut self, timeout: Duration) -> Self {
         self.query_timeout = timeout.max(Duration::from_millis(1));
         self
+    }
+
+    /// 注入「读取 xray 进程 generation」的探针（生产由主控用 systemd 读取
+    /// MainPID + 启动时间；测试可注入可变值模拟进程重启）。
+    pub fn with_generation_probe<F>(mut self, probe: F) -> Self
+    where
+        F: Fn() -> Option<String> + Send + Sync + 'static,
+    {
+        self.generation_probe = Some(GenerationProbe(Arc::new(probe)));
+        self
+    }
+
+    /// 本轮采样使用的只读探针（generation 闭包 + 查询超时）；在锁内短暂
+    /// 取一份 clone，随后在 `spawn_blocking` 里执行。
+    pub fn capture_probe(&self) -> TrafficProbe {
+        TrafficProbe {
+            generation_probe: self.generation_probe.clone(),
+            query_timeout: self.query_timeout,
+            epoch: self.state_epoch,
+        }
+    }
+
+    /// 串行化锁外采样的异步锁；调用方必须在状态锁之外持有它。
+    pub fn capture_gate(&self) -> Arc<tokio::sync::Mutex<()>> {
+        self.capture_gate.clone()
     }
 
     /// 从 `state_dir/traffic-state.json` 恢复待确认报告、冻结队列、基线与
@@ -271,15 +373,29 @@ impl TrafficSampler {
         sampler.seq = persisted.seq;
         sampler.baseline_established = persisted.baseline_established;
         sampler.last = persisted.last;
+        sampler.last_generation = persisted.last_generation;
         sampler.staged = persisted.staged.map(|staged| Staged {
-            snapshot: staged.snapshot,
+            captured: Captured {
+                snapshot: staged.snapshot,
+                generation: staged.generation,
+                epoch: 0,
+            },
             report: PendingReport {
                 seq: staged.seq,
                 deltas: staged.deltas,
                 reset: staged.reset,
             },
         });
-        sampler.frozen = persisted.frozen.into();
+        sampler.frozen = persisted
+            .frozen
+            .into_iter()
+            .enumerate()
+            .map(|(index, snapshot)| Captured {
+                snapshot,
+                generation: persisted.frozen_generations.get(index).cloned().flatten(),
+                epoch: 0,
+            })
+            .collect();
         if sampler.has_pending() || sampler.has_frozen() || sampler.baseline_established {
             tracing::info!(
                 seq = sampler.seq,
@@ -321,8 +437,10 @@ impl TrafficSampler {
 
     /// 清空内存状态与磁盘文件（换服务器 / 撤销）。`boot_id` 保持当前值不变。
     pub fn reset(&mut self) {
+        self.state_epoch = self.state_epoch.wrapping_add(1);
         self.last.clear();
         self.baseline_established = false;
+        self.last_generation = None;
         self.staged = None;
         self.frozen.clear();
         self.seq = 0;
@@ -354,13 +472,24 @@ impl TrafficSampler {
             seq: self.seq,
             baseline_established: self.baseline_established,
             last: self.last.clone(),
+            last_generation: self.last_generation.clone(),
             staged: self.staged.as_ref().map(|staged| PersistedStaged {
                 seq: staged.report.seq,
                 deltas: staged.report.deltas.clone(),
                 reset: staged.report.reset,
-                snapshot: staged.snapshot.clone(),
+                snapshot: staged.captured.snapshot.clone(),
+                generation: staged.captured.generation.clone(),
             }),
-            frozen: self.frozen.iter().cloned().collect(),
+            frozen: self
+                .frozen
+                .iter()
+                .map(|captured| captured.snapshot.clone())
+                .collect(),
+            frozen_generations: self
+                .frozen
+                .iter()
+                .map(|captured| captured.generation.clone())
+                .collect(),
         };
         let bytes = match serde_json::to_vec_pretty(&persisted) {
             Ok(bytes) => bytes,
@@ -386,16 +515,38 @@ impl TrafficSampler {
     ///
     /// 命令失败或输出不是合法 JSON 时返回 `Err`，**不修改基线 / 未确认报告**，
     /// 下一轮重新采样；调用方只记 warn，不能把失败当成「没有流量」。
+    #[cfg(test)]
     pub fn next_report(&mut self, command: &str) -> Result<Option<PendingReport>> {
-        if let Some(staged) = &self.staged {
-            return Ok(Some(staged.report.clone()));
-        }
-        if let Some(report) = self.stage_next_frozen() {
+        if let Some(report) = self.take_ready_report() {
             return Ok(Some(report));
         }
-        let snapshot = query_stats(command, self.query_timeout)?;
-        self.stage(snapshot);
-        Ok(self.staged.as_ref().map(|staged| staged.report.clone()))
+        let captured = self.capture(command)?;
+        Ok(self.next_report_from_captured(captured))
+    }
+
+    /// 不启动任何子进程，只返回已有的 pending 或把最老的冻结快照转成报告。
+    /// 锁外采样路径用它先走无采样快路径，也用来在拿到快照后重新确认竞争结果。
+    pub fn take_ready_report(&mut self) -> Option<PendingReport> {
+        if let Some(staged) = &self.staged {
+            return Some(staged.report.clone());
+        }
+        self.stage_next_frozen()
+    }
+
+    /// 用锁外采到的快照完成 `next_report` 的暂存语义。
+    ///
+    /// 如果等待采样期间别的路径已经产生了 pending 或冻结队列（它们也必须
+    /// 先拿到采样 gate，所以只可能来自 ack 后解冻等状态推进），优先返回
+    /// 已有报告、丢弃这次的快照，绝不把两份快照混进同一个 `seq`。
+    pub fn next_report_from_captured(&mut self, captured: Captured) -> Option<PendingReport> {
+        if captured.epoch != self.state_epoch {
+            return self.take_ready_report();
+        }
+        if let Some(report) = self.take_ready_report() {
+            return Some(report);
+        }
+        self.stage_captured(captured);
+        self.staged.as_ref().map(|staged| staged.report.clone())
     }
 
     /// 在 apply（可能重启 xray）或升级退出前冻结当前累计计数。
@@ -407,22 +558,31 @@ impl TrafficSampler {
     /// * 采样失败不改任何状态，错误交给调用方 warn。
     ///
     /// 没有新字节（与最近一次快照相同）时不入队，避免重复空快照。
+    #[cfg(test)]
     pub fn freeze(&mut self, command: &str) -> Result<()> {
-        let snapshot = query_stats(command, self.query_timeout)?;
+        let captured = self.capture(command)?;
+        self.freeze_from_captured(captured);
+        Ok(())
+    }
+
+    /// 用锁外采到的快照完成 `freeze` 的队列语义（不启动子进程）。
+    pub fn freeze_from_captured(&mut self, captured: Captured) {
+        if captured.epoch != self.state_epoch {
+            return;
+        }
         let latest = self
             .frozen
             .back()
-            .or_else(|| self.staged.as_ref().map(|staged| &staged.snapshot));
-        if latest == Some(&snapshot) {
-            return Ok(());
+            .or_else(|| self.staged.as_ref().map(|staged| &staged.captured));
+        if latest.is_some_and(|latest| latest.snapshot == captured.snapshot) {
+            return;
         }
         if self.staged.is_none() && self.frozen.is_empty() {
-            self.stage(snapshot);
+            self.stage_captured(captured);
         } else {
-            self.frozen.push_back(snapshot);
+            self.frozen.push_back(captured);
             self.persist();
         }
-        Ok(())
     }
 
     /// 独立采样循环（连接无关的周期采样）使用的入口。
@@ -433,30 +593,43 @@ impl TrafficSampler {
     /// 重启 / 计数归零），就用最新快照替换队尾——两次快照之间的增量总和
     /// 不变，但长期断线时缓存不会随采样周期无限增长。检测到计数器回退 /
     /// email 消失时保留旧队尾并追加，确保重启前的增量不会丢。
+    #[cfg(test)]
     pub fn sample_periodic(&mut self, command: &str) -> Result<()> {
-        let snapshot = query_stats(command, self.query_timeout)?;
+        let captured = self.capture(command)?;
+        self.sample_periodic_from_captured(captured);
+        Ok(())
+    }
+
+    /// 用锁外采到的快照完成 `sample_periodic` 的合并 / 入队语义。
+    pub fn sample_periodic_from_captured(&mut self, captured: Captured) {
+        if captured.epoch != self.state_epoch {
+            return;
+        }
         let latest = self
             .frozen
             .back()
-            .or_else(|| self.staged.as_ref().map(|staged| &staged.snapshot));
-        if latest == Some(&snapshot) {
-            return Ok(());
+            .or_else(|| self.staged.as_ref().map(|staged| &staged.captured));
+        if latest.is_some_and(|latest| latest.snapshot == captured.snapshot) {
+            return;
         }
         if self.staged.is_none() && self.frozen.is_empty() {
-            self.stage(snapshot);
-            return Ok(());
+            self.stage_captured(captured);
+            return;
         }
         if let Some(previous) = self.frozen.back() {
-            if counters_monotonic(previous, &snapshot) {
+            // 只有同一个 xray 进程的单调增长才能合并；generation 变化
+            // 代表计数器从 0 重新开始，必须保留边界以免吞掉重启前的增量。
+            if previous.generation == captured.generation
+                && counters_monotonic(&previous.snapshot, &captured.snapshot)
+            {
                 self.frozen.pop_back();
-                self.frozen.push_back(snapshot);
+                self.frozen.push_back(captured);
                 self.persist();
-                return Ok(());
+                return;
             }
         }
-        self.frozen.push_back(snapshot);
+        self.frozen.push_back(captured);
         self.persist();
-        Ok(())
     }
 
     /// 是否还有已冻结、等 pending ack 后待转成报告的计数快照。
@@ -470,7 +643,7 @@ impl TrafficSampler {
     /// （< 35）没有确认消息，由 [`Self::sent`] 在发送成功后直接调用。
     pub fn ack(&mut self) {
         if let Some(staged) = self.staged.take() {
-            self.commit(staged.snapshot);
+            self.commit(staged.captured);
             self.persist();
         }
     }
@@ -515,17 +688,27 @@ impl TrafficSampler {
         self.staged.is_some()
     }
 
+    /// 采样：执行 statsquery 并读取当前 xray 进程 generation。
+    ///
+    /// 命令失败 / 输出非法时直接返回错误，**不调用** generation 探针，也
+    /// 不修改任何状态。
+    #[cfg(test)]
+    fn capture(&self, command: &str) -> Result<Captured> {
+        self.capture_probe().capture(command)
+    }
+
     /// 用一份新快照推进/暂存，拆出来便于纯逻辑单测。
     ///
     /// 首次成功采样只建立基线；已有未确认报告时直接返回它，绝不把新快照
     /// 合并进同一个 `seq`。
-    fn stage(&mut self, now: Snapshot) -> Sample {
+    fn stage_captured(&mut self, now: Captured) -> Sample {
         if let Some(staged) = &self.staged {
             return staged.report.sample();
         }
         if !self.baseline_established {
             self.baseline_established = true;
-            self.last = now;
+            self.last = now.snapshot;
+            self.last_generation = now.generation;
             self.persist();
             return Sample::default();
         }
@@ -540,7 +723,7 @@ impl TrafficSampler {
 
         self.seq = self.seq.wrapping_add(1);
         self.staged = Some(Staged {
-            snapshot: now,
+            captured: now,
             report: PendingReport {
                 seq: self.seq,
                 deltas: sample.deltas.clone(),
@@ -553,8 +736,8 @@ impl TrafficSampler {
 
     /// 把最早的冻结快照按已确认基线转成报告；空增量直接对齐基线并继续。
     fn stage_next_frozen(&mut self) -> Option<PendingReport> {
-        while let Some(snapshot) = self.frozen.pop_front() {
-            self.stage(snapshot);
+        while let Some(captured) = self.frozen.pop_front() {
+            self.stage_captured(captured);
             if let Some(staged) = &self.staged {
                 return Some(staged.report.clone());
             }
@@ -563,26 +746,38 @@ impl TrafficSampler {
     }
 
     /// 对照**已确认**基线计算增量；不修改任何状态。
-    fn compute(&self, now: &Snapshot) -> Sample {
+    fn compute(&self, now: &Captured) -> Sample {
         let mut deltas = Vec::new();
         let mut reset = false;
 
-        for (email, &(uplink, downlink)) in now {
-            let (delta_up, delta_down) = match self.last.get(email) {
-                // 正常情况：计数器只增不减。
-                Some(&(last_up, last_down)) if uplink >= last_up && downlink >= last_down => {
-                    (uplink - last_up, downlink - last_down)
+        // 已知 xray 进程 generation 且发生变化：新进程的计数器从 0 开始，
+        // 整份新值都是新流量，即使它已经超过旧基线也不能拿来减旧基线。
+        let generation_changed = match (&self.last_generation, &now.generation) {
+            (Some(previous), Some(current)) => previous != current,
+            _ => false,
+        };
+
+        for (email, &(uplink, downlink)) in &now.snapshot {
+            let (delta_up, delta_down) = if generation_changed {
+                reset = true;
+                (uplink, downlink)
+            } else {
+                match self.last.get(email) {
+                    // 正常情况：计数器只增不减。
+                    Some(&(last_up, last_down)) if uplink >= last_up && downlink >= last_down => {
+                        (uplink - last_up, downlink - last_down)
+                    }
+                    // 任一方向变小 = Xray 重启后计数器归零，按当前值全量算。
+                    Some(_) => {
+                        reset = true;
+                        (uplink, downlink)
+                    }
+                    // 基线建立后才第一次出现的 email：可能是刚创建的用户，也可能
+                    // 是建立基线时计数为 0 / 快照里没有的存量用户。两者此前都
+                    // 没有任何已上报的字节，这段累计值应完整计入（从 0 起算），
+                    // 不能吞掉第一段；不是计数器倒退，不置 reset。
+                    None => (uplink, downlink),
                 }
-                // 任一方向变小 = Xray 重启后计数器归零，按当前值全量算。
-                Some(_) => {
-                    reset = true;
-                    (uplink, downlink)
-                }
-                // 基线建立后才第一次出现的 email：可能是刚创建的用户，也可能
-                // 是建立基线时计数为 0 / 快照里没有的存量用户。两者此前都
-                // 没有任何已上报的字节，这段累计值应完整计入（从 0 起算），
-                // 不能吞掉第一段；不是计数器倒退，不置 reset。
-                None => (uplink, downlink),
             };
             if delta_up > 0 || delta_down > 0 {
                 deltas.push(TrafficDelta {
@@ -597,11 +792,28 @@ impl TrafficSampler {
         Sample { deltas, reset }
     }
 
-    /// 提交快照到基线。只增不删：快照里暂时缺某个 email（例如 Xray 刚重启）
-    /// 时保留旧基线，等它重新出现且计数更小，才会按「计数器归零」全量上报。
-    fn commit(&mut self, now: Snapshot) {
-        for (email, counters) in now {
-            self.last.insert(email, counters);
+    /// 提交快照到基线。
+    ///
+    /// 同一 xray 进程（generation 相同或未知）时只增不删：快照里暂时缺某个
+    /// email 时保留旧基线，等它重新出现且计数更小才会按「计数器归零」全量
+    /// 上报。generation 变化时旧进程的 email 集合已经作废，整份替换基线，
+    /// 否则旧进程残留的较大计数会让新进程里重新出现的 email 被错误差分。
+    fn commit(&mut self, now: Captured) {
+        let generation_changed = match (&self.last_generation, &now.generation) {
+            (Some(previous), Some(current)) => previous != current,
+            _ => false,
+        };
+        if generation_changed {
+            self.last = now.snapshot;
+        } else {
+            for (email, counters) in now.snapshot {
+                self.last.insert(email, counters);
+            }
+        }
+        // 探针失败（None）不能抹掉已知的 generation，否则下一轮读到同一个
+        // 旧值会被误当作「没变化」。只有读到新值时才更新身份。
+        if now.generation.is_some() {
+            self.last_generation = now.generation;
         }
     }
 
@@ -613,6 +825,15 @@ impl TrafficSampler {
     #[cfg(test)]
     fn pending(&self) -> Option<&PendingReport> {
         self.staged.as_ref().map(|staged| &staged.report)
+    }
+
+    #[cfg(test)]
+    fn stage(&mut self, now: Snapshot) -> Sample {
+        self.stage_captured(Captured {
+            snapshot: now,
+            generation: None,
+            epoch: self.state_epoch,
+        })
     }
 
     #[cfg(test)]
@@ -768,6 +989,71 @@ fn query_stats(command: &str, timeout: Duration) -> Result<Snapshot> {
     }
     let stdout = String::from_utf8_lossy(&output.stdout);
     parse_snapshot(&stdout)
+}
+
+/// 读取 systemd unit 主进程的 generation：`MainPID` + 启动时间。
+///
+/// 用 `ExecMainStartTimestampMonotonic`（单调时钟，进程启动时确定）区分同一
+/// pid 的复用；读不到时退回 `/proc/<pid>/stat` 的 starttime；再读 `/proc/
+/// sys/kernel/random/boot_id` 防主机重启后 pid + 单调时间恰好撞上。
+///
+/// 命令不可用（macOS 测试机、容器里没有 systemd）、unit 未运行或输出不完整
+/// 时返回 `None` —— 调用方视为「generation 未知」，退回旧的计数器判断。
+pub fn probe_systemd_generation(unit: &str) -> Option<String> {
+    let unit = unit.trim();
+    if unit.is_empty() {
+        return None;
+    }
+    let command = format!(
+        "systemctl show {unit} --property=MainPID --property=ExecMainStartTimestampMonotonic"
+    );
+    let output = crate::run_program_bounded(&command, None, Duration::from_millis(800)).ok()?;
+    if !output.status.success() {
+        return None;
+    }
+    parse_process_generation(&String::from_utf8_lossy(&output.stdout))
+}
+
+/// 解析 `systemctl show` 的 `MainPID=` / `ExecMainStartTimestampMonotonic=` 输出。
+fn parse_process_generation(raw: &str) -> Option<String> {
+    let mut pid = None;
+    let mut start = None;
+    for line in raw.lines() {
+        if let Some(value) = line.strip_prefix("MainPID=") {
+            pid = value.trim().parse::<u32>().ok();
+        } else if let Some(value) = line.strip_prefix("ExecMainStartTimestampMonotonic=") {
+            let value = value.trim();
+            if !value.is_empty() {
+                start = Some(value.to_string());
+            }
+        }
+    }
+    let pid = pid?;
+    if pid == 0 {
+        // 没有主进程（unit 未运行 / 已退出）：不能把 0 当成 generation。
+        return None;
+    }
+    let start = start
+        .or_else(|| process_start_ticks(pid).map(|ticks| ticks.to_string()))
+        .unwrap_or_else(|| "unknown".to_string());
+    let boot = std::fs::read_to_string("/proc/sys/kernel/random/boot_id")
+        .ok()
+        .map(|value| value.trim().to_string())
+        .filter(|value| !value.is_empty());
+    Some(match boot {
+        Some(boot) => format!("{boot}:{pid}:{start}"),
+        None => format!("{pid}:{start}"),
+    })
+}
+
+/// `/proc/<pid>/stat` 的第 22 个字段（进程启动后的时钟滴答数）。
+///
+/// comm 字段可能包含空格 / 括号，必须从最后一个 `)` 之后再切分。
+fn process_start_ticks(pid: u32) -> Option<u64> {
+    let raw = std::fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
+    let (_, after_comm) = raw.rsplit_once(')')?;
+    // field 3 (state) 是 `)` 后的第 0 项，field 22 (starttime) 是第 19 项。
+    after_comm.split_whitespace().nth(19)?.parse().ok()
 }
 
 #[cfg(test)]
@@ -1554,6 +1840,40 @@ mod tests {
         assert!(first.deltas.is_empty(), "换 token 后首轮只能建立基线");
     }
 
+    /// reset（换服务器 / token）之前开始、reset 之后才返回的锁外采样必须
+    /// 丢弃，不能把旧服务器的计数写进刚刚清空的基线。
+    #[cfg(unix)]
+    #[test]
+    fn capture_started_before_reset_is_discarded_after_reset() {
+        let dir = TempDir::new();
+        let script = dir.script();
+        let command = format!("sh {}", script.display());
+        write_script(
+            &script,
+            &format!("#!/bin/sh\ncat <<'JSON'\n{}\nJSON\n", json(1000, 500)),
+        );
+        let mut sampler = TrafficSampler::new();
+        let probe = sampler.capture_probe();
+        let captured = probe.capture(&command).unwrap();
+        sampler.reset();
+        sampler.sample_periodic_from_captured(captured.clone());
+        assert!(!sampler.has_pending());
+        assert!(
+            !sampler.baseline_established && sampler.baseline().is_empty(),
+            "reset 前的旧采样不能重新建立基线"
+        );
+        assert!(
+            sampler.next_report_from_captured(captured).is_none(),
+            "reset 前的旧采样不能再变成新服务器的报告"
+        );
+
+        // reset 后新开始的采样（新代次）必须正常建立基线。
+        let fresh = sampler.capture_probe().capture(&command).unwrap();
+        sampler.sample_periodic_from_captured(fresh);
+        assert!(sampler.baseline_established);
+        assert_eq!(sampler.baseline().get(EMAIL), Some(&(1000, 500)));
+    }
+
     /// 另一台服务器留下的 pending 在注册 Ack 绑定时必须丢弃，不能错账。
     #[test]
     fn binding_a_different_server_discards_persisted_pending() {
@@ -1743,5 +2063,218 @@ mod tests {
             pending_delta_of(sampler.pending().unwrap(), "a@n"),
             (500, 200)
         );
+    }
+
+    /// 解析 systemd 的 MainPID + 启动时间；MainPID=0（未运行）不算 generation。
+    #[test]
+    fn parses_systemd_process_generation() {
+        let generation =
+            parse_process_generation("MainPID=12345\nExecMainStartTimestampMonotonic=987654321\n")
+                .expect("有 pid 与启动时间时必须得到 generation");
+        assert!(
+            generation.ends_with("12345:987654321"),
+            "generation 必须包含 pid 与启动时间: {generation}"
+        );
+        assert_eq!(
+            parse_process_generation("MainPID=0\nExecMainStartTimestampMonotonic=987\n"),
+            None,
+            "没有主进程时不能把 0 当成 generation"
+        );
+        assert_eq!(parse_process_generation("garbage\n"), None);
+    }
+
+    /// generation 变化（xray 重启）且新计数已经超过旧基线：必须整份上报新值，
+    /// 不能拿旧基线做差分；同一 generation 仍按正常差分，不重复。
+    #[cfg(unix)]
+    #[test]
+    fn generation_change_reports_full_new_counters_even_above_old_baseline() {
+        let dir = TempDir::new();
+        let script = dir.script();
+        let command = format!("sh {}", script.display());
+        let generation = Arc::new(std::sync::Mutex::new("g1".to_string()));
+        let probe_generation = Arc::clone(&generation);
+        let mut sampler = TrafficSampler::new().with_generation_probe(move || {
+            Some(
+                probe_generation
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner())
+                    .clone(),
+            )
+        });
+
+        write_script(
+            &script,
+            &format!("#!/bin/sh\ncat <<'JSON'\n{}\nJSON\n", json(1000, 500)),
+        );
+        assert!(sampler.next_report(&command).unwrap().is_none());
+        write_script(
+            &script,
+            &format!("#!/bin/sh\ncat <<'JSON'\n{}\nJSON\n", json(1300, 600)),
+        );
+        let first = sampler.next_report(&command).unwrap().unwrap();
+        assert_eq!(pending_delta_of(&first, EMAIL), (300, 100));
+        assert!(sampler.confirm(first.seq));
+
+        // xray 被看门狗 / 外部重启：新进程的计数从 0 涨到超过旧基线 1300/600。
+        *generation.lock().unwrap() = "g2".to_string();
+        write_script(
+            &script,
+            &format!("#!/bin/sh\ncat <<'JSON'\n{}\nJSON\n", json(5000, 4000)),
+        );
+        let restarted = sampler.next_report(&command).unwrap().unwrap();
+        assert!(restarted.reset, "generation 变化必须标记 reset");
+        assert_eq!(
+            pending_delta_of(&restarted, EMAIL),
+            (5000, 4000),
+            "新进程的整份计数都是新流量，不能被旧基线减掉"
+        );
+        assert!(sampler.confirm(restarted.seq));
+
+        // 同一 generation 的后续采样仍按正常差分，不会重复上报整份值。
+        write_script(
+            &script,
+            &format!("#!/bin/sh\ncat <<'JSON'\n{}\nJSON\n", json(5200, 4100)),
+        );
+        let next = sampler.next_report(&command).unwrap().unwrap();
+        assert!(!next.reset);
+        assert_eq!(pending_delta_of(&next, EMAIL), (200, 100));
+    }
+
+    /// pending 未确认期间 xray 重启：旧 pending 原样保留，重启前冻结的旧段
+    /// 与重启后的新段按顺序用后续 seq 上报；总和 = 重启前 + 重启后，不丢不重。
+    #[cfg(unix)]
+    #[test]
+    fn pending_generation_change_keeps_old_report_and_queues_new_segments() {
+        let dir = TempDir::new();
+        let script = dir.script();
+        let command = format!("sh {}", script.display());
+        let generation = Arc::new(std::sync::Mutex::new("g1".to_string()));
+        let probe_generation = Arc::clone(&generation);
+        let mut sampler = TrafficSampler::new().with_generation_probe(move || {
+            Some(
+                probe_generation
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner())
+                    .clone(),
+            )
+        });
+
+        write_script(
+            &script,
+            &format!("#!/bin/sh\ncat <<'JSON'\n{}\nJSON\n", json(1000, 500)),
+        );
+        assert!(sampler.next_report(&command).unwrap().is_none());
+        write_script(
+            &script,
+            &format!("#!/bin/sh\ncat <<'JSON'\n{}\nJSON\n", json(1500, 700)),
+        );
+        let first = sampler.next_report(&command).unwrap().unwrap();
+        assert_eq!(first.seq, 1);
+        assert!(sampler.sent(true) == Some(1));
+
+        // 看门狗重启前冻结：旧进程还多出了 300/200 未上报。
+        write_script(
+            &script,
+            &format!("#!/bin/sh\ncat <<'JSON'\n{}\nJSON\n", json(1800, 900)),
+        );
+        sampler.freeze(&command).unwrap();
+        assert_eq!(sampler.pending_seq(), Some(1), "未确认 pending 不得被覆盖");
+        assert_eq!(
+            pending_delta_of(sampler.pending().unwrap(), EMAIL),
+            (500, 200)
+        );
+        assert_eq!(sampler.frozen.len(), 1);
+
+        // 重启后新进程计数器从 0 涨到超过旧基线（1800/900）。
+        *generation.lock().unwrap() = "g2".to_string();
+        write_script(
+            &script,
+            &format!("#!/bin/sh\ncat <<'JSON'\n{}\nJSON\n", json(3000, 2000)),
+        );
+        sampler.sample_periodic(&command).unwrap();
+        assert_eq!(sampler.pending_seq(), Some(1));
+        assert_eq!(
+            sampler.frozen.len(),
+            2,
+            "generation 变化不能把重启前后两段合并成一份"
+        );
+
+        assert!(sampler.confirm(1));
+        let second = sampler.next_report("   ").unwrap().unwrap();
+        assert_eq!(second.seq, 2);
+        assert_eq!(pending_delta_of(&second, EMAIL), (300, 200));
+        assert!(!second.reset);
+        assert!(sampler.confirm(2));
+        let third = sampler.next_report("   ").unwrap().unwrap();
+        assert_eq!(third.seq, 3);
+        assert!(third.reset, "新 generation 的下一段必须整份上报");
+        assert_eq!(pending_delta_of(&third, EMAIL), (3000, 2000));
+        assert!(sampler.confirm(3));
+
+        // 总上报量 =（1800-1000）+ 3000 = 3800 /（900-500）+ 2000 = 2400。
+        let total: (u64, u64) = [first, second, third]
+            .iter()
+            .fold((0, 0), |(up, down), report| {
+                let (shift_up, shift_down) = pending_delta_of(report, EMAIL);
+                (up + shift_up, down + shift_down)
+            });
+        assert_eq!(total, (3800, 2400));
+
+        // 重启后同一 generation 继续正常差分。
+        write_script(
+            &script,
+            &format!("#!/bin/sh\ncat <<'JSON'\n{}\nJSON\n", json(3200, 2100)),
+        );
+        let next = sampler.next_report(&command).unwrap().unwrap();
+        assert!(!next.reset);
+        assert_eq!(pending_delta_of(&next, EMAIL), (200, 100));
+    }
+
+    /// 冻结队列里快照的 generation 必须落盘：Agent 进程在 pending 未确认时
+    /// 重启后仍能识别 frozen 快照来自 xray 新进程，按整份值而不是旧基线差分。
+    #[cfg(unix)]
+    #[test]
+    fn frozen_generation_survives_sampler_reload() {
+        let dir = TempDir::new();
+        let script = dir.script();
+        let command = format!("sh {}", script.display());
+        let token = "token-fp";
+
+        let generation = Arc::new(std::sync::Mutex::new("g1".to_string()));
+        let probe_generation = Arc::clone(&generation);
+        let mut sampler = TrafficSampler::load(&dir.0, token).with_generation_probe(move || {
+            Some(
+                probe_generation
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner())
+                    .clone(),
+            )
+        });
+        write_script(
+            &script,
+            &format!("#!/bin/sh\ncat <<'JSON'\n{}\nJSON\n", json(1000, 500)),
+        );
+        assert!(sampler.next_report(&command).unwrap().is_none());
+        write_script(
+            &script,
+            &format!("#!/bin/sh\ncat <<'JSON'\n{}\nJSON\n", json(1500, 700)),
+        );
+        let first = sampler.next_report(&command).unwrap().unwrap();
+        *generation.lock().unwrap() = "g2".to_string();
+        write_script(
+            &script,
+            &format!("#!/bin/sh\ncat <<'JSON'\n{}\nJSON\n", json(4000, 3000)),
+        );
+        sampler.sample_periodic(&command).unwrap();
+        assert_eq!(sampler.frozen.len(), 1);
+        drop(sampler);
+
+        let mut reloaded =
+            TrafficSampler::load(&dir.0, token).with_generation_probe(|| Some("g2".to_string()));
+        assert_eq!(reloaded.pending_seq(), Some(first.seq));
+        assert!(reloaded.confirm(first.seq));
+        let second = reloaded.next_report("   ").unwrap().unwrap();
+        assert!(second.reset, "持久化的 generation 必须让重启后的段整份上报");
+        assert_eq!(pending_delta_of(&second, EMAIL), (4000, 3000));
     }
 }
