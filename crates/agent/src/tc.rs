@@ -327,6 +327,19 @@ fn is_our_handle(handle: &str) -> bool {
     handle == HANDLE || handle.starts_with(HANDLE)
 }
 
+/// `tc` 在接口已消失时的典型错误文本（iproute2 / 内核 RTNETLINK）。
+///
+/// 接口不存在时它的 qdisc 也随接口一起消失；不能把这种删除失败当成
+/// 「自己的限速规则还在、要无限重试」，否则 applied 永远不释放，之后
+/// 网卡恢复也不会再应用限速。其它删除错误仍保留原重试语义。
+fn is_missing_interface_error(error: &io::Error) -> bool {
+    let text = error.to_string().to_ascii_lowercase();
+    text.contains("cannot find device")
+        || text.contains("no such device")
+        || text.contains("does not exist")
+        || text.contains("enodev")
+}
+
 /// 解析 `tc qdisc show dev <iface> root` 的第一行。
 fn parse_root_qdisc(raw: &str) -> Option<RootQdisc> {
     let line = raw
@@ -512,6 +525,7 @@ impl TcManager {
         let output = match (self.run)(&show_all_args()) {
             Ok(output) => output,
             Err(error) => {
+                self.last_error = Some(format!("{error:#}"));
                 tracing::warn!(%error, "启动时扫描残留 qdisc 失败（tc 不可用？）");
                 return;
             }
@@ -555,9 +569,13 @@ impl TcManager {
             {
                 if self.drop_and_restore(&previous) {
                     self.applied = None;
+                    self.last_error = None;
                 }
+                // 删除失败：`drop_and_restore` 已写入 last_error，必须保留给
+                // RuntimeReport 与下一轮重试，不能在这里假装成功清空。
+            } else {
+                self.last_error = None;
             }
-            self.last_error = None;
             return Ok(());
         }
 
@@ -659,6 +677,14 @@ impl TcManager {
         }
     }
 
+    /// 最近一次 apply / show / 删除失败的诊断文本；成功 apply 或成功清理后清空。
+    ///
+    /// Agent 在主连接心跳里把它作为 `RuntimeReport.tc_error` 上报；它不改变
+    /// `applied` 的跟踪状态（规则仍在网卡上时继续由安全阀重试）。
+    pub fn last_error(&self) -> Option<&str> {
+        self.last_error.as_deref()
+    }
+
     /// 主动清理（升级退出 / SIGTERM 退出前用）。失败只告警并保留 applied，
     /// 下次清理 / 安全阀会重试（不能在失败后假装规则已经拆掉）。
     pub fn cleanup(&mut self) {
@@ -669,6 +695,7 @@ impl TcManager {
         {
             if self.drop_and_restore(&interface) {
                 self.applied = None;
+                self.last_error = None;
             }
         }
     }
@@ -692,6 +719,7 @@ impl TcManager {
         // 删除成功才清 applied；失败保留，下一次安全阀检查继续重试。
         if self.drop_and_restore(&interface) {
             self.applied = None;
+            self.last_error = None;
         }
         true
     }
@@ -707,7 +735,24 @@ impl TcManager {
     /// applied 并在下一轮 / 安全阀重试。
     fn drop_and_restore(&mut self, interface: &str) -> bool {
         if let Err(error) = (self.run)(&delete_args(interface)) {
+            if is_missing_interface_error(&error) {
+                // 网卡已经不存在：它的 qdisc 也随接口消失，删除必然失败。
+                // 清掉该接口的原始 root 快照与 applied 跟踪，让下一次网卡
+                // 恢复时能重新快照 / 应用，而不是每次安全阀都空转重试。
+                tracing::warn!(
+                    %interface,
+                    %error,
+                    "节点限速网卡已不存在，清除 applied 跟踪（限速随网卡消失，恢复后重新应用）"
+                );
+                self.origins.remove(interface);
+                self.save_origins();
+                self.last_error = None;
+                return true;
+            }
             tracing::warn!(%interface, %error, "删除自己的 qdisc 失败，保留 applied 等待重试");
+            self.last_error = Some(format!(
+                "删除网卡 {interface} 的节点限速 qdisc 失败：{error:#}"
+            ));
             return false;
         }
         self.restore_root(interface);
@@ -756,6 +801,21 @@ impl TcManager {
     #[cfg(test)]
     pub fn is_applied(&self) -> bool {
         self.applied.is_some()
+    }
+
+    /// 测试用：任何 apply 都会在 show 阶段失败（不碰真实网卡），用于验证 tc
+    /// 失败原因从 apply 进入 last_error / RuntimeReport 的完整链路。
+    #[cfg(test)]
+    pub(crate) fn with_failing_apply_for_test(state_path: PathBuf) -> Self {
+        Self {
+            interface: Some("eth0".into()),
+            state_path,
+            origins: BTreeMap::new(),
+            applied: None,
+            last_error: None,
+            run: Box::new(|_| Err(io::Error::other("tc show boom"))),
+            detect: Box::new(|| Some("eth0".into())),
+        }
     }
 }
 
@@ -808,6 +868,7 @@ mod tests {
         show_fails: Arc<AtomicBool>,
         fail_restore_params: Arc<Mutex<bool>>,
         fail_delete: Arc<Mutex<bool>>,
+        delete_missing: Arc<AtomicBool>,
     }
 
     impl FakeTc {
@@ -822,6 +883,7 @@ mod tests {
                 show_fails: Arc::new(AtomicBool::new(false)),
                 fail_restore_params: Arc::new(Mutex::new(false)),
                 fail_delete: Arc::new(Mutex::new(false)),
+                delete_missing: Arc::new(AtomicBool::new(false)),
             }
         }
 
@@ -857,6 +919,10 @@ mod tests {
             *self.fail_delete.lock().unwrap() = failing;
         }
 
+        fn set_delete_missing(&self, missing: bool) {
+            self.delete_missing.store(missing, Ordering::SeqCst);
+        }
+
         fn runner(&self) -> Runner {
             let calls = self.calls.clone();
             let root = self.root.clone();
@@ -865,6 +931,7 @@ mod tests {
             let show_fails = self.show_fails.clone();
             let fail_restore_params = self.fail_restore_params.clone();
             let fail_delete = self.fail_delete.clone();
+            let delete_missing = self.delete_missing.clone();
             Box::new(move |args: &[String]| {
                 calls.lock().unwrap().push(args.to_vec());
                 let is_show = args.get(1).map(String::as_str) == Some("qdisc")
@@ -881,11 +948,17 @@ mod tests {
                 if fail_classes && args.get(1).map(String::as_str) == Some("class") {
                     return Err(io::Error::other("class boom"));
                 }
-                if *fail_delete.lock().unwrap()
-                    && args.get(1).map(String::as_str) == Some("qdisc")
+                if args.get(1).map(String::as_str) == Some("qdisc")
                     && args.get(2).map(String::as_str) == Some("del")
                 {
-                    return Err(io::Error::other("delete boom"));
+                    if delete_missing.load(Ordering::SeqCst) {
+                        return Err(io::Error::other(
+                            "`tc qdisc del dev eth0 root` 失败（exit status: 2）：Cannot find device \"eth0\"",
+                        ));
+                    }
+                    if *fail_delete.lock().unwrap() {
+                        return Err(io::Error::other("delete boom"));
+                    }
                 }
                 // 模拟「带参数恢复被内核拒绝」：只接受裸 fq_codel。
                 if *fail_restore_params.lock().unwrap()
@@ -1144,6 +1217,13 @@ mod tests {
             manager.is_applied(),
             "删除失败后 applied 必须保留，否则规则会永久脱离安全阀跟踪"
         );
+        assert!(
+            manager
+                .last_error()
+                .is_some_and(|error| error.contains("delete boom")),
+            "删除失败原因必须暴露给 RuntimeReport：{:?}",
+            manager.last_error()
+        );
         let calls = fake.calls();
         assert_eq!(
             calls,
@@ -1160,11 +1240,38 @@ mod tests {
         fake.clear_calls();
         assert!(manager.safety_check(start + Duration::from_secs(32)));
         assert!(!manager.is_applied(), "删除成功后必须清 applied");
+        assert!(manager.last_error().is_none(), "清理成功后必须清除 tc 错误");
         let calls = fake.calls();
         assert_eq!(calls.len(), 2, "重试 = 删 handle + 恢复 root：{calls:?}");
         assert_eq!(calls[0], delete_args("eth0"));
         assert_eq!(restore_kind(&calls[1]), Some("fq_codel"));
         assert!(read_state(&state).is_empty());
+    }
+
+    /// 删除失败必须写入 last_error（供 RuntimeReport 回传主控），成功清理后清空；
+    /// 不能把「删除失败」当成功而提前清掉错误或 applied 跟踪。
+    #[test]
+    fn delete_failure_sets_last_error_and_successful_cleanup_clears_it() {
+        let fake = FakeTc::new();
+        let state = TempState::new();
+        let mut manager = manager(&fake, &state);
+        let start = Instant::now();
+        manager.apply(&[node(443, 100_000)], start).unwrap();
+        assert!(manager.last_error().is_none());
+
+        fake.set_failing_delete(true);
+        manager.apply(&[], start + Duration::from_secs(1)).unwrap();
+        let error = manager.last_error().expect("删除失败必须记录 last_error");
+        assert!(error.contains("delete boom"), "{error}");
+        assert!(manager.is_applied(), "删除失败不能清 applied");
+
+        fake.set_failing_delete(false);
+        manager.apply(&[], start + Duration::from_secs(2)).unwrap();
+        assert!(
+            manager.last_error().is_none(),
+            "成功清理后应清除 last_error"
+        );
+        assert!(!manager.is_applied());
     }
 
     #[test]
@@ -1308,11 +1415,10 @@ mod tests {
         );
         assert!(
             manager
-                .last_error
-                .as_deref()
+                .last_error()
                 .is_some_and(|error| error.contains("show boom")),
             "必须记录 show 失败原因：{:?}",
-            manager.last_error
+            manager.last_error()
         );
         assert_eq!(
             fake.calls(),
@@ -1333,6 +1439,55 @@ mod tests {
             "安全阀必须继续删除自己的 handle 并恢复原始根队列：{calls:?}"
         );
         assert!(calls.iter().any(|call| *call == delete_args("eth0")));
+    }
+
+    /// 网卡消失后删除自己的 qdisc 必然返回 ENODEV：不能再无限保留 applied
+    /// 让安全阀每轮重试而限速永不应用；清除跟踪，网卡恢复后可重新应用。
+    #[test]
+    fn missing_interface_delete_clears_applied_and_allows_reapply() {
+        let fake = FakeTc::new();
+        let state = TempState::new();
+        let mut manager = manager(&fake, &state);
+        let start = Instant::now();
+        manager.apply(&[node(443, 100_000)], start).unwrap();
+        assert!(manager.is_applied());
+
+        // 网卡消失：删除自己的 handle 返回 ENODEV，视为规则已随网卡消失。
+        fake.set_delete_missing(true);
+        fake.clear_calls();
+        manager.apply(&[], start + Duration::from_secs(1)).unwrap();
+        assert!(
+            !manager.is_applied(),
+            "网卡消失后必须释放 applied 跟踪，不能永远重试"
+        );
+        let calls = fake.calls();
+        assert_eq!(
+            calls.len(),
+            1,
+            "网卡不存在时只尝试删除一次，不再恢复 root：{calls:?}"
+        );
+        assert_eq!(calls[0], delete_args("eth0"));
+        assert!(
+            read_state(&state).is_empty(),
+            "接口对应的原始 root 快照应清除"
+        );
+
+        // 网卡恢复且期望态仍有速率：下一轮必须重新应用（不会卡在旧 applied）。
+        fake.set_delete_missing(false);
+        fake.clear_calls();
+        manager
+            .apply(&[node(443, 100_000)], start + Duration::from_secs(2))
+            .unwrap();
+        assert!(manager.is_applied(), "网卡恢复后应重新应用限速");
+        assert!(manager.last_error.is_none());
+        assert!(
+            fake.calls()
+                .iter()
+                .any(|call| call.get(1).map(String::as_str) == Some("qdisc")
+                    && call.get(2).map(String::as_str) == Some("replace")),
+            "应重新写 htb qdisc：{:?}",
+            fake.calls()
+        );
     }
 
     /// show 恢复后下一次 apply 要能正常重建并重新武装；随后的清理仍按

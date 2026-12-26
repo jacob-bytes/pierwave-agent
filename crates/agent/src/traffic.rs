@@ -26,11 +26,11 @@
 //!
 //! # pending / ack（审计 A7，协议 35 起由主控确认）
 //!
-//! 采样得到的增量先暂存成一份**未确认报告**（带 `seq`）。协议 35 起，只有
-//! 主控回 `TrafficAck { boot_id, seq }`（事务提交成功后才会发）才 `ack` 提交
-//! 基线；发送成功本身不再代表落库成功。发送失败/未确认时报告原样保留，下一次
-//! （重连后）重试同一个 `seq`：主控按 `(server_id, boot_id, seq)` 幂等去重，
-//! 重复投递不会重复计费。
+//! 采样得到的增量先暂存成一份**未确认报告**（带 `seq`；大报告会拆成多个
+//! 分块，见下文）。协议 35 起，只有主控回 `TrafficAck { boot_id, seq }`
+//! （事务提交成功后才会发）才 `ack` 提交基线；发送成功本身不再代表落库成功。
+//! 发送失败/未确认时报告原样保留，下一次（重连后）重试同一个 `seq`：主控按
+//! `(server_id, boot_id, seq)` 幂等去重，重复投递不会重复计费。
 //!
 //! 主控协议 < 35 时没有确认消息，保持旧行为：发送成功即 `ack`，否则会永远
 //! 停在 pending。见 [`TrafficSampler::sent`]。
@@ -45,16 +45,38 @@
 //! 快照再按顺序生成后续 `seq` 的报告。这样即使 xray 在确认前被重启、计数器
 //! 归零，这段增量也不会丢。
 //!
+//! # 原子采样：generation 前后各读一次（第 17 轮审计）
+//!
+//! 读取 stats 前后各读一次 xray 进程 generation，只有两次都成功且相同才接受
+//! 该快照。xray 恰在两次读取之间重启时，旧进程的计数配上新 generation 的
+//! 组合会被丢弃（不修改基线 / pending），下一轮重试。配置了 generation 探针
+//! 但任一次返回 `None` 时同样跳过本轮，绝不当成「同一 generation」继续，
+//! 否则下一次读到新 generation 时会把新进程的整份计数再计一次。探针没装配
+//! （平台不支持 systemd）时保持旧行为：用计数器回退判断重启。
+//!
+//! # 分块上报（第 17 轮审计）
+//!
+//! 主控 WS 单帧 / 单消息上限 1 MiB。单份报告按完整 `AgentMessage::Traffic`
+//! JSON 序列化后超过 512 KiB（留一半余量）时，拆成多个独立 `TrafficReport`：
+//! 每块分配新的 `seq`、沿用同一个 `boot_id`，没有新增协议字段，主控现有
+//! `(server_id, boot_id, seq)` 幂等照常工作。每块的确认状态独立落盘，**所有
+//! 分块都 Ack 后**才把该快照提交为基线；任一块未确认都保留 pending，崩溃 /
+//! 重连后只补发未确认的块（同一 `seq`）。确认可以乱序、重复，重复确认幂等。
+//! 分块绝不拆开单条 `TrafficDelta`：单条 delta 自身超过一帧预算时本轮报错、
+//! 不改任何状态，绝不生成永远超过主控上限的帧。
+//!
 //! # 持久化（state_dir 0600 JSON）
 //!
 //! pending、冻结队列与**已确认基线**都保存在 `state_dir/traffic-state.json`：
-//! 记录 `boot_id`、`seq`、`deltas`、`reset`、对应快照与基线。文件绑定 token
-//! 指纹（以及注册 Ack 后的 `server_id`），换 token / 换服务器时丢弃，不把旧
-//! 服务器的未确认增量报给新服务器。进程重启后用**同一个 `boot_id` / `seq`**
-//! 重发未确认报告，主控按 `(server_id, boot_id, seq)` 幂等去重；ack 后 pending
-//! 从文件里清掉并推进基线，所以重启后不会重复计费。文件损坏、版本不认识或
-//! 身份不匹配时按降级处理：丢弃状态、重新生成 `boot_id`，下一轮采样只建立
-//! 基线、不上报历史累计值。
+//! 记录 `boot_id`、`seq`、分块 `deltas`（含逐块是否已确认）、`reset`、对应
+//! 快照与基线。状态文件版本 2 引入分块；版本 1 的单块 pending 文件仍可读
+//! （加载时按一个未确认分块处理）。文件绑定 token 指纹（以及注册 Ack 后的
+//! `server_id`），换 token / 换服务器时丢弃，不把旧服务器的未确认增量报给新
+//! 服务器。进程重启后用**同一个 `boot_id` / `seq`** 重发未确认报告，主控按
+//! `(server_id, boot_id, seq)` 幂等去重；全部 ack 后 pending 从文件里清掉并
+//! 推进基线，所以重启后不会重复计费。文件损坏、版本不认识或身份不匹配时按
+//! 降级处理：丢弃状态、重新生成 `boot_id`，下一轮采样只建立基线、不上报历史
+//! 累计值。
 
 use std::collections::{HashMap, VecDeque};
 use std::net::{IpAddr, SocketAddr, TcpStream, ToSocketAddrs};
@@ -63,7 +85,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result};
-use pierwave_proto::TrafficDelta;
+use pierwave_proto::{AgentMessage, TrafficDelta, TrafficReport};
 use serde::{Deserialize, Serialize};
 
 use crate::{command_output, run_program_bounded};
@@ -73,6 +95,11 @@ pub const DEFAULT_STATS_QUERY_TIMEOUT_MS: u64 = 2_000;
 
 /// 执行 statsquery 命令前的 TCP 探测预算（与健康恢复探测一致）。
 const STATS_TCP_PROBE_TIMEOUT: Duration = Duration::from_millis(300);
+
+/// 单条 `AgentMessage::Traffic` 完整 JSON（含 `type` / `seq` / `boot_id` /
+/// `deltas` 标点）的最大字节数。主控的 WS 消息 / 帧上限是 1 MiB，这里取一半
+/// 留足余量；分块按这个预算切，任何一块都不会触发主控断开。
+pub const TRAFFIC_REPORT_MAX_FRAME_BYTES: usize = 512 * 1024;
 
 /// 每个 email 的 (uplink, downlink) 累计计数。
 pub type Snapshot = HashMap<String, (u64, u64)>;
@@ -115,7 +142,35 @@ pub struct Captured {
 #[derive(Debug)]
 struct Staged {
     captured: Captured,
+    /// 同一份快照拆出的分块（按 seq 升序）；每块独立记录是否已确认。
+    /// 全部 `acked` 后才提交 `captured` 到基线并清空整个 `Staged`。
+    chunks: Vec<StagedChunk>,
+}
+
+#[derive(Debug, Clone)]
+struct StagedChunk {
     report: PendingReport,
+    acked: bool,
+}
+
+impl Staged {
+    /// 最早仍未确认的分块（没有 pending 时只剩已确认块，理论上不会出现）。
+    fn next_unacked(&self) -> Option<&StagedChunk> {
+        self.chunks.iter().find(|chunk| !chunk.acked)
+    }
+
+    /// 所有未确认分块，按 seq 升序；已确认的块不再重发。
+    fn unacked_reports(&self) -> Vec<PendingReport> {
+        self.chunks
+            .iter()
+            .filter(|chunk| !chunk.acked)
+            .map(|chunk| chunk.report.clone())
+            .collect()
+    }
+
+    fn all_acked(&self) -> bool {
+        self.chunks.iter().all(|chunk| chunk.acked)
+    }
 }
 
 /// `TrafficSampler` 里保存的「读取当前 xray 进程 generation」探针。
@@ -140,37 +195,102 @@ pub struct TrafficProbe {
     generation_probe: Option<GenerationProbe>,
     query_timeout: Duration,
     epoch: u64,
+    /// 是否已经建立过已知 generation。探针在「从未成功读到 generation」的
+    /// 环境（如 CI/非 systemd 管理 xray 的 Linux）不能把每次 None 都当成
+    /// 采样失败而永久停采；退回旧的计数器回退判断。
+    generation_required: bool,
 }
 
 impl TrafficProbe {
     /// 执行 statsquery 与 generation 探测并返回一份快照。
     ///
+    /// generation 在读取 stats **前后各读一次**：只有两次都读到值且相同才
+    /// 接受这份快照。xray 在两步之间重启时，旧进程的计数配上新 generation
+    /// 会被丢弃（返回可重试错误）；配置了探针但任一次返回 `None` 也按失败
+    /// 处理，绝不当成「同一 generation」继续。未配置探针时 generation 恒为
+    /// `None`，由调用方退回旧的计数器回退判断。
+    ///
     /// 不修改采样器状态；调用方在锁外拿到结果后再用它推进 pending / 基线。
     pub fn capture(&self, command: &str) -> Result<Captured> {
+        let generation_before = self.read_generation();
+        // 已知 generation 后，读 stats 前探针失败：这一轮的计数可能来自新进程，
+        // 不能继续；也不能把 None 当同 generation 继续。
+        if self.generation_required && generation_before.is_none() {
+            anyhow::bail!(
+                "Xray generation 探针读取失败（before stats），跳过本轮 / failed to read the xray generation (before stats); skipping this sample"
+            );
+        }
         let snapshot = query_stats(command, self.query_timeout)?;
-        let generation = self.generation_probe.as_ref().and_then(|probe| (probe.0)());
-        Ok(Captured {
-            snapshot,
-            generation,
-            epoch: self.epoch,
-        })
+        let generation_after = self.read_generation();
+        match (generation_before, generation_after) {
+            (Some(before), Some(after)) if before == after => Ok(Captured {
+                snapshot,
+                generation: Some(before),
+                epoch: self.epoch,
+            }),
+            (Some(_), Some(_)) => anyhow::bail!(
+                "Xray generation 在读取统计期间发生变化（可能已重启），丢弃本轮快照 / xray generation changed while reading stats (restart in progress); discarding this sample"
+            ),
+            (None, None) if !self.generation_required => {
+                // 探针从未成功过（平台不支持或 xray 不由 systemd 管理）：保持
+                // 旧行为，由计数器回退（现在 < last → 当重启全量）判断。
+                Ok(Captured {
+                    snapshot,
+                    generation: None,
+                    epoch: self.epoch,
+                })
+            }
+            _ => anyhow::bail!(
+                "Xray generation 探针读取失败（after stats），跳过本轮 / failed to read the xray generation (after stats); skipping this sample"
+            ),
+        }
+    }
+
+    /// 读一次 generation；配置了探针但读不到时返回 `None`，由 `capture` 结合
+    /// 是否已有已知 generation 决定是回退旧行为还是跳过本轮。
+    fn read_generation(&self) -> Option<String> {
+        self.generation_probe.as_ref().and_then(|probe| (probe.0)())
     }
 }
 
 /// 流量待确认状态在 state_dir 下的文件名。
 pub const TRAFFIC_STATE_FILE: &str = "traffic-state.json";
-const TRAFFIC_STATE_VERSION: u32 = 1;
+/// 状态文件当前版本。版本 2 起 `staged` 用 `chunks` 保存分块及逐块确认状态；
+/// 版本 1 的单块文件仍可读取（加载时视为一个未确认分块）。
+const TRAFFIC_STATE_VERSION: u32 = 2;
+const LEGACY_TRAFFIC_STATE_VERSION: u32 = 1;
 
-/// 落盘的未确认报告（`PendingReport` + 报告对应的累计快照）。
+/// 落盘的单个未确认分块。
 #[derive(Debug, Serialize, Deserialize)]
-struct PersistedStaged {
+struct PersistedChunk {
     seq: u64,
     deltas: Vec<TrafficDelta>,
+    #[serde(default)]
+    reset: bool,
+    /// 该分块是否已收到主控确认（确认后可跳过重发，但仍需等其余分块）。
+    #[serde(default)]
+    acked: bool,
+}
+
+/// 落盘的未确认报告（分块列表 + 批次对应的累计快照）。
+///
+/// 版本 1 的旧文件只有 `seq` / `deltas` / `reset`；版本 2 写入 `chunks`，
+/// 旧字段保留为第一块 seq 便于阅读，加载时以 `chunks` 为准。
+#[derive(Debug, Serialize, Deserialize)]
+struct PersistedStaged {
+    #[serde(default)]
+    seq: u64,
+    #[serde(default)]
+    deltas: Vec<TrafficDelta>,
+    #[serde(default)]
     reset: bool,
     snapshot: Snapshot,
     /// 产生这份快照的 xray 进程 generation（旧文件 / 未知时为 None）。
     #[serde(default)]
     generation: Option<String>,
+    /// 版本 2 的分块列表；空 = 版本 1 的单块格式（用上面的 `seq` / `deltas`）。
+    #[serde(default)]
+    chunks: Vec<PersistedChunk>,
 }
 
 /// `traffic-state.json` 的完整内容。
@@ -204,7 +324,10 @@ struct PersistedTraffic {
 impl PersistedTraffic {
     /// 结构/语义校验：损坏或自相矛盾的文件整份丢弃，绝不带着半截状态计费。
     fn is_consistent(&self) -> bool {
-        if self.version != TRAFFIC_STATE_VERSION || self.boot_id.is_empty() {
+        if self.boot_id.is_empty()
+            || (self.version != TRAFFIC_STATE_VERSION
+                && self.version != LEGACY_TRAFFIC_STATE_VERSION)
+        {
             return false;
         }
         if !self.baseline_established {
@@ -213,10 +336,24 @@ impl PersistedTraffic {
                 && self.last.is_empty()
                 && self.seq == 0;
         }
-        match &self.staged {
-            Some(staged) => staged.seq > 0 && staged.seq <= self.seq,
-            None => true,
+        let Some(staged) = &self.staged else {
+            return true;
+        };
+        if self.version == LEGACY_TRAFFIC_STATE_VERSION {
+            return staged.chunks.is_empty() && staged.seq > 0 && staged.seq <= self.seq;
         }
+        // 版本 2：分块 seq 必须非零、严格递增、不超过已分配的最大 seq；每块
+        // 必须有增量；全部已确认的 staged 不应该留在文件里（提交时会清空）。
+        !staged.chunks.is_empty()
+            && staged
+                .chunks
+                .iter()
+                .all(|chunk| chunk.seq > 0 && !chunk.deltas.is_empty() && chunk.seq <= self.seq)
+            && staged
+                .chunks
+                .windows(2)
+                .all(|pair| pair[0].seq < pair[1].seq)
+            && !staged.chunks.iter().all(|chunk| chunk.acked)
     }
 }
 
@@ -225,7 +362,7 @@ pub fn state_path(state_dir: &Path) -> PathBuf {
     state_dir.join(TRAFFIC_STATE_FILE)
 }
 
-/// 跨重连、跨进程保留的采样器：已确认基线 + 一份未确认报告 + 冻结队列。
+/// 跨重连、跨进程保留的采样器：已确认基线 + 一批未确认分块 + 冻结队列。
 #[derive(Debug)]
 pub struct TrafficSampler {
     last: Snapshot,
@@ -235,14 +372,15 @@ pub struct TrafficSampler {
     last_generation: Option<String>,
     /// 每次采样时读取当前 xray 进程 generation；`None` = 未配置（纯测试默认）。
     generation_probe: Option<GenerationProbe>,
-    /// 已发送、尚未确认（或尚未发送成功）的报告。
+    /// 已发送、尚未全部确认（或尚未发送成功）的一批分块。
     staged: Option<Staged>,
     /// 等当前 pending 被确认后才能分配 `seq` 的冻结快照，按时间先后排队。
     ///
     /// 只用于重启/升级前的 [`TrafficSampler::freeze`]：绝不能把新快照混进
     /// 已发出的 `seq`，也不能在未 ack 时覆盖 `staged`。
     frozen: VecDeque<Captured>,
-    /// 已分配的最大报告序号；只在 `ack` 之后继续递增。
+    /// 已分配的最大报告序号；未确认期间不分配新号（重试复用同一批 seq），
+    /// 当前批全部确认后才为下一批继续递增。
     seq: u64,
     /// 进程/持久身份；主控用 `(server_id, boot_id, seq)` 去重。
     boot_id: String,
@@ -311,6 +449,7 @@ impl TrafficSampler {
             generation_probe: self.generation_probe.clone(),
             query_timeout: self.query_timeout,
             epoch: self.state_epoch,
+            generation_required: self.last_generation.is_some(),
         }
     }
 
@@ -374,17 +513,45 @@ impl TrafficSampler {
         sampler.baseline_established = persisted.baseline_established;
         sampler.last = persisted.last;
         sampler.last_generation = persisted.last_generation;
-        sampler.staged = persisted.staged.map(|staged| Staged {
-            captured: Captured {
-                snapshot: staged.snapshot,
-                generation: staged.generation,
-                epoch: 0,
-            },
-            report: PendingReport {
-                seq: staged.seq,
-                deltas: staged.deltas,
-                reset: staged.reset,
-            },
+        sampler.staged = persisted.staged.map(|staged| {
+            let PersistedStaged {
+                seq,
+                deltas,
+                reset,
+                snapshot,
+                generation,
+                chunks,
+            } = staged;
+            // 版本 1 的单块文件没有 chunks：按一个未确认分块恢复，后续确认 /
+            // 持久化自动升级成版本 2。
+            let chunks = if chunks.is_empty() {
+                vec![PersistedChunk {
+                    seq,
+                    deltas,
+                    reset,
+                    acked: false,
+                }]
+            } else {
+                chunks
+            };
+            Staged {
+                captured: Captured {
+                    snapshot,
+                    generation,
+                    epoch: 0,
+                },
+                chunks: chunks
+                    .into_iter()
+                    .map(|chunk| StagedChunk {
+                        report: PendingReport {
+                            seq: chunk.seq,
+                            deltas: chunk.deltas,
+                            reset: chunk.reset,
+                        },
+                        acked: chunk.acked,
+                    })
+                    .collect(),
+            }
         });
         sampler.frozen = persisted
             .frozen
@@ -474,11 +641,29 @@ impl TrafficSampler {
             last: self.last.clone(),
             last_generation: self.last_generation.clone(),
             staged: self.staged.as_ref().map(|staged| PersistedStaged {
-                seq: staged.report.seq,
-                deltas: staged.report.deltas.clone(),
-                reset: staged.report.reset,
+                seq: staged
+                    .chunks
+                    .first()
+                    .map(|chunk| chunk.report.seq)
+                    .unwrap_or(0),
+                deltas: Vec::new(),
+                reset: staged
+                    .chunks
+                    .first()
+                    .map(|chunk| chunk.report.reset)
+                    .unwrap_or(false),
                 snapshot: staged.captured.snapshot.clone(),
                 generation: staged.captured.generation.clone(),
+                chunks: staged
+                    .chunks
+                    .iter()
+                    .map(|chunk| PersistedChunk {
+                        seq: chunk.report.seq,
+                        deltas: chunk.report.deltas.clone(),
+                        reset: chunk.report.reset,
+                        acked: chunk.acked,
+                    })
+                    .collect(),
             }),
             frozen: self
                 .frozen
@@ -507,7 +692,7 @@ impl TrafficSampler {
         }
     }
 
-    /// 取下一份要发送的报告。
+    /// 取下一份要发送的报告（单个分块；测试 / 单块路径用）。
     ///
     /// * 已有未确认报告 → 原样返回（同 `seq`、同增量），**不重新采样**；
     /// * 没有未确认报告 → 执行采样；没有增量就立刻对齐基线并返回 `None`；
@@ -517,36 +702,68 @@ impl TrafficSampler {
     /// 下一轮重新采样；调用方只记 warn，不能把失败当成「没有流量」。
     #[cfg(test)]
     pub fn next_report(&mut self, command: &str) -> Result<Option<PendingReport>> {
-        if let Some(report) = self.take_ready_report() {
+        if let Some(report) = self.take_ready_report()? {
             return Ok(Some(report));
         }
         let captured = self.capture(command)?;
-        Ok(self.next_report_from_captured(captured))
+        self.next_report_from_captured(captured)
     }
 
-    /// 不启动任何子进程，只返回已有的 pending 或把最老的冻结快照转成报告。
-    /// 锁外采样路径用它先走无采样快路径，也用来在拿到快照后重新确认竞争结果。
-    pub fn take_ready_report(&mut self) -> Option<PendingReport> {
+    /// 不启动任何子进程，返回当前 pending 批中**所有未确认分块**（按 seq 升序）；
+    /// 没有 staged 时先把最老的冻结快照转成一批。锁外采样路径用它先走无采样
+    /// 快路径，也用来在拿到快照后重新确认竞争结果。
+    ///
+    /// 单条 delta 超大等分块错误会返回 `Err`，且不改动任何状态（冻结快照也
+    /// 保留在队首，下一轮可重试）。
+    pub fn take_ready_reports(&mut self) -> Result<Vec<PendingReport>> {
         if let Some(staged) = &self.staged {
-            return Some(staged.report.clone());
+            return Ok(staged.unacked_reports());
         }
-        self.stage_next_frozen()
+        self.stage_next_frozen()?;
+        Ok(self
+            .staged
+            .as_ref()
+            .map(Staged::unacked_reports)
+            .unwrap_or_default())
     }
 
-    /// 用锁外采到的快照完成 `next_report` 的暂存语义。
+    /// [`Self::take_ready_reports`] 的单块形式（测试 / 旧调用方）。
+    #[cfg(test)]
+    pub fn take_ready_report(&mut self) -> Result<Option<PendingReport>> {
+        Ok(self.take_ready_reports()?.into_iter().next())
+    }
+
+    /// 用锁外采到的快照完成 `next_report` 的暂存语义，返回全部未确认分块。
     ///
     /// 如果等待采样期间别的路径已经产生了 pending 或冻结队列（它们也必须
     /// 先拿到采样 gate，所以只可能来自 ack 后解冻等状态推进），优先返回
-    /// 已有报告、丢弃这次的快照，绝不把两份快照混进同一个 `seq`。
-    pub fn next_report_from_captured(&mut self, captured: Captured) -> Option<PendingReport> {
+    /// 已有报告、丢弃这次的快照，绝不把两份快照混进同一批 `seq`。
+    pub fn next_reports_from_captured(&mut self, captured: Captured) -> Result<Vec<PendingReport>> {
         if captured.epoch != self.state_epoch {
-            return self.take_ready_report();
+            return self.take_ready_reports();
         }
-        if let Some(report) = self.take_ready_report() {
-            return Some(report);
+        let ready = self.take_ready_reports()?;
+        if !ready.is_empty() {
+            return Ok(ready);
         }
-        self.stage_captured(captured);
-        self.staged.as_ref().map(|staged| staged.report.clone())
+        self.stage_captured(captured)?;
+        Ok(self
+            .staged
+            .as_ref()
+            .map(Staged::unacked_reports)
+            .unwrap_or_default())
+    }
+
+    /// [`Self::next_reports_from_captured`] 的单块形式（测试 / 旧调用方）。
+    #[cfg(test)]
+    pub fn next_report_from_captured(
+        &mut self,
+        captured: Captured,
+    ) -> Result<Option<PendingReport>> {
+        Ok(self
+            .next_reports_from_captured(captured)?
+            .into_iter()
+            .next())
     }
 
     /// 在 apply（可能重启 xray）或升级退出前冻结当前累计计数。
@@ -561,28 +778,28 @@ impl TrafficSampler {
     #[cfg(test)]
     pub fn freeze(&mut self, command: &str) -> Result<()> {
         let captured = self.capture(command)?;
-        self.freeze_from_captured(captured);
-        Ok(())
+        self.freeze_from_captured(captured)
     }
 
     /// 用锁外采到的快照完成 `freeze` 的队列语义（不启动子进程）。
-    pub fn freeze_from_captured(&mut self, captured: Captured) {
+    pub fn freeze_from_captured(&mut self, captured: Captured) -> Result<()> {
         if captured.epoch != self.state_epoch {
-            return;
+            return Ok(());
         }
         let latest = self
             .frozen
             .back()
             .or_else(|| self.staged.as_ref().map(|staged| &staged.captured));
         if latest.is_some_and(|latest| latest.snapshot == captured.snapshot) {
-            return;
+            return Ok(());
         }
         if self.staged.is_none() && self.frozen.is_empty() {
-            self.stage_captured(captured);
+            self.stage_captured(captured)?;
         } else {
             self.frozen.push_back(captured);
             self.persist();
         }
+        Ok(())
     }
 
     /// 独立采样循环（连接无关的周期采样）使用的入口。
@@ -596,25 +813,24 @@ impl TrafficSampler {
     #[cfg(test)]
     pub fn sample_periodic(&mut self, command: &str) -> Result<()> {
         let captured = self.capture(command)?;
-        self.sample_periodic_from_captured(captured);
-        Ok(())
+        self.sample_periodic_from_captured(captured)
     }
 
     /// 用锁外采到的快照完成 `sample_periodic` 的合并 / 入队语义。
-    pub fn sample_periodic_from_captured(&mut self, captured: Captured) {
+    pub fn sample_periodic_from_captured(&mut self, captured: Captured) -> Result<()> {
         if captured.epoch != self.state_epoch {
-            return;
+            return Ok(());
         }
         let latest = self
             .frozen
             .back()
             .or_else(|| self.staged.as_ref().map(|staged| &staged.captured));
         if latest.is_some_and(|latest| latest.snapshot == captured.snapshot) {
-            return;
+            return Ok(());
         }
         if self.staged.is_none() && self.frozen.is_empty() {
-            self.stage_captured(captured);
-            return;
+            self.stage_captured(captured)?;
+            return Ok(());
         }
         if let Some(previous) = self.frozen.back() {
             // 只有同一个 xray 进程的单调增长才能合并；generation 变化
@@ -625,11 +841,12 @@ impl TrafficSampler {
                 self.frozen.pop_back();
                 self.frozen.push_back(captured);
                 self.persist();
-                return;
+                return Ok(());
             }
         }
         self.frozen.push_back(captured);
         self.persist();
+        Ok(())
     }
 
     /// 是否还有已冻结、等 pending ack 后待转成报告的计数快照。
@@ -637,10 +854,11 @@ impl TrafficSampler {
         !self.frozen.is_empty()
     }
 
-    /// 发送成功后提交基线：只有主控能看到的增量才推进 `last`。
+    /// 提交当前 pending 批的全部未确认分块到基线（发送成功即确认的旧语义）。
     ///
     /// 协议 35 起由 [`Self::confirm`] 在收到主控 `TrafficAck` 后调用；旧主控
-    /// （< 35）没有确认消息，由 [`Self::sent`] 在发送成功后直接调用。
+    /// （< 35）没有确认消息，由 [`Self::sent`] 在发送成功后直接调用。分块报告
+    /// 只在所有分块都已确认（或旧主控整批发送成功）后才会走到这里。
     pub fn ack(&mut self) {
         if let Some(staged) = self.staged.take() {
             self.commit(staged.captured);
@@ -650,37 +868,56 @@ impl TrafficSampler {
 
     /// 报告已经**成功写进连接**之后的本地状态推进。
     ///
-    /// * `requires_ack = true`（主控协议 >= 35）：保留 pending，返回等待确认的
-    ///   `seq`；只有 [`Self::confirm`] 收到匹配的 `TrafficAck` 才推进基线。
+    /// * `requires_ack = true`（主控协议 >= 35）：保留 pending，返回最早未确认
+    ///   分块的 `seq`；只有 [`Self::confirm`] 收到该批**所有**分块的
+    ///   `TrafficAck` 才推进基线。
     /// * `requires_ack = false`（旧主控 < 35）：没有确认消息，发送成功即 `ack`，
     ///   否则 pending 永远无人确认、Agent 会一直卡住。返回 `None`。
     ///
     /// 发送失败时调用方**不会**走到这里，pending 原样保留。
     pub fn sent(&mut self, requires_ack: bool) -> Option<u64> {
         if requires_ack {
-            return self.staged.as_ref().map(|staged| staged.report.seq);
+            return self.pending_seq();
         }
         self.ack();
         None
     }
 
-    /// 收到主控确认：只有 `seq` 与当前未确认报告一致才推进基线。
+    /// 收到主控确认：`seq` 必须是当前 pending 批里尚未确认的某个分块。
     ///
-    /// 返回 `true` 表示已推进；未知/过期 `seq` 返回 `false`，pending 不受影响，
-    /// 避免一个迟到或串线的确认把别的报告提前提交。
+    /// 分块确认可以乱序，重复确认幂等返回 `false`；只有该批**所有**分块都
+    /// 确认后才提交快照到基线。未知 / 过期 `seq` 返回 `false`，pending 不受
+    /// 影响，避免迟到或串线的确认把别的报告提前提交。
     pub fn confirm(&mut self, seq: u64) -> bool {
-        match &self.staged {
-            Some(staged) if staged.report.seq == seq => {
-                self.ack();
-                true
-            }
-            _ => false,
+        let Some(staged) = self.staged.as_mut() else {
+            return false;
+        };
+        let Some(chunk) = staged
+            .chunks
+            .iter_mut()
+            .find(|chunk| chunk.report.seq == seq)
+        else {
+            return false;
+        };
+        if chunk.acked {
+            return false;
         }
+        chunk.acked = true;
+        if staged.all_acked() {
+            if let Some(staged) = self.staged.take() {
+                self.commit(staged.captured);
+            }
+        }
+        self.persist();
+        true
     }
 
-    /// 当前未确认报告的 `seq`（没有 pending 时 `None`）。
+    /// 最早仍未确认分块的 `seq`（没有 pending 时 `None`）。
     pub fn pending_seq(&self) -> Option<u64> {
-        self.staged.as_ref().map(|staged| staged.report.seq)
+        self.staged
+            .as_ref()
+            .and_then(Staged::next_unacked)
+            .map(|chunk| chunk.report.seq)
     }
 
     /// 是否有等待确认的报告；重连后据此决定要不要立刻补发。
@@ -688,10 +925,10 @@ impl TrafficSampler {
         self.staged.is_some()
     }
 
-    /// 采样：执行 statsquery 并读取当前 xray 进程 generation。
+    /// 采样：执行 statsquery 并在读取前后各读一次当前 xray 进程 generation。
     ///
-    /// 命令失败 / 输出非法时直接返回错误，**不调用** generation 探针，也
-    /// 不修改任何状态。
+    /// 命令失败 / 输出非法 / generation 前后不一致 / 探针返回 None 时直接
+    /// 返回错误，不修改任何状态。
     #[cfg(test)]
     fn capture(&self, command: &str) -> Result<Captured> {
         self.capture_probe().capture(command)
@@ -700,17 +937,21 @@ impl TrafficSampler {
     /// 用一份新快照推进/暂存，拆出来便于纯逻辑单测。
     ///
     /// 首次成功采样只建立基线；已有未确认报告时直接返回它，绝不把新快照
-    /// 合并进同一个 `seq`。
-    fn stage_captured(&mut self, now: Captured) -> Sample {
+    /// 合并进同一批 `seq`。有增量时按帧预算拆成若干分块，每块分配独立
+    /// `seq`；单条 delta 自身超限时返回错误且不改任何状态。
+    fn stage_captured(&mut self, now: Captured) -> Result<Sample> {
         if let Some(staged) = &self.staged {
-            return staged.report.sample();
+            return Ok(staged
+                .next_unacked()
+                .map(|chunk| chunk.report.sample())
+                .unwrap_or_default());
         }
         if !self.baseline_established {
             self.baseline_established = true;
             self.last = now.snapshot;
             self.last_generation = now.generation;
             self.persist();
-            return Sample::default();
+            return Ok(Sample::default());
         }
 
         let sample = self.compute(&now);
@@ -718,31 +959,45 @@ impl TrafficSampler {
             // 没有要上报的字节：不需要占用 seq，直接对齐基线。
             self.commit(now);
             self.persist();
-            return sample;
+            return Ok(sample);
         }
 
-        self.seq = self.seq.wrapping_add(1);
+        let first_seq = self.seq.wrapping_add(1);
+        let chunks = split_into_chunks(
+            &self.boot_id,
+            first_seq,
+            sample.deltas.clone(),
+            sample.reset,
+        )?;
+        let last_seq = chunks.last().map(|chunk| chunk.seq).unwrap_or(self.seq);
+        self.seq = last_seq;
         self.staged = Some(Staged {
             captured: now,
-            report: PendingReport {
-                seq: self.seq,
-                deltas: sample.deltas.clone(),
-                reset: sample.reset,
-            },
+            chunks: chunks
+                .into_iter()
+                .map(|report| StagedChunk {
+                    report,
+                    acked: false,
+                })
+                .collect(),
         });
         self.persist();
-        sample
+        Ok(sample)
     }
 
     /// 把最早的冻结快照按已确认基线转成报告；空增量直接对齐基线并继续。
-    fn stage_next_frozen(&mut self) -> Option<PendingReport> {
-        while let Some(captured) = self.frozen.pop_front() {
-            self.stage_captured(captured);
+    ///
+    /// 分块失败（单条 delta 超限等）时把该冻结快照留在队首并返回错误，绝不
+    /// 丢弃或改动基线。
+    fn stage_next_frozen(&mut self) -> Result<Option<PendingReport>> {
+        while let Some(captured) = self.frozen.front().cloned() {
+            self.stage_captured(captured)?;
+            self.frozen.pop_front();
             if let Some(staged) = &self.staged {
-                return Some(staged.report.clone());
+                return Ok(staged.next_unacked().map(|chunk| chunk.report.clone()));
             }
         }
-        None
+        Ok(None)
     }
 
     /// 对照**已确认**基线计算增量；不修改任何状态。
@@ -818,22 +1073,26 @@ impl TrafficSampler {
     }
 
     #[cfg(test)]
-    fn baseline(&self) -> &Snapshot {
+    pub(crate) fn baseline(&self) -> &Snapshot {
         &self.last
     }
 
     #[cfg(test)]
     fn pending(&self) -> Option<&PendingReport> {
-        self.staged.as_ref().map(|staged| &staged.report)
+        self.staged
+            .as_ref()
+            .and_then(Staged::next_unacked)
+            .map(|chunk| &chunk.report)
     }
 
     #[cfg(test)]
-    fn stage(&mut self, now: Snapshot) -> Sample {
+    pub(crate) fn stage(&mut self, now: Snapshot) -> Sample {
         self.stage_captured(Captured {
             snapshot: now,
             generation: None,
             epoch: self.state_epoch,
         })
+        .expect("test snapshot must fit the traffic frame budget")
     }
 
     #[cfg(test)]
@@ -863,6 +1122,110 @@ impl PendingReport {
             reset: self.reset,
         }
     }
+}
+
+/// 空 `deltas` 的 `AgentMessage::Traffic` 完整 JSON 长度；用于按块累计预算。
+fn traffic_frame_len_without_deltas(seq: u64, boot_id: &str) -> Result<usize> {
+    let message = AgentMessage::Traffic(TrafficReport {
+        seq,
+        boot_id: boot_id.to_string(),
+        deltas: Vec::new(),
+    });
+    Ok(serde_json::to_vec(&message)?.len())
+}
+
+/// 校验并构造一个分块：完整 `AgentMessage::Traffic` 序列化后不得超过
+/// [`TRAFFIC_REPORT_MAX_FRAME_BYTES`]。
+fn finish_traffic_chunk(
+    boot_id: &str,
+    seq: u64,
+    deltas: Vec<TrafficDelta>,
+    reset: bool,
+) -> Result<PendingReport> {
+    let message = AgentMessage::Traffic(TrafficReport {
+        seq,
+        boot_id: boot_id.to_string(),
+        deltas,
+    });
+    let bytes = serde_json::to_vec(&message)?.len();
+    if bytes > TRAFFIC_REPORT_MAX_FRAME_BYTES {
+        anyhow::bail!(
+            "流量分块 seq={seq} 序列化后 {bytes} 字节超过单帧预算 {} / traffic chunk seq={seq} serializes to {bytes} bytes, exceeding the per-frame budget {}",
+            TRAFFIC_REPORT_MAX_FRAME_BYTES,
+            TRAFFIC_REPORT_MAX_FRAME_BYTES
+        );
+    }
+    let AgentMessage::Traffic(report) = message else {
+        unreachable!("just built an AgentMessage::Traffic");
+    };
+    Ok(PendingReport {
+        seq: report.seq,
+        deltas: report.deltas,
+        reset,
+    })
+}
+
+/// 把一份快照的完整增量切成若干独立分块。
+///
+/// 每块分配新的 `seq`（从 `first_seq` 起连续）、沿用相同 `boot_id`，完整
+/// `AgentMessage::Traffic` JSON 不超过 [`TRAFFIC_REPORT_MAX_FRAME_BYTES`]。
+/// 分块**不拆开单条 [`TrafficDelta`]**：单条 delta 自身放不进一帧时返回错误
+/// （调用方保持基线 / pending 不变，下一轮重试），绝不生成永远超限的帧。
+/// 同一批分块共享原快照的 `reset` 标记（仅用于日志提示，不上线协议）。
+fn split_into_chunks(
+    boot_id: &str,
+    first_seq: u64,
+    deltas: Vec<TrafficDelta>,
+    reset: bool,
+) -> Result<Vec<PendingReport>> {
+    let mut reports = Vec::new();
+    let mut current: Vec<TrafficDelta> = Vec::new();
+    let mut current_serialized_len = 0usize;
+    let mut chunk_seq = first_seq;
+    let mut base_len = traffic_frame_len_without_deltas(chunk_seq, boot_id)?;
+
+    let oversized = |email_len: usize| {
+        anyhow::anyhow!(
+            "单条 TrafficDelta 序列化后超过单帧预算 {} 字节（email 长度 {email_len}），拒绝生成永远超限的帧 / a single TrafficDelta exceeds the per-frame budget of {} bytes (email length {email_len}); refusing to emit an oversized frame",
+            TRAFFIC_REPORT_MAX_FRAME_BYTES,
+            TRAFFIC_REPORT_MAX_FRAME_BYTES
+        )
+    };
+
+    for delta in deltas {
+        let delta_len = serde_json::to_vec(&delta)?.len();
+        // 当前块有 n 条 delta 时再加一条：base + 已有长度 + 新条长度 + n 个逗号。
+        let projected = if current.is_empty() {
+            base_len + delta_len
+        } else {
+            base_len + current_serialized_len + delta_len + current.len()
+        };
+        if projected <= TRAFFIC_REPORT_MAX_FRAME_BYTES {
+            current.push(delta);
+            current_serialized_len += delta_len;
+            continue;
+        }
+        if current.is_empty() {
+            return Err(oversized(delta.email.len()));
+        }
+        reports.push(finish_traffic_chunk(
+            boot_id,
+            chunk_seq,
+            std::mem::take(&mut current),
+            reset,
+        )?);
+        chunk_seq = chunk_seq.wrapping_add(1);
+        base_len = traffic_frame_len_without_deltas(chunk_seq, boot_id)?;
+        if base_len + delta_len > TRAFFIC_REPORT_MAX_FRAME_BYTES {
+            return Err(oversized(delta.email.len()));
+        }
+        current.push(delta);
+        current_serialized_len = delta_len;
+    }
+    if !current.is_empty() {
+        reports.push(finish_traffic_chunk(boot_id, chunk_seq, current, reset)?);
+    }
+    Ok(reports)
 }
 
 /// 解析 `xray api statsquery` 的 JSON：
@@ -999,6 +1362,14 @@ fn query_stats(command: &str, timeout: Duration) -> Result<Snapshot> {
 ///
 /// 命令不可用（macOS 测试机、容器里没有 systemd）、unit 未运行或输出不完整
 /// 时返回 `None` —— 调用方视为「generation 未知」，退回旧的计数器判断。
+///
+/// 注意：装配了本探针后，运行期任何一次返回 `None` 都表示「本轮无法确认
+/// generation」，[`TrafficProbe::capture`] 会跳过本轮而不是退回计数器判断。
+/// 因此生产代码只在 [`generation_probe_available`] 为真时装配探针。
+pub fn generation_probe_available() -> bool {
+    Path::new("/run/systemd/system").is_dir()
+}
+
 pub fn probe_systemd_generation(unit: &str) -> Option<String> {
     let unit = unit.trim();
     if unit.is_empty() {
@@ -1856,20 +2227,25 @@ mod tests {
         let probe = sampler.capture_probe();
         let captured = probe.capture(&command).unwrap();
         sampler.reset();
-        sampler.sample_periodic_from_captured(captured.clone());
+        sampler
+            .sample_periodic_from_captured(captured.clone())
+            .unwrap();
         assert!(!sampler.has_pending());
         assert!(
             !sampler.baseline_established && sampler.baseline().is_empty(),
             "reset 前的旧采样不能重新建立基线"
         );
         assert!(
-            sampler.next_report_from_captured(captured).is_none(),
+            sampler
+                .next_report_from_captured(captured)
+                .unwrap()
+                .is_none(),
             "reset 前的旧采样不能再变成新服务器的报告"
         );
 
         // reset 后新开始的采样（新代次）必须正常建立基线。
         let fresh = sampler.capture_probe().capture(&command).unwrap();
-        sampler.sample_periodic_from_captured(fresh);
+        sampler.sample_periodic_from_captured(fresh).unwrap();
         assert!(sampler.baseline_established);
         assert_eq!(sampler.baseline().get(EMAIL), Some(&(1000, 500)));
     }
@@ -2276,5 +2652,696 @@ mod tests {
         let second = reloaded.next_report("   ").unwrap().unwrap();
         assert!(second.reset, "持久化的 generation 必须让重启后的段整份上报");
         assert_eq!(pending_delta_of(&second, EMAIL), (4000, 3000));
+    }
+
+    /// 生成一个足够大的快照：每条 email 约 200 字节，5000 个用户完整 JSON
+    /// 超过主控 1 MiB 上限，必须触发分块。
+    fn large_snapshot(users: usize) -> Snapshot {
+        (0..users)
+            .map(|index| {
+                let email = format!("user-{index:05}-{}.example.test", "x".repeat(180));
+                (email, (1_000_000 + index as u64, 2_000_000 + index as u64))
+            })
+            .collect()
+    }
+
+    fn expected_deltas(snapshot: &Snapshot) -> Vec<TrafficDelta> {
+        let mut deltas: Vec<TrafficDelta> = snapshot
+            .iter()
+            .map(|(email, &(uplink, downlink))| TrafficDelta {
+                email: email.clone(),
+                uplink,
+                downlink,
+            })
+            .collect();
+        deltas.sort_by(|left, right| left.email.cmp(&right.email));
+        deltas
+    }
+
+    fn delta_keys(deltas: &[TrafficDelta]) -> Vec<(String, u64, u64)> {
+        deltas
+            .iter()
+            .map(|delta| (delta.email.clone(), delta.uplink, delta.downlink))
+            .collect()
+    }
+
+    /// 注入可变 generation 序列：每次 capture 消耗两次（采样前 / 采样后），
+    /// 队列为空时返回 None，测试末尾断言全部读完以证明两次都读了。
+    type GenerationReads = Arc<std::sync::Mutex<std::collections::VecDeque<Option<String>>>>;
+
+    fn scripted_generation(values: &[Option<&str>]) -> GenerationReads {
+        Arc::new(std::sync::Mutex::new(
+            values
+                .iter()
+                .map(|value| value.map(str::to_string))
+                .collect(),
+        ))
+    }
+
+    fn generation_probe(
+        reads: &GenerationReads,
+    ) -> impl Fn() -> Option<String> + Send + Sync + 'static {
+        let reads = Arc::clone(reads);
+        move || {
+            reads
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .pop_front()
+                .flatten()
+        }
+    }
+
+    /// 第 17 轮审计 A：xray 恰在「读 stats」期间重启（g_before != g_after）时，
+    /// 旧快照必须被丢弃，不产生报告、不改基线；下一轮新进程的整份计数只计一次。
+    #[cfg(unix)]
+    #[test]
+    fn generation_change_during_stats_read_discards_sample_and_counts_new_process_once() {
+        let dir = TempDir::new();
+        let script = dir.script();
+        let command = format!("sh {}", script.display());
+        let reads = scripted_generation(&[
+            Some("g0"),
+            Some("g0"), // 建立基线
+            Some("g0"),
+            Some("g1"), // 读 stats 期间 xray 重启
+            Some("g1"),
+            Some("g1"), // 新进程快照：两次都 g1
+            Some("g1"),
+            Some("g1"), // 同 generation 不变
+        ]);
+        let mut sampler = TrafficSampler::new().with_generation_probe(generation_probe(&reads));
+
+        write_script(
+            &script,
+            &format!("#!/bin/sh\ncat <<'JSON'\n{}\nJSON\n", json(1000, 500)),
+        );
+        assert!(sampler.next_report(&command).unwrap().is_none());
+        assert_eq!(sampler.baseline().get(EMAIL), Some(&(1000, 500)));
+
+        // 旧进程的最后一份快照（1500/700），但读 stats 前后 generation 变了。
+        write_script(
+            &script,
+            &format!("#!/bin/sh\ncat <<'JSON'\n{}\nJSON\n", json(1500, 700)),
+        );
+        let error = sampler.next_report(&command).unwrap_err();
+        assert!(
+            format!("{error:#}").contains("generation"),
+            "错误必须说明 generation 变化: {error:#}"
+        );
+        assert!(sampler.pending().is_none());
+        assert_eq!(sampler.pending_seq(), None);
+        assert_eq!(sampler.seq, 0, "丢弃的采样不能占用 seq");
+        assert_eq!(
+            sampler.baseline().get(EMAIL),
+            Some(&(1000, 500)),
+            "丢弃的采样不能推进 / 覆盖基线"
+        );
+
+        // 新进程计数从 0 涨到 3000/2000（已超过旧基线）：整份只报一次。
+        write_script(
+            &script,
+            &format!("#!/bin/sh\ncat <<'JSON'\n{}\nJSON\n", json(3000, 2000)),
+        );
+        let restarted = sampler.next_report(&command).unwrap().unwrap();
+        assert!(restarted.reset, "新 generation 必须标记 reset");
+        assert_eq!(pending_delta_of(&restarted, EMAIL), (3000, 2000));
+        assert!(sampler.confirm(restarted.seq));
+        assert_eq!(sampler.baseline().get(EMAIL), Some(&(3000, 2000)));
+
+        // 同一 generation 的下一轮没有新增量：不能再把整份新值重复上报。
+        assert!(sampler.next_report(&command).unwrap().is_none());
+        assert_eq!(sampler.pending_seq(), None);
+        assert!(
+            reads
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .is_empty(),
+            "每次 capture 必须恰好读两次 generation"
+        );
+    }
+
+    /// 第 17 轮审计 A：配置了探针但「读 stats 后」返回 None 时，不能当成同一
+    /// generation 继续；跳过本轮且不推进基线，下一轮恢复后只正常计一次。
+    #[cfg(unix)]
+    #[test]
+    fn generation_probe_none_after_stats_skips_without_double_counting() {
+        let dir = TempDir::new();
+        let script = dir.script();
+        let command = format!("sh {}", script.display());
+        let reads = scripted_generation(&[
+            Some("g0"),
+            Some("g0"), // 基线
+            Some("g0"),
+            None, // 读 stats 之后探针失败
+            Some("g0"),
+            Some("g0"), // 恢复：仍同一 generation
+            Some("g0"),
+            Some("g0"), // 计数不变
+        ]);
+        let mut sampler = TrafficSampler::new().with_generation_probe(generation_probe(&reads));
+
+        write_script(
+            &script,
+            &format!("#!/bin/sh\ncat <<'JSON'\n{}\nJSON\n", json(1000, 500)),
+        );
+        assert!(sampler.next_report(&command).unwrap().is_none());
+
+        write_script(
+            &script,
+            &format!("#!/bin/sh\ncat <<'JSON'\n{}\nJSON\n", json(1500, 700)),
+        );
+        let error = sampler.next_report(&command).unwrap_err();
+        assert!(format!("{error:#}").contains("generation"), "{error:#}");
+        assert!(sampler.pending().is_none());
+        assert_eq!(sampler.seq, 0);
+        assert_eq!(
+            sampler.baseline().get(EMAIL),
+            Some(&(1000, 500)),
+            "None 轮次不能更新基线 / pending"
+        );
+
+        // 恢复后从旧基线正常差分，只报 500/200 一次。
+        let recovered = sampler.next_report(&command).unwrap().unwrap();
+        assert_eq!(recovered.seq, 1);
+        assert_eq!(pending_delta_of(&recovered, EMAIL), (500, 200));
+        assert!(!recovered.reset);
+        assert!(sampler.confirm(recovered.seq));
+        assert_eq!(sampler.baseline().get(EMAIL), Some(&(1500, 700)));
+        assert!(sampler.next_report(&command).unwrap().is_none());
+        assert!(reads
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .is_empty());
+    }
+
+    /// 第 17 轮审计 A：读 stats **之前**探针返回 None 时连命令都不能执行，
+    /// 本轮直接跳过且不动任何状态。
+    #[cfg(unix)]
+    #[test]
+    fn generation_probe_none_before_stats_skips_without_running_query() {
+        let dir = TempDir::new();
+        let script = dir.script();
+        let marker = dir.0.join("stats.ran");
+        let command = format!("sh {}", script.display());
+        let reads = scripted_generation(&[
+            Some("g0"),
+            Some("g0"), // 基线
+            None,       // 读 stats 之前探针失败：不执行命令，也不读第二次
+            Some("g0"),
+            Some("g0"), // 恢复
+        ]);
+        let mut sampler = TrafficSampler::new().with_generation_probe(generation_probe(&reads));
+
+        write_script(
+            &script,
+            &format!("#!/bin/sh\ncat <<'JSON'\n{}\nJSON\n", json(1000, 500)),
+        );
+        assert!(sampler.next_report(&command).unwrap().is_none());
+
+        write_script(
+            &script,
+            &format!(
+                "#!/bin/sh\ntouch \"{}\"\ncat <<'JSON'\n{}\nJSON\n",
+                marker.display(),
+                json(1500, 700)
+            ),
+        );
+        let error = sampler.next_report(&command).unwrap_err();
+        assert!(format!("{error:#}").contains("generation"), "{error:#}");
+        assert!(
+            !marker.exists(),
+            "采样前 generation 读取失败时不能执行 statsquery"
+        );
+        assert_eq!(sampler.baseline().get(EMAIL), Some(&(1000, 500)));
+        assert!(sampler.pending().is_none());
+
+        let report = sampler.next_report(&command).unwrap().unwrap();
+        assert_eq!(pending_delta_of(&report, EMAIL), (500, 200));
+        assert!(marker.exists());
+        assert!(reads
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .is_empty());
+    }
+
+    /// 探针从未成功过（Linux 上 xray 不由 systemd 管理 / CI e2e）：两次读
+    /// 都为 None 时退回旧的计数器差分逻辑，不能永久停采、让流量一直为 0。
+    #[cfg(unix)]
+    #[test]
+    fn generation_probe_that_never_works_falls_back_to_counter_logic() {
+        let dir = TempDir::new();
+        let script = dir.script();
+        let command = format!("sh {}", script.display());
+        let reads = scripted_generation(&[
+            None, None, // 从未读到 generation：建立基线（旧行为）
+            None, None, // 后续仍读不到：用计数器差分
+        ]);
+        let mut sampler = TrafficSampler::new().with_generation_probe(generation_probe(&reads));
+
+        write_script(
+            &script,
+            &format!("#!/bin/sh\ncat <<'JSON'\n{}\nJSON\n", json(1000, 500)),
+        );
+        assert!(sampler.next_report(&command).unwrap().is_none());
+        assert_eq!(sampler.baseline().get(EMAIL), Some(&(1000, 500)));
+        assert!(sampler.last_generation.is_none());
+
+        write_script(
+            &script,
+            &format!("#!/bin/sh\ncat <<'JSON'\n{}\nJSON\n", json(1500, 700)),
+        );
+        let report = sampler.next_report(&command).unwrap().unwrap();
+        assert_eq!(pending_delta_of(&report, EMAIL), (500, 200));
+        assert!(!report.reset, "从未读过 generation 时走计数器差分");
+        assert!(sampler.confirm(report.seq));
+        assert_eq!(sampler.baseline().get(EMAIL), Some(&(1500, 700)));
+        assert!(reads
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .is_empty());
+    }
+
+    /// 第 17 轮审计 A：探针一次 None 不能抹掉已知 generation；之后读到新
+    /// generation 时新进程的整份计数只报一次，不能重复计。
+    #[cfg(unix)]
+    #[test]
+    fn generation_probe_none_does_not_swallow_a_new_generation() {
+        let dir = TempDir::new();
+        let script = dir.script();
+        let command = format!("sh {}", script.display());
+        let reads = scripted_generation(&[
+            Some("g0"),
+            Some("g0"), // 基线 g0
+            Some("g1"),
+            None, // 读 stats 后失败；此时 stats 已来自新进程
+            Some("g1"),
+            Some("g1"), // 新 generation 被完整接受一次
+            Some("g1"),
+            Some("g1"), // 同 generation 不变
+        ]);
+        let mut sampler = TrafficSampler::new().with_generation_probe(generation_probe(&reads));
+
+        write_script(
+            &script,
+            &format!("#!/bin/sh\ncat <<'JSON'\n{}\nJSON\n", json(1000, 500)),
+        );
+        assert!(sampler.next_report(&command).unwrap().is_none());
+
+        // 新进程计数 3000/2000，但本轮探针返回 None -> 丢弃。
+        write_script(
+            &script,
+            &format!("#!/bin/sh\ncat <<'JSON'\n{}\nJSON\n", json(3000, 2000)),
+        );
+        assert!(sampler.next_report(&command).is_err());
+        assert!(sampler.pending().is_none());
+        assert_eq!(sampler.baseline().get(EMAIL), Some(&(1000, 500)));
+
+        // 下一轮两次都读到 g1：对比保留的旧 generation g0 → 整份 3000/2000。
+        let restarted = sampler.next_report(&command).unwrap().unwrap();
+        assert!(restarted.reset);
+        assert_eq!(pending_delta_of(&restarted, EMAIL), (3000, 2000));
+        assert!(sampler.confirm(restarted.seq));
+        assert_eq!(sampler.baseline().get(EMAIL), Some(&(3000, 2000)));
+        // 同 generation + 同计数：不能再次全量。
+        assert!(sampler.next_report(&command).unwrap().is_none());
+        assert!(reads
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .is_empty());
+    }
+
+    /// 分块预算估算必须与真实 `AgentMessage::Traffic` 序列化长度一致。
+    #[test]
+    fn chunk_frame_size_estimate_matches_serialized_agent_message() {
+        let deltas = vec![
+            TrafficDelta {
+                email: "a@n".into(),
+                uplink: 1,
+                downlink: 2,
+            },
+            TrafficDelta {
+                email: "b@n".into(),
+                uplink: 3,
+                downlink: 4,
+            },
+            TrafficDelta {
+                email: "c@n".into(),
+                uplink: 5,
+                downlink: 6,
+            },
+        ];
+        let seq = 42;
+        let base = traffic_frame_len_without_deltas(seq, "boot-x").unwrap();
+        let actual = serde_json::to_vec(&AgentMessage::Traffic(TrafficReport {
+            seq,
+            boot_id: "boot-x".into(),
+            deltas: deltas.clone(),
+        }))
+        .unwrap()
+        .len();
+        let estimated = base
+            + deltas
+                .iter()
+                .map(|delta| serde_json::to_vec(delta).unwrap().len())
+                .sum::<usize>()
+            + deltas.len()
+            - 1;
+        assert_eq!(actual, estimated);
+    }
+
+    /// 第 17 轮审计 B：>1 MiB 的增量拆成多个完整 JSON < 1 MiB 的分块，
+    /// 每块独立 seq / 相同 boot_id；不丢不重不拆单条 delta；所有块都确认后
+    /// 才提交基线。
+    #[test]
+    fn large_report_splits_into_sub_limit_frames_and_requires_all_chunk_acks() {
+        let mut sampler = TrafficSampler::new();
+        sampler.stage(Snapshot::new());
+        let snapshot = large_snapshot(5000);
+        let expected = expected_deltas(&snapshot);
+        let full_len = serde_json::to_vec(&AgentMessage::Traffic(TrafficReport {
+            seq: 1,
+            boot_id: sampler.boot_id().to_string(),
+            deltas: expected.clone(),
+        }))
+        .unwrap()
+        .len();
+        assert!(
+            full_len > 1024 * 1024,
+            "测试夹具必须超过 1 MiB 主控上限，实际 {full_len}"
+        );
+
+        let sample = sampler.stage(snapshot.clone());
+        assert_eq!(delta_keys(&sample.deltas), delta_keys(&expected));
+        let chunks: Vec<PendingReport> = sampler
+            .staged
+            .as_ref()
+            .expect("大报告必须产生 pending")
+            .chunks
+            .iter()
+            .map(|chunk| chunk.report.clone())
+            .collect();
+        assert!(chunks.len() >= 2, "超过 1 MiB 必须拆成多块");
+        assert_eq!(
+            chunks.iter().map(|chunk| chunk.seq).collect::<Vec<_>>(),
+            (1..=chunks.len() as u64).collect::<Vec<_>>(),
+            "每块必须分配唯一且连续的新 seq"
+        );
+        assert!(sampler.has_pending());
+        assert!(sampler.baseline().is_empty());
+        assert_eq!(sampler.pending_seq(), Some(1));
+
+        let mut collected = Vec::new();
+        for chunk in &chunks {
+            assert!(!chunk.deltas.is_empty());
+            let frame_len = serde_json::to_vec(&AgentMessage::Traffic(TrafficReport {
+                seq: chunk.seq,
+                boot_id: sampler.boot_id().to_string(),
+                deltas: chunk.deltas.clone(),
+            }))
+            .unwrap()
+            .len();
+            assert!(
+                frame_len <= TRAFFIC_REPORT_MAX_FRAME_BYTES,
+                "分块 seq={} 是 {frame_len} 字节，超过单帧预算",
+                chunk.seq
+            );
+            assert!(
+                frame_len < 1024 * 1024,
+                "分块 seq={} 是 {frame_len} 字节，会触发主控 1 MiB 断连",
+                chunk.seq
+            );
+            collected.extend(chunk.deltas.iter().cloned());
+        }
+        collected.sort_by(|left, right| left.email.cmp(&right.email));
+        assert_eq!(
+            delta_keys(&collected),
+            delta_keys(&expected),
+            "分块必须完整覆盖原增量：不丢、不重、不拆开单条 TrafficDelta"
+        );
+
+        // 逐块确认：只要还有未确认块，基线绝不能推进。
+        for (index, chunk) in chunks.iter().enumerate() {
+            assert!(sampler.confirm(chunk.seq));
+            if index + 1 < chunks.len() {
+                assert!(sampler.has_pending());
+                assert!(
+                    sampler.baseline().is_empty(),
+                    "还有分块未确认时不得提交完整快照"
+                );
+                assert_eq!(sampler.pending_seq(), Some(chunks[index + 1].seq));
+            }
+        }
+        assert!(!sampler.has_pending());
+        assert_eq!(sampler.pending_seq(), None);
+        assert_eq!(sampler.baseline(), &snapshot, "全部确认后才提交完整快照");
+        assert_eq!(sampler.seq, chunks.last().unwrap().seq);
+    }
+
+    /// 第 17 轮审计 B：分块确认可以乱序；重复 / 未知确认幂等且不影响 pending。
+    #[test]
+    fn out_of_order_and_duplicate_chunk_acks_commit_only_after_all_chunks() {
+        let mut sampler = TrafficSampler::new();
+        sampler.stage(Snapshot::new());
+        let snapshot = large_snapshot(5000);
+        sampler.stage(snapshot.clone());
+        let seqs: Vec<u64> = sampler
+            .staged
+            .as_ref()
+            .unwrap()
+            .chunks
+            .iter()
+            .map(|chunk| chunk.report.seq)
+            .collect();
+        assert!(seqs.len() >= 2);
+        let last = *seqs.last().unwrap();
+
+        assert!(!sampler.confirm(0), "未知 seq 必须忽略");
+        assert!(!sampler.confirm(last + 100), "未来 seq 必须忽略");
+        assert!(sampler.confirm(last), "最后一块可以先确认（乱序）");
+        assert!(!sampler.confirm(last), "重复确认必须幂等返回 false");
+        assert!(sampler.has_pending());
+        assert!(
+            sampler.baseline().is_empty(),
+            "只确认一部分分块不能提交快照"
+        );
+        assert_eq!(sampler.pending_seq(), Some(seqs[0]));
+
+        // 其余块倒序确认；只留第一块最后确认。
+        for seq in seqs[1..seqs.len() - 1].iter().rev() {
+            assert!(sampler.confirm(*seq));
+            assert!(sampler.has_pending());
+            assert!(sampler.baseline().is_empty());
+        }
+        if seqs.len() > 2 {
+            assert!(!sampler.confirm(seqs[1]), "已确认块的重复确认同样幂等");
+        }
+        assert!(sampler.has_pending());
+        assert!(sampler.baseline().is_empty());
+
+        assert!(sampler.confirm(seqs[0]));
+        assert!(!sampler.has_pending());
+        assert_eq!(sampler.baseline(), &snapshot);
+        assert!(!sampler.confirm(seqs[0]), "全部确认后的迟到确认无副作用");
+        assert_eq!(sampler.baseline(), &snapshot);
+    }
+
+    /// 第 17 轮审计 B：部分分块确认后崩溃 / 重启，重载只补发未确认块（同
+    /// boot_id / seq）；全部（倒序）确认后才提交基线；再次重启不重发。
+    #[test]
+    fn partially_acked_chunks_survive_reload_and_only_unacked_chunks_replay() {
+        let dir = TempDir::new();
+        let token = "token-chunk";
+        let mut sampler = TrafficSampler::load(&dir.0, token);
+        sampler.stage(Snapshot::new());
+        let snapshot = large_snapshot(5000);
+        let expected = expected_deltas(&snapshot);
+        sampler.stage(snapshot.clone());
+        let chunks: Vec<PendingReport> = sampler
+            .staged
+            .as_ref()
+            .unwrap()
+            .chunks
+            .iter()
+            .map(|chunk| chunk.report.clone())
+            .collect();
+        assert!(chunks.len() >= 3, "测试需要至少 3 块");
+        let boot_id = sampler.boot_id().to_string();
+        let acked = [chunks[0].seq, chunks[2].seq];
+        assert!(sampler.confirm(chunks[0].seq));
+        assert!(sampler.confirm(chunks[2].seq), "乱序确认也要能落盘");
+        drop(sampler);
+
+        // 「崩溃后」重载：已确认块保留为已确认，基线仍未提交。
+        let mut reloaded = TrafficSampler::load(&dir.0, token);
+        assert_eq!(reloaded.boot_id(), boot_id);
+        assert_eq!(reloaded.seq, chunks.last().unwrap().seq);
+        assert!(reloaded.has_pending());
+        assert!(
+            reloaded.baseline().is_empty(),
+            "部分确认的崩溃恢复不能提交完整快照"
+        );
+        let remaining: Vec<PendingReport> = reloaded
+            .staged
+            .as_ref()
+            .unwrap()
+            .chunks
+            .iter()
+            .filter(|chunk| !chunk.acked)
+            .map(|chunk| chunk.report.clone())
+            .collect();
+        let expected_remaining: Vec<PendingReport> = chunks
+            .iter()
+            .filter(|chunk| !acked.contains(&chunk.seq))
+            .cloned()
+            .collect();
+        assert_eq!(
+            remaining.iter().map(|chunk| chunk.seq).collect::<Vec<_>>(),
+            expected_remaining
+                .iter()
+                .map(|chunk| chunk.seq)
+                .collect::<Vec<_>>(),
+            "重载后只能补发未确认块，且沿用原 seq"
+        );
+        assert_eq!(reloaded.pending_seq(), Some(expected_remaining[0].seq));
+        let ready = reloaded.take_ready_reports().unwrap();
+        assert_eq!(
+            ready.iter().map(|chunk| chunk.seq).collect::<Vec<_>>(),
+            expected_remaining
+                .iter()
+                .map(|chunk| chunk.seq)
+                .collect::<Vec<_>>(),
+            "发送路径只能取到未确认分块"
+        );
+
+        // 未确认块倒序确认；仍然全部确认后才提交基线。
+        for (index, chunk) in expected_remaining.iter().rev().enumerate() {
+            assert!(reloaded.confirm(chunk.seq));
+            if index + 1 < expected_remaining.len() {
+                assert!(reloaded.has_pending());
+                assert!(reloaded.baseline().is_empty());
+            }
+        }
+        assert!(!reloaded.has_pending());
+        assert_eq!(reloaded.baseline(), &snapshot);
+        // 已确认块 + 未确认块合起来正好是完整增量（没有漏计 / 重复计）。
+        let mut all = Vec::new();
+        for chunk in chunks.iter().filter(|chunk| acked.contains(&chunk.seq)) {
+            all.extend(chunk.deltas.iter().cloned());
+        }
+        for chunk in &expected_remaining {
+            all.extend(chunk.deltas.iter().cloned());
+        }
+        all.sort_by(|left, right| left.email.cmp(&right.email));
+        assert_eq!(delta_keys(&all), delta_keys(&expected));
+        drop(reloaded);
+
+        // 再次重启：所有分块都确认过，基线已落盘，不再重发任何块。
+        let mut restarted = TrafficSampler::load(&dir.0, token);
+        assert!(!restarted.has_pending());
+        assert_eq!(restarted.baseline(), &snapshot);
+        assert!(restarted.take_ready_reports().unwrap().is_empty());
+        let persisted: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(state_path(&dir.0)).unwrap()).unwrap();
+        assert_eq!(persisted["version"], 2, "分块状态写回版本 2");
+    }
+
+    /// 第 17 轮审计 B：单条 delta 自身超过一帧预算时必须安全报错——不生成
+    /// 永远超限的帧、不修改基线 / pending / seq，后续正常增量仍可上报。
+    #[test]
+    fn oversized_single_delta_is_rejected_without_touching_state() {
+        let mut sampler = TrafficSampler::new();
+        sampler.stage(Snapshot::new());
+        let huge_email = format!("{}@example.test", "z".repeat(600 * 1024));
+        let oversized = snap(&[(huge_email.as_str(), (10, 20))]);
+        let captured = Captured {
+            snapshot: oversized,
+            generation: None,
+            epoch: sampler.state_epoch,
+        };
+        let error = sampler.next_reports_from_captured(captured).unwrap_err();
+        let message = format!("{error:#}");
+        assert!(
+            message.contains("TrafficDelta") || message.contains("单帧"),
+            "必须明确报出单条 delta 超限: {message}"
+        );
+        assert!(sampler.staged.is_none());
+        assert!(!sampler.has_pending());
+        assert_eq!(sampler.seq, 0, "失败的轮次不能占用 seq");
+        assert!(sampler.baseline().is_empty());
+
+        // 状态未被污染：紧接着的正常快照仍从同一基线出报告。
+        let normal = sampler
+            .stage_report(snap(&[("ok@n", (5, 7))]))
+            .expect("正常增量必须还能上报");
+        assert_eq!(normal.seq, 1);
+        assert_eq!(pending_delta_of(&normal, "ok@n"), (5, 7));
+        assert!(sampler.confirm(normal.seq));
+        assert_eq!(sampler.baseline().get("ok@n"), Some(&(5, 7)));
+    }
+
+    /// 小报告仍然是单条（一个分块），seq / 确认 / 基线行为不变。
+    #[test]
+    fn small_report_stays_a_single_chunk() {
+        let mut sampler = TrafficSampler::new();
+        sampler.stage(snap(&[("a@n", (10, 20))]));
+        let report = sampler
+            .stage_report(snap(&[("a@n", (15, 30))]))
+            .expect("小报告必须产生 pending");
+        assert_eq!(
+            sampler.staged.as_ref().unwrap().chunks.len(),
+            1,
+            "小报告不得被拆块"
+        );
+        assert_eq!(report.seq, 1);
+        assert_eq!(pending_delta_of(&report, "a@n"), (5, 10));
+        assert!(sampler.confirm(report.seq));
+        assert_eq!(sampler.baseline().get("a@n"), Some(&(15, 30)));
+    }
+
+    /// 旧版（v1）单块 `traffic-state.json` 必须可读：按一个未确认分块恢复，
+    /// 确认后正常提交基线并写回版本 2。
+    #[test]
+    fn legacy_v1_single_chunk_state_still_loads() {
+        let dir = TempDir::new();
+        let legacy = serde_json::json!({
+            "version": 1,
+            "boot_id": "legacy-boot",
+            "token_fingerprint": "token-a",
+            "server_id": "",
+            "seq": 3,
+            "baseline_established": true,
+            "last": {"a@n": [1000, 500]},
+            "last_generation": null,
+            "staged": {
+                "seq": 3,
+                "deltas": [{"email": "a@n", "uplink": 500, "downlink": 200}],
+                "reset": false,
+                "snapshot": {"a@n": [1500, 700]},
+                "generation": null
+            },
+            "frozen": [],
+            "frozen_generations": []
+        });
+        std::fs::write(state_path(&dir.0), legacy.to_string()).unwrap();
+
+        let mut sampler = TrafficSampler::load(&dir.0, "token-a");
+        assert_eq!(sampler.boot_id(), "legacy-boot");
+        assert_eq!(sampler.pending_seq(), Some(3));
+        assert_eq!(
+            pending_delta_of(sampler.pending().unwrap(), "a@n"),
+            (500, 200)
+        );
+        assert!(sampler.confirm(3));
+        assert_eq!(sampler.baseline().get("a@n"), Some(&(1500, 700)));
+        assert!(!sampler.has_pending());
+        drop(sampler);
+
+        let reloaded = TrafficSampler::load(&dir.0, "token-a");
+        assert_eq!(reloaded.boot_id(), "legacy-boot");
+        assert!(!reloaded.has_pending());
+        assert_eq!(reloaded.baseline().get("a@n"), Some(&(1500, 700)));
+        let value: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(state_path(&dir.0)).unwrap()).unwrap();
+        assert_eq!(value["version"], 2, "确认后写回版本 2");
     }
 }

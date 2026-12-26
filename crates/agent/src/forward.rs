@@ -77,8 +77,13 @@ struct StatusState {
     /// 轮询 / 哈希 / 加权 / 最少连接没有唯一选中项，`current` 会返回 `None`。
     strategies: HashMap<String, ForwardStrategy>,
     /// 规则 id → 双向累计字节（native 的 TCP 与 UDP 共用同一组计数器，
-    /// `both` 规则两个协议的总和）。只有 run 中的 native 规则有条目；
-    /// realm / nftables 没有，心跳上报 null。
+    /// `both` 规则两个协议的总和）。
+    ///
+    /// 累计值**按 rule id 跨监听生命周期保留**（进程生命周期）：停用 / 删除 /
+    /// 改目标 / 改端口 / 绑定失败都不清零，同 id 重建后接着累计。心跳只对
+    /// 当前 `statuses` 里出现的 id 填 traffic，所以停用 / 删除的规则不会
+    /// 上报旧值。只有 native 规则会注册条目；realm / nftables / 无数据源规则
+    /// 没有条目，心跳保持 null。
     traffic: HashMap<String, TrafficCounters>,
     /// 规则 id → 自监听启动以来的目标探测累计次数 / 失败次数。
     ///
@@ -217,14 +222,16 @@ impl ForwardStatusHandle {
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
         state.statuses = statuses;
-        // 已经不在期望态里的规则不能留下探测/流量缓存。
+        // 探测结果 / 策略 / 探测累计随当前规则生命周期清掉。
+        // 流量累计不在这里删：规则停用 / 删除后同 id 重建必须接着累计，
+        // snapshot 只遍历当前 statuses，旧值自然不会上报。
         state.target_health.retain(|id, _| ids.contains(id));
         state.strategies.retain(|id, _| ids.contains(id));
-        state.traffic.retain(|id, _| ids.contains(id));
         state.probes.retain(|id, _| ids.contains(id));
     }
 
-    /// 为一条 native 规则注册计数器（重复调用返回同一组 Arc，累计值不丢）。
+    /// 为一条 native 规则注册累计计数器：已有条目直接返回同一组 Arc，
+    /// **绝不清零**；只有首次见到的 id 才从 0 开始。
     fn register_traffic(&self, id: &str) -> TrafficCounters {
         self.inner
             .lock()
@@ -233,15 +240,6 @@ impl ForwardStatusHandle {
             .entry(id.to_string())
             .or_default()
             .clone()
-    }
-
-    /// 规则删除 / 变成 UDP-only 时丢掉旧计数器，避免心跳拿旧值冒充当前流量。
-    fn clear_traffic(&self, id: &str) {
-        self.inner
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .traffic
-            .remove(id);
     }
 
     /// 新规则接管监听前先建好逐目标槽位（全部未探测），并清零探测计数。
@@ -378,7 +376,8 @@ struct ForwardRuntime {
     probe_requests: mpsc::UnboundedSender<usize>,
     /// 连接目标失败 / 转发中断的累计次数。
     connect_failures: Arc<AtomicU64>,
-    /// 这条规则 TCP 双向累计字节；UDP-only 时不注册（心跳报 null）。
+    /// 这条规则双向累计字节（TCP 与 UDP 共用；`both` 为两协议合计），
+    /// 按 rule id 跨监听生命周期保留。
     traffic: TrafficCounters,
     /// 当前已 accept 但还没结束的 TCP 连接 task。
     ///
@@ -897,7 +896,6 @@ impl ForwardSupervisor {
                 running.close(&id).await;
             }
             self.status.clear_target_health(&id);
-            self.status.clear_traffic(&id);
             self.udp_failures.remove(&id);
             self.retries.remove(&id);
         }
@@ -991,8 +989,9 @@ impl ForwardSupervisor {
             // `protocol = udp / both`：在同一个端口号上绑 UDP socket。
             // 任一被选中的协议绑定失败都算这条规则没起来（listening=false），
             // 不会留下「TCP 通了但 UDP 没通」这种自相矛盾的状态。
-            // TCP / UDP 共用同一组计数器（`both` 为两协议合计）；规则监听
-            // 重建时才由上层 clear_traffic 丢弃旧值。
+            // TCP / UDP 共用同一组计数器（`both` 为两协议合计）。累计按
+            // rule id 跨监听生命周期保留：重建 / 绑定失败都不清零；失败时
+            // 心跳即使带着旧值，主控看到的 current 不增也不会重复计费。
             let traffic = self.status.register_traffic(&spec.id);
             let udp_forward = if wants_udp {
                 let udp_listen = Self::host_port(&bind_host, i64::from(bound_port));
@@ -1016,9 +1015,6 @@ impl ForwardSupervisor {
                         // 释放已经绑上的 TCP 监听，避免占着端口却报失败。
                         drop(listener);
                         self.record_bind_failure(spec, &udp_listen, reason);
-                        // 绑定失败不算在跑：清掉刚注册的 0 值计数器，保持
-                        // 「非运行规则没有流量数据源」的旧语义。
-                        self.status.clear_traffic(&spec.id);
                         continue;
                     }
                 }
@@ -1027,7 +1023,6 @@ impl ForwardSupervisor {
             };
             if !wants_tcp && udp_forward.is_none() {
                 self.record_bind_failure(spec, &listen, "协议模式没有可监听的协议".into());
-                self.status.clear_traffic(&spec.id);
                 continue;
             }
 
@@ -1468,10 +1463,11 @@ async fn write_proxy_header(
     source: SocketAddr,
     entry_local: io::Result<SocketAddr>,
     upstream: &mut TcpStream,
-) -> io::Result<()> {
+) -> io::Result<usize> {
     let header = proxy_v2_header(source, entry_local)?;
     upstream.write_all(&header).await?;
-    upstream.flush().await
+    upstream.flush().await?;
+    Ok(header.len())
 }
 
 /// 在**成功写出**的每一块字节上增加计数的 `AsyncWrite` 包装。
@@ -1552,7 +1548,12 @@ async fn proxy(
         // 拿不到 local_addr / 写头失败都必须关闭连接（fail-closed），不能把
         // 客户端载荷裸转给要求 PROXY 头的落地端。
         let source = client.peer_addr()?;
-        write_proxy_header(source, client.local_addr(), &mut upstream).await?;
+        let header_len = write_proxy_header(source, client.local_addr(), &mut upstream).await?;
+        // PROXY v2 头也是成功写给目标的字节，属于客户端 → 目标的 inbound 流量；
+        // 之前只统计 copy_bidirectional 的载荷会漏掉它。写失败（? 提前返回）不计。
+        traffic
+            .inbound
+            .fetch_add(header_len as u64, Ordering::Relaxed);
     }
     // 拆成读 / 写半部，分别把「写向目标」的字节记到 inbound、把「写向客户端」
     // 的字节记到 outbound。`copy_bidirectional` 仍然负责半关闭（FIN）语义。
@@ -3272,6 +3273,332 @@ mod tests {
         );
     }
 
+    // ---- 累计计数跨监听生命周期（审计 P1-1）----
+
+    /// 同一个 rule id 重复注册必须返回同一组计数器：停用/重建后再注册不能归零。
+    #[test]
+    fn traffic_register_reuses_same_counters_for_same_rule_id() {
+        let handle = ForwardStatusHandle::default();
+        let first = handle.register_traffic("fwd-cumulative");
+        first.inbound.fetch_add(1_000, Ordering::Relaxed);
+        first.outbound.fetch_add(2_000, Ordering::Relaxed);
+
+        let again = handle.register_traffic("fwd-cumulative");
+        assert!(
+            Arc::ptr_eq(&first.inbound, &again.inbound)
+                && Arc::ptr_eq(&first.outbound, &again.outbound),
+            "同 id 再次注册必须复用同一组原子计数器"
+        );
+        assert_eq!(again.inbound.load(Ordering::Relaxed), 1_000);
+        assert_eq!(again.outbound.load(Ordering::Relaxed), 2_000);
+    }
+
+    /// `store` 只决定当前上报哪些规则：规则暂时不在期望态时必须保留累计，
+    /// 只把旧值从 snapshot 里隐藏；没有 data source 的规则仍然是 None。
+    #[test]
+    fn traffic_store_keeps_counters_for_absent_rules() {
+        let handle = ForwardStatusHandle::default();
+        let counters = handle.register_traffic("fwd-cumulative");
+        counters.inbound.fetch_add(300, Ordering::Relaxed);
+        counters.outbound.fetch_add(500, Ordering::Relaxed);
+
+        let status = |id: &str| ForwardStatus {
+            id: id.to_string(),
+            listening: true,
+            ..ForwardStatus::default()
+        };
+
+        handle.store(vec![status("fwd-cumulative")]);
+        let snapshot = handle.snapshot();
+        assert_eq!(
+            (snapshot[0].traffic_in, snapshot[0].traffic_out),
+            (Some(300), Some(500))
+        );
+
+        // 停用/删除：snapshot 不再包含该规则（旧累计不会当成当前流量上报），
+        // 但累计值必须留在 handle 里。
+        handle.store(Vec::new());
+        assert!(handle.snapshot().is_empty());
+        let kept = handle.register_traffic("fwd-cumulative");
+        assert_eq!(kept.inbound.load(Ordering::Relaxed), 300);
+        assert_eq!(kept.outbound.load(Ordering::Relaxed), 500);
+
+        // 同一 id 重新出现：从旧值继续，而不是从 0 开始。
+        handle.store(vec![status("fwd-cumulative")]);
+        let snapshot = handle.snapshot();
+        assert_eq!(
+            (snapshot[0].traffic_in, snapshot[0].traffic_out),
+            (Some(300), Some(500)),
+            "store 不能因为规则暂时消失就删掉累计"
+        );
+
+        // 没有 data source 的规则（realm / nftables / tunnel 等）保持 traffic=None。
+        handle.store(vec![status("realm-rule")]);
+        let snapshot = handle.snapshot();
+        assert_eq!(
+            (snapshot[0].traffic_in, snapshot[0].traffic_out),
+            (None, None),
+            "没有注册过计数器的规则不能被填成 0"
+        );
+    }
+
+    /// 审计 P1-1：停用再启用同一条规则，累计不能归零；停用期间心跳不能上报旧值。
+    #[tokio::test]
+    async fn traffic_accumulates_across_disable_and_reenable() {
+        let target = spawn_tagged_echo(b'E').await;
+        let mut supervisor = ForwardSupervisor::new("127.0.0.1");
+        let spec = rule("fwd-cumulative", 0, target);
+
+        supervisor.apply(std::slice::from_ref(&spec)).await;
+        let first_port = supervisor.bound_port("fwd-cumulative").unwrap();
+        let (tag, echoed) = roundtrip(first_port, b"first download").await;
+        assert_eq!(tag, b'E');
+        assert_eq!(echoed, b"first download");
+        let first_in = b"first download".len() as u64;
+        let first_out = first_in + 1;
+        wait_for_traffic_exact(&supervisor, "fwd-cumulative", first_in, first_out).await;
+
+        // 停用（规则从期望态消失）：心跳不再上报这条规则，旧累计不能冒充当前值。
+        supervisor.apply(&[]).await;
+        let disabled = supervisor.status_handle().snapshot();
+        assert!(
+            disabled.iter().all(|status| status.id != "fwd-cumulative"),
+            "停用后 snapshot 不能再报告该规则: {disabled:?}"
+        );
+        assert!(disabled.is_empty(), "期望态为空时不能有状态");
+
+        // 重新启用同 id：从停用前的值继续，而不是从 0 重新开始。
+        supervisor.apply(std::slice::from_ref(&spec)).await;
+        let second_port = supervisor.bound_port("fwd-cumulative").unwrap();
+        let resumed = supervisor.status_handle().snapshot();
+        assert!(resumed[0].listening);
+        assert_eq!(
+            (resumed[0].traffic_in, resumed[0].traffic_out),
+            (Some(first_in), Some(first_out)),
+            "重新启用必须接着停用前的累计"
+        );
+
+        let (tag, echoed) = roundtrip(second_port, b"more").await;
+        assert_eq!(tag, b'E');
+        assert_eq!(echoed, b"more");
+        let second_in = first_in + b"more".len() as u64;
+        let second_out = first_out + b"more".len() as u64 + 1;
+        let after =
+            wait_for_traffic_exact(&supervisor, "fwd-cumulative", second_in, second_out).await;
+        assert_eq!(
+            (after.traffic_in, after.traffic_out),
+            (Some(second_in), Some(second_out)),
+            "重新启用后的新流量必须在旧累计上继续增加"
+        );
+    }
+
+    /// 参数变化（换目标、换监听端口）会重建监听，但同 id 的累计必须继续。
+    #[tokio::test]
+    async fn traffic_accumulates_across_spec_rebuild() {
+        let echo_a = spawn_tagged_echo(b'A').await;
+        let echo_b = spawn_tagged_echo(b'B').await;
+        let mut supervisor = ForwardSupervisor::new("127.0.0.1");
+
+        // 先 listen_port=0 跑通并留下累计。
+        supervisor.apply(&[rule("fwd-rebuild", 0, echo_a)]).await;
+        let first_port = supervisor.bound_port("fwd-rebuild").unwrap();
+        let (tag, echoed) = roundtrip(first_port, b"first").await;
+        assert_eq!(tag, b'A');
+        assert_eq!(echoed, b"first");
+        let first_in = b"first".len() as u64;
+        let first_out = first_in + 1;
+        wait_for_traffic_exact(&supervisor, "fwd-rebuild", first_in, first_out).await;
+
+        // 换目标（监听端口不变，仍由内核分配）：重建 accept 任务，累计接着走。
+        supervisor.apply(&[rule("fwd-rebuild", 0, echo_b)]).await;
+        let second_port = supervisor.bound_port("fwd-rebuild").unwrap();
+        let after_target = supervisor.status_handle().snapshot();
+        assert!(after_target[0].listening);
+        assert_eq!(
+            (after_target[0].traffic_in, after_target[0].traffic_out),
+            (Some(first_in), Some(first_out)),
+            "换目标重建后累计不能归零"
+        );
+        let (tag, echoed) = roundtrip(second_port, b"second").await;
+        assert_eq!(tag, b'B', "换目标后必须走新目标");
+        assert_eq!(echoed, b"second");
+        let second_in = first_in + b"second".len() as u64;
+        let second_out = first_out + b"second".len() as u64 + 1;
+        wait_for_traffic_exact(&supervisor, "fwd-rebuild", second_in, second_out).await;
+
+        // 换监听端口：同样必须保留累计。
+        let new_port = next_test_port();
+        supervisor
+            .apply(&[rule("fwd-rebuild", new_port, echo_b)])
+            .await;
+        assert_eq!(supervisor.bound_port("fwd-rebuild"), Some(new_port));
+        let after_port = supervisor.status_handle().snapshot();
+        assert!(after_port[0].listening);
+        assert_eq!(
+            (after_port[0].traffic_in, after_port[0].traffic_out),
+            (Some(second_in), Some(second_out)),
+            "换端口重建后累计不能归零"
+        );
+        let (tag, echoed) = roundtrip(new_port, b"third").await;
+        assert_eq!(tag, b'B');
+        assert_eq!(echoed, b"third");
+        wait_for_traffic_exact(
+            &supervisor,
+            "fwd-rebuild",
+            second_in + b"third".len() as u64,
+            second_out + b"third".len() as u64 + 1,
+        )
+        .await;
+    }
+
+    /// 已经跑过流量的规则重建时绑定失败：累计不能清；失败期间 current 持平，
+    /// 主控不会重复计费；端口释放后恢复并继续在旧值上累计。
+    #[tokio::test]
+    async fn traffic_preserved_when_rebind_fails_and_resumes() {
+        let target = spawn_tagged_echo(b'E').await;
+        let mut supervisor = ForwardSupervisor::new("127.0.0.1");
+        supervisor.apply(&[rule("fwd-bind-fail", 0, target)]).await;
+        let first_port = supervisor.bound_port("fwd-bind-fail").unwrap();
+        let (tag, echoed) = roundtrip(first_port, b"before").await;
+        assert_eq!(tag, b'E');
+        assert_eq!(echoed, b"before");
+        let before_in = b"before".len() as u64;
+        let before_out = before_in + 1;
+        wait_for_traffic_exact(&supervisor, "fwd-bind-fail", before_in, before_out).await;
+
+        // 把监听端口改到一个被占住的端口：重建时绑定失败，旧累计必须保留。
+        let busy_port = next_test_port();
+        let occupied = std::net::TcpListener::bind(("127.0.0.1", busy_port)).unwrap();
+        let failed_spec = rule("fwd-bind-fail", busy_port, target);
+        supervisor.apply(std::slice::from_ref(&failed_spec)).await;
+        let status = supervisor.status_handle().snapshot();
+        assert_eq!(status.len(), 1);
+        assert!(!status[0].listening, "端口被占时规则必须如实报失败");
+        assert!(!status[0].error.is_empty());
+        assert!(
+            !supervisor.running.contains_key("fwd-bind-fail"),
+            "绑定失败时不应留下运行态"
+        );
+        assert_eq!(
+            (status[0].traffic_in, status[0].traffic_out),
+            (Some(before_in), Some(before_out)),
+            "绑定失败不能清掉之前已运行规则的累计"
+        );
+
+        // 释放端口后重放期望态：恢复监听并从旧值继续累计。
+        drop(occupied);
+        assert!(
+            wait_tcp_port_free(busy_port).await,
+            "释放占用后端口必须可绑定"
+        );
+        supervisor.apply(std::slice::from_ref(&failed_spec)).await;
+        let recovered = supervisor.status_handle().snapshot();
+        assert!(
+            recovered[0].listening,
+            "端口释放后重放期望态应恢复: {recovered:?}"
+        );
+        assert_eq!(
+            (recovered[0].traffic_in, recovered[0].traffic_out),
+            (Some(before_in), Some(before_out)),
+            "恢复监听后累计必须从失败前的值继续"
+        );
+
+        let (tag, echoed) = roundtrip(busy_port, b"after").await;
+        assert_eq!(tag, b'E');
+        assert_eq!(echoed, b"after");
+        wait_for_traffic_exact(
+            &supervisor,
+            "fwd-bind-fail",
+            before_in + b"after".len() as u64,
+            before_out + b"after".len() as u64 + 1,
+        )
+        .await;
+    }
+
+    /// TCP → UDP-only 的整条重建里 UDP 绑定失败（旧 TCP 已拆）：累计同样不能清，
+    /// 释放端口后 UDP-only 恢复并在旧值上继续累计。
+    #[tokio::test]
+    async fn traffic_preserved_when_udp_only_switch_bind_fails() {
+        let target = spawn_dual_echo().await;
+        let mut supervisor = ForwardSupervisor::new("127.0.0.1");
+        let port = next_test_port();
+        supervisor
+            .apply(&[rule("fwd-udp-switch", port, target)])
+            .await;
+        let port = supervisor.bound_port("fwd-udp-switch").unwrap();
+        let (tag, echoed) = roundtrip(port, b"tcp before").await;
+        assert_eq!(tag, b'D');
+        assert_eq!(echoed, b"tcp before");
+        let before_in = b"tcp before".len() as u64;
+        let before_out = before_in + 1;
+        wait_for_traffic_exact(&supervisor, "fwd-udp-switch", before_in, before_out).await;
+
+        // 切到 UDP-only 前先占住 UDP 端口：旧 TCP 监听被拆掉后 UDP 绑定失败。
+        let occupied = tokio::net::UdpSocket::bind(("127.0.0.1", port))
+            .await
+            .expect("固定段位的 UDP 端口应能被测试占住");
+        let mut udp_only = rule("fwd-udp-switch", port, target);
+        udp_only.protocol = pierwave_proto::ForwardProtocol::Udp;
+        supervisor.apply(std::slice::from_ref(&udp_only)).await;
+        let status = supervisor.status_handle().snapshot();
+        assert!(
+            !status[0].listening,
+            "UDP-only 绑定失败必须 listening=false"
+        );
+        assert!(
+            status[0].error.contains("UDP"),
+            "失败原因必须说明是 UDP：{:?}",
+            status[0].error
+        );
+        assert_eq!(
+            (status[0].traffic_in, status[0].traffic_out),
+            (Some(before_in), Some(before_out)),
+            "UDP-only 切换绑定失败也不能清掉之前 TCP 的累计"
+        );
+        assert!(
+            wait_tcp_port_free(port).await,
+            "切到 UDP-only 失败后旧 TCP 监听也必须释放"
+        );
+
+        // 释放占用后重放期望态：UDP-only 起来并从旧值继续累计。
+        drop(occupied);
+        assert!(
+            wait_udp_port_free(port).await,
+            "释放占用后 UDP 端口必须可绑定"
+        );
+        supervisor.apply(std::slice::from_ref(&udp_only)).await;
+        let recovered = supervisor.status_handle().snapshot();
+        assert!(
+            recovered[0].listening,
+            "UDP-only 应在端口释放后恢复: {recovered:?}"
+        );
+        assert_eq!(
+            (recovered[0].traffic_in, recovered[0].traffic_out),
+            (Some(before_in), Some(before_out)),
+            "UDP-only 恢复后累计必须接着之前的 TCP 流量"
+        );
+
+        let client = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let udp_payload = b"udp after";
+        client
+            .send_to(udp_payload, ("127.0.0.1", port))
+            .await
+            .unwrap();
+        let mut buf = [0u8; 64];
+        let (size, _) = timeout(Duration::from_secs(2), client.recv_from(&mut buf))
+            .await
+            .expect("UDP 回显超时")
+            .expect("UDP 回显失败");
+        assert_eq!(&buf[..size], udp_payload);
+        wait_for_traffic_exact(
+            &supervisor,
+            "fwd-udp-switch",
+            before_in + udp_payload.len() as u64,
+            before_out + udp_payload.len() as u64,
+        )
+        .await;
+    }
+
     /// TCP → 仅 UDP 的协议切换：旧 TCP 端口必须释放，新端口只开 UDP。
     #[tokio::test]
     async fn switching_to_udp_only_releases_the_tcp_listener() {
@@ -3368,7 +3695,7 @@ mod tests {
     /// 固定段位 + 递增 + 同时探测 TCP/UDP 从根上避开这些共享假设：
     ///
     /// * 20000..32000 低于 Linux(32768+) 与 macOS(49152+) 的 ephemeral 段；
-    /// * 基址按进程号打散（每组 20 个号），`make check` 并行跑多个测试二进制
+    /// * 基址按进程号打散（每组 40 个号），`make check` 并行跑多个测试二进制
     ///   时不会两个进程抢同一段；
     /// * UDP 与 TCP 是两套端口空间：有的用例要求同号（both / UDP 切换），
     ///   只探 TCP 会漏掉已被占住的 UDP。
@@ -3378,7 +3705,7 @@ mod tests {
     fn next_test_port() -> u16 {
         use std::sync::atomic::{AtomicU16, Ordering};
         static NEXT: AtomicU16 = AtomicU16::new(0);
-        let base = 20_000u16 + (std::process::id() % 500) as u16 * 20;
+        let base = 20_000u16 + (std::process::id() % 256) as u16 * 40;
         loop {
             let candidate = base + NEXT.fetch_add(1, Ordering::Relaxed);
             assert!(
@@ -3960,14 +4287,15 @@ mod tests {
         let gateway_addr = gateway.local_addr().unwrap();
         let mut client_end = TcpStream::connect(gateway_addr).await.unwrap();
         let (accepted, _) = gateway.accept().await.unwrap();
+        let traffic = TrafficCounters::default();
+        let traffic_for_proxy = traffic.clone();
         let proxy_task = tokio::spawn(async move {
-            let traffic = TrafficCounters::default();
             proxy(
                 accepted,
                 "127.0.0.1",
                 i64::from(target_addr.port()),
                 true,
-                &traffic,
+                &traffic_for_proxy,
             )
             .await
         });
@@ -3997,7 +4325,19 @@ mod tests {
         );
 
         drop(client_end);
-        let _ = tokio::time::timeout(Duration::from_secs(3), proxy_task).await;
+        let _ = tokio::time::timeout(Duration::from_secs(3), proxy_task)
+            .await
+            .expect("proxy 应在客户端关闭后结束");
+        assert_eq!(
+            traffic.inbound.load(Ordering::Relaxed),
+            (header.len() + payload.len()) as u64,
+            "inbound 必须计入 PROXY v2 头 + 成功写出的载荷"
+        );
+        assert_eq!(
+            traffic.outbound.load(Ordering::Relaxed),
+            0,
+            "目标没有回写时 outbound 应为 0"
+        );
     }
 
     /// B5 golden（IPv4，真实 socket）：后端与入口端口不同，dst 必须等于

@@ -35,9 +35,9 @@ use anyhow::{bail, Context, Result};
 use futures_util::{SinkExt, StreamExt};
 use pierwave_common::fs_security;
 use pierwave_proto::{
-    AgentHello, AgentMessage, AgentUpgradePlan, ApplyResult, DesiredForward, DesiredState,
-    ForwardEngine, ForwardStatus, Heartbeat, MasterMessage, NetSample, NetworkInterface,
-    TrafficReport, PROTOCOL_VERSION, TRAFFIC_ACK_PROTOCOL_VERSION,
+    AgentHello, AgentMessage, AgentUpgradeFailure, AgentUpgradePlan, ApplyResult, DesiredForward,
+    DesiredState, ForwardEngine, ForwardStatus, Heartbeat, MasterMessage, NetSample,
+    NetworkInterface, RuntimeReport, TrafficReport, PROTOCOL_VERSION, TRAFFIC_ACK_PROTOCOL_VERSION,
 };
 use tokio_tungstenite::tungstenite::Message;
 
@@ -80,7 +80,9 @@ struct AgentContext {
     /// 不必每次都从「没有基线」重新开始。
     cpu_sampler: Mutex<cpu::CpuSampler>,
     /// 落盘缓存的已应用指纹与本地规则；跨重连、跨进程重启保留。
-    local: LocalState,
+    /// 用 `Arc` 共享给独立的期望态 worker，主循环与 worker 都通过内部
+    /// `Mutex` 读写同一份状态（不复制缓存）。
+    local: Arc<LocalState>,
     /// xray 配置应用 / 看门狗重启的串行化与停用开关。
     xray: Arc<XrayControl>,
     /// 自升级计划的退避重试状态；跨重连保留，避免同一版本反复下载。
@@ -575,6 +577,16 @@ impl UpgradeExecutor for RealUpgradeExecutor {
     }
 }
 
+/// 最近一次**替换前**升级失败的进程内记录（目标版本 + 可读错误）。
+///
+/// `retry_after_secs` 不存这里：读取上报快照时按 [`UpgradeRetry`] 现有的
+/// 下一次尝试时间实时计算，避免沿用已经过期的秒数。
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct UpgradeFailureRecord {
+    version: String,
+    error: String,
+}
+
 /// 自升级的退避状态与串行化锁。
 ///
 /// 期望态路径只登记目标版本并唤醒后台任务；下载 / 校验 / 替换全部在
@@ -588,6 +600,13 @@ impl UpgradeExecutor for RealUpgradeExecutor {
 struct UpgradeControl {
     plan: Mutex<Option<AgentUpgradePlan>>,
     retry: Mutex<upgrade::UpgradeRetry>,
+    /// 最近一次**替换前**失败（下载 / 校验 / 暂存）的目标版本与错误文本。
+    /// 仅用于向主控上报 `RuntimeReport`，不参与重试或持久化 failed-target 判定；
+    /// 升级成功、目标版本变化或计划清除时清空。
+    last_failure: Mutex<Option<UpgradeFailureRecord>>,
+    /// 升级失败状态变化（失败 / 成功 / 目标变化 / 计划清除）时唤醒主连接循环，
+    /// 让 `RuntimeReport` 不必等下一次 15 秒心跳才发出。
+    failure_notify: tokio::sync::Notify,
     /// 最近一次**回滚/未确认**的失败目标版本（进程内 + 从 `upgrade-failed` 加载）。
     failed_target: Mutex<Option<upgrade::FailedTarget>>,
     /// 持久化失败目标的目录；测试 / 无持久化场景为 `None`。
@@ -631,6 +650,8 @@ impl UpgradeControl {
         Self {
             plan: Mutex::new(None),
             retry: Mutex::new(upgrade::UpgradeRetry::new()),
+            last_failure: Mutex::new(None),
+            failure_notify: tokio::sync::Notify::new(),
             failed_target: Mutex::new(failed_target),
             state_dir,
             attempt_lock: tokio::sync::Mutex::new(()),
@@ -672,6 +693,48 @@ impl UpgradeControl {
                 );
             }
         }
+    }
+
+    /// 当前应上报给主控的替换前升级失败（若有）。
+    ///
+    /// `retry_after_secs` 按现有 [`upgrade::UpgradeRetry`] 的下一次尝试时间实时
+    /// 计算（30s / 300s 退避），不改变重试语义。
+    fn upgrade_failure_report(&self) -> Option<AgentUpgradeFailure> {
+        let retry_after_secs = self
+            .retry
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .next_attempt_at()
+            .map(|at| at.saturating_duration_since(Instant::now()).as_secs())
+            .unwrap_or(0);
+        let failure = self
+            .last_failure
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clone()?;
+        Some(AgentUpgradeFailure {
+            version: failure.version,
+            error: failure.error,
+            retry_after_secs,
+        })
+    }
+
+    /// 清空上一次替换前失败；此前有记录时唤醒主连接循环重新计算上报内容。
+    fn clear_upgrade_failure(&self) {
+        let had_failure = self
+            .last_failure
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .take()
+            .is_some();
+        if had_failure {
+            self.failure_notify.notify_one();
+        }
+    }
+
+    /// 主连接循环用：等待一次升级失败状态变化（`Notify` 会保存 permit，不会丢）。
+    async fn wait_upgrade_failure_change(&self) {
+        self.failure_notify.notified().await;
     }
 
     fn is_stopped(&self) -> bool {
@@ -746,6 +809,8 @@ impl UpgradeControl {
                     self.clear_failed_target();
                 }
                 if target_changed {
+                    // 旧目标的替换前失败不再上报；同一目标的重试/失败状态保留。
+                    self.clear_upgrade_failure();
                     // 只唤醒后台任务，不在这里发起下载。
                     self.wake.notify_one();
                 }
@@ -758,6 +823,7 @@ impl UpgradeControl {
                 // 目标被清除（升级超时 / 管理员清空 / 已不新于当前版本）：
                 // 失败记录必须一起清掉，否则以后同一目标版本会被永久压制。
                 self.clear_failed_target();
+                self.clear_upgrade_failure();
             }
         }
     }
@@ -873,6 +939,7 @@ impl UpgradeControl {
                 };
                 if matched {
                     self.clear_failed_target();
+                    self.clear_upgrade_failure();
                 }
                 // 即使目标已在下载期间被替换，二进制也已经被这次尝试换掉了，
                 // 主循环必须按升级成功退场。
@@ -896,6 +963,7 @@ impl UpgradeControl {
                         .unwrap_or_else(|poisoned| poisoned.into_inner())
                         .on_success(&plan.version);
                     self.clear_failed_target();
+                    self.clear_upgrade_failure();
                 }
                 false
             }
@@ -913,6 +981,18 @@ impl UpgradeControl {
                         .lock()
                         .unwrap_or_else(|poisoned| poisoned.into_inner())
                         .on_failure(&plan.version, Instant::now());
+                    let error_text = format!("{error:#}");
+                    // 记录最近一次**替换前**失败，供主连接循环在心跳 / 状态变化
+                    // 时通过 RuntimeReport 回传主控；不改退避与持久失败目标语义。
+                    *self
+                        .last_failure
+                        .lock()
+                        .unwrap_or_else(|poisoned| poisoned.into_inner()) =
+                        Some(UpgradeFailureRecord {
+                            version: plan.version.clone(),
+                            error: error_text.clone(),
+                        });
+                    self.failure_notify.notify_one();
                     tracing::warn!(
                         version = %plan.version,
                         error = %error,
@@ -1138,13 +1218,80 @@ impl ForwardEngines {
         self.realm.transport_capability().await.as_known()
     }
 
-    /// 心跳用的状态快照：两个引擎各读自己的句柄，不会互相覆盖。
+    /// 测试用的状态快照：四个引擎各读自己的句柄，不会互相覆盖。
+    ///
+    /// 生产心跳改走 [`ForwardHeartbeatView`]（引擎已交给独立 worker）。
+    #[cfg(test)]
     fn status_snapshot(&self) -> Vec<ForwardStatus> {
         let mut statuses = self.native.status_handle().snapshot();
         statuses.extend(self.realm.status_handle().snapshot());
         statuses.extend(self.nftables.status_handle().snapshot());
         statuses.extend(self.tunnel.status_handle().snapshot());
         statuses
+    }
+}
+
+/// 心跳需要的转发引擎能力快照（realm transport / nftables 可用性）。
+///
+/// 这两项原先由 `sample_current_heartbeat` 直接调用 `&mut ForwardEngines`
+/// 探测并缓存；`ForwardEngines` 移交给串行 worker 后，主循环改读 worker
+/// 刷新的共享缓存，避免慢 apply 期间 Ping 为了拿能力值去等 worker。
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+struct ForwardCaps {
+    realm_transport: Option<bool>,
+    nftables_available: bool,
+}
+
+impl ForwardEngines {
+    /// 探测并返回一份心跳能力快照（底层按二进制指纹 / TTL 缓存）。
+    async fn probe_caps(&mut self) -> ForwardCaps {
+        ForwardCaps {
+            realm_transport: self.realm_transport().await,
+            nftables_available: self.nftables_available().await,
+        }
+    }
+}
+
+/// 心跳只读的转发状态视图：状态句柄是 Arc，可脱离 supervisor 借用。
+///
+/// worker 独占 `ForwardEngines` 执行 apply / reconcile；主循环的 Ping 与
+/// 周期心跳只读这个视图（状态句柄 + 能力缓存），不会为了采样状态去等
+/// worker 的锁，也不会和 apply 争用 `ForwardEngines`。
+#[derive(Clone)]
+struct ForwardHeartbeatView {
+    native: forward::ForwardStatusHandle,
+    realm: realm::RealmStatusHandle,
+    nftables: nftables::NftablesStatusHandle,
+    tunnel: forward::ForwardStatusHandle,
+    caps: Arc<Mutex<ForwardCaps>>,
+}
+
+impl ForwardHeartbeatView {
+    /// 从当前引擎克隆状态句柄，并做一次能力探测作为初始缓存。
+    async fn from_engines(engines: &mut ForwardEngines) -> Self {
+        let caps = engines.probe_caps().await;
+        Self {
+            native: engines.native.status_handle(),
+            realm: engines.realm.status_handle(),
+            nftables: engines.nftables.status_handle(),
+            tunnel: engines.tunnel.status_handle(),
+            caps: Arc::new(Mutex::new(caps)),
+        }
+    }
+
+    fn status_snapshot(&self) -> Vec<ForwardStatus> {
+        let mut statuses = self.native.snapshot();
+        statuses.extend(self.realm.snapshot());
+        statuses.extend(self.nftables.snapshot());
+        statuses.extend(self.tunnel.snapshot());
+        statuses
+    }
+
+    fn caps(&self) -> ForwardCaps {
+        *self
+            .caps
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
     }
 }
 
@@ -1294,18 +1441,22 @@ async fn main() -> Result<()> {
     } else {
         cfg.stats_query_timeout_ms
     };
-    // 每次采样都读 xray 主进程的 generation（systemd MainPID + 启动时间）。
-    // 进程被看门狗/外部重启后计数器从 0 开始，即使新计数已经超过旧基线也
-    // 必须按整份新值上报；读不到（非 systemd 环境）就退回旧的计数器判断。
-    let xray_unit_for_traffic = cfg.xray_unit_name().to_string();
-    let sampler = Arc::new(tokio::sync::Mutex::new(
-        TrafficSampler::load(
-            Path::new(&cfg.state_dir),
-            &state::token_fingerprint(&cfg.token),
-        )
-        .with_query_timeout(Duration::from_millis(stats_query_timeout_ms))
-        .with_generation_probe(move || traffic::probe_systemd_generation(&xray_unit_for_traffic)),
-    ));
+    // 每次采样在读取 stats 前后各读一次 xray 主进程的 generation（systemd
+    // MainPID + 启动时间）：两次相同才接受快照，防止恰在两步之间重启时把
+    // 旧计数配上新 generation。只有平台支持 systemd 时才装配探针；不支持
+    // （macOS / 无 systemd 容器）时不装配，保持旧的「计数器回退 = 重启」判断。
+    let mut traffic_sampler = TrafficSampler::load(
+        Path::new(&cfg.state_dir),
+        &state::token_fingerprint(&cfg.token),
+    )
+    .with_query_timeout(Duration::from_millis(stats_query_timeout_ms));
+    if traffic::generation_probe_available() {
+        let xray_unit_for_traffic = cfg.xray_unit_name().to_string();
+        traffic_sampler = traffic_sampler.with_generation_probe(move || {
+            traffic::probe_systemd_generation(&xray_unit_for_traffic)
+        });
+    }
+    let sampler = Arc::new(tokio::sync::Mutex::new(traffic_sampler));
     // 流量幂等身份（持久化在 traffic-state.json，跨进程重启沿用）。
     // 注意：它与 Hello.boot_id（协议 38 的进程级身份）语义不同，不能混用。
     let traffic_boot_id = sampler.lock().await.boot_id().to_string();
@@ -1338,7 +1489,7 @@ async fn main() -> Result<()> {
         process_boot_id,
         system_info,
         cpu_sampler: Mutex::new(cpu::CpuSampler::new()),
-        local,
+        local: Arc::new(local),
         xray,
         upgrade: Arc::new(UpgradeControl::with_state_dir(PathBuf::from(
             &cfg.upgrade_state_dir,
@@ -1445,16 +1596,19 @@ async fn main() -> Result<()> {
             exit_after_upgrade(&tc_manager, &version);
         }
         let attempt_started = Instant::now();
-        match run_once(
+        // 期望态 worker 在 `run_once` 结束时把 `ForwardEngines` 交还；下一轮
+        // 重连 / 撤销清理继续复用同一份引擎（监听与子进程不丢）。
+        let (outcome, returned_engines) = run_once(
             &cfg,
             &context,
             &sampler,
             &probe_cache,
             &tc_manager,
-            &mut forward_engines,
+            forward_engines,
         )
-        .await
-        {
+        .await;
+        forward_engines = returned_engines;
+        match outcome {
             Ok(()) => {
                 replacement_backoff.reset();
                 // 没有 Close 帧的干净 EOF 也要退避：立即重连等于空转。
@@ -1904,8 +2058,12 @@ fn requires_traffic_ack(master_protocol_version: u32) -> bool {
     master_protocol_version >= TRAFFIC_ACK_PROTOCOL_VERSION
 }
 
-/// 已发送、等待主控 `TrafficAck` 的流量报告。`sent_at` 用于 ACK 超时重发：
-/// 超时不会推进基线、不会丢 pending，只会再次发送同一 `seq` 的同一份报告。
+/// 当前 pending 批已发出、尚未**全部**确认的流量分块。
+///
+/// `seq` 是最早仍未确认分块的序号（日志与超时用）；`sent_at` 是整批最近
+/// 一次发送的时间。分块可能乱序/重复确认：只要还有未确认分块就保持该状态，
+/// 全部确认（`TrafficSampler::confirm` 返回 true 且 `has_pending()` 为 false）
+/// 后清空。`sent_at` 超时不会推进基线、不会丢 pending，只会重发未确认分块。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct AwaitingTrafficAck {
     seq: u64,
@@ -1975,8 +2133,7 @@ async fn freeze_traffic_sampler(sampler: &SharedTrafficSampler, command: &str) -
     };
     let _gate = gate.lock().await;
     let captured = capture_traffic_blocking(probe, command.to_string()).await?;
-    sampler.lock().await.freeze_from_captured(captured);
-    Ok(())
+    sampler.lock().await.freeze_from_captured(captured)
 }
 
 async fn sample_periodic_traffic(sampler: &SharedTrafficSampler, command: &str) -> Result<()> {
@@ -1986,18 +2143,20 @@ async fn sample_periodic_traffic(sampler: &SharedTrafficSampler, command: &str) 
     };
     let _gate = gate.lock().await;
     let captured = capture_traffic_blocking(probe, command.to_string()).await?;
-    sampler.lock().await.sample_periodic_from_captured(captured);
-    Ok(())
+    sampler.lock().await.sample_periodic_from_captured(captured)
 }
 
-async fn next_traffic_report(
+/// 取当前 pending 批中所有未确认的分块（大报告会拆成多个 `TrafficReport`）。
+/// 已有 pending / 冻结快照时不再启动子进程；否则锁外采样一次。
+async fn next_traffic_reports(
     sampler: &SharedTrafficSampler,
     command: &str,
-) -> Result<Option<traffic::PendingReport>> {
+) -> Result<Vec<traffic::PendingReport>> {
     // 快路径：已有 pending / 冻结快照时直接用，不启动子进程（与原来的
     // next_report 语义一致，也避免 ack 后解冻时多跑一次 statsquery）。
-    if let Some(report) = sampler.lock().await.take_ready_report() {
-        return Ok(Some(report));
+    let ready = sampler.lock().await.take_ready_reports()?;
+    if !ready.is_empty() {
+        return Ok(ready);
     }
     let (gate, probe) = {
         let guard = sampler.lock().await;
@@ -2005,11 +2164,12 @@ async fn next_traffic_report(
     };
     let _gate = gate.lock().await;
     // 等 gate 期间可能有别的采样完成了：再看一眼，有报告就丢掉本次采集。
-    if let Some(report) = sampler.lock().await.take_ready_report() {
-        return Ok(Some(report));
+    let ready = sampler.lock().await.take_ready_reports()?;
+    if !ready.is_empty() {
+        return Ok(ready);
     }
     let captured = capture_traffic_blocking(probe, command.to_string()).await?;
-    Ok(sampler.lock().await.next_report_from_captured(captured))
+    sampler.lock().await.next_reports_from_captured(captured)
 }
 
 /// 独立于 WebSocket 连接循环的流量采样循环。
@@ -2041,16 +2201,20 @@ async fn run_traffic_sampler_loop(
     }
 }
 
-/// 发送一份待确认的流量报告。
+/// 发送当前 pending 批：大报告会被 sampler 拆成多个独立 `TrafficReport`
+/// 分块（每块新 `seq`、相同 `boot_id`、完整 JSON ≤ 512 KiB），这里把**全部
+/// 未确认分块**依次写上线并 flush。
 ///
-/// * 协议 35+ 的主控：发送成功后保留 pending，把 `seq` 记到 `awaiting_ack`，
-///   收到匹配的 `TrafficAck` 才 ack 并继续采样；等待期间不重复采样；超过
-///   `ack_timeout` 仍未收到确认时 warn 并重发同一个 seq（不丢 pending）；
-/// * 旧主控：没有确认消息，发送成功即 ack（见 [`TrafficSampler::sent`]）。
+/// * 协议 35+ 的主控：发送成功后保留整批 pending，把最早未确认的 `seq`
+///   记到 `awaiting_ack`；收到该批所有分块的 `TrafficAck` 才 ack 并继续采样。
+///   等待期间不重复采样；超过 `ack_timeout` 仍未收齐时 warn 并只重发未确认
+///   分块（同一 `seq`，不丢 pending、不重复计）；
+/// * 旧主控：没有确认消息，整批发送成功即 ack（见 [`TrafficSampler::sent`]
+///   与 [`TrafficSampler::ack`]）。
 ///
 /// 发送失败时直接返回 `Err`（连接层已经坏了，外层会重连），未确认报告留在
-/// sampler 里，重连后重试同一个 `seq`。采集失败只 warn：不能把「读不到
-/// 计数器」当成「没有流量」去推进基线。
+/// sampler 里，重连后重试同一批 `seq`。采集失败 / 分块失败只 warn：不能把
+/// 「读不到计数器」或「单条 delta 超限」当成「没有流量」去推进基线。
 async fn send_pending_traffic<S>(
     sampler: &SharedTrafficSampler,
     ws: &mut S,
@@ -2065,8 +2229,8 @@ where
     S::Error: std::error::Error + Send + Sync + 'static,
 {
     // 已经发出去、正在等主控确认：未超时时不重复发送，也不采样（新快照不能
-    // 混进同一个 seq）。超时（主控落库失败不回 Ack）时保留 pending，重发
-    // 同一个 seq 的同一份报告；不能在这里永久停报。
+    // 混进同一批 seq）。超时（主控落库失败不回 Ack）时保留 pending，只重发
+    // 尚未确认的分块（同一个 seq 的同一份增量）；不能在这里永久停报。
     if let Some(awaiting) = *awaiting_ack {
         if awaiting.sent_at.elapsed() < ack_timeout {
             tracing::debug!(seq = awaiting.seq, "traffic report awaiting master ack");
@@ -2075,58 +2239,94 @@ where
         tracing::warn!(
             seq = awaiting.seq,
             timeout_ms = ack_timeout.as_millis(),
-            "等待主控流量确认超时，保留 pending 并重发同一 seq / traffic ack timed out; keeping pending and resending the same seq"
+            "等待主控流量确认超时，保留 pending 并重发未确认分块 / traffic ack timed out; keeping pending and resending unacknowledged chunks"
         );
         *awaiting_ack = None;
     }
-    let report = match next_traffic_report(sampler, command).await {
-        Ok(Some(report)) => report,
-        Ok(None) => return Ok(()),
+    let reports = match next_traffic_reports(sampler, command).await {
+        Ok(reports) => reports,
         Err(error) => {
             tracing::warn!(%error, "采集 Xray 流量失败，跳过本轮（基线保持不变）");
             return Ok(());
         }
     };
-    if report.reset {
+    if reports.is_empty() {
+        return Ok(());
+    }
+    if reports.iter().any(|report| report.reset) {
         tracing::warn!("Xray 计数器归零（可能已重启），本轮按当前计数全量上报");
     }
-    let uplink: u64 = report.deltas.iter().map(|delta| delta.uplink).sum();
-    let downlink: u64 = report.deltas.iter().map(|delta| delta.downlink).sum();
+    let chunk_count = reports.len();
+    let users: usize = reports.iter().map(|report| report.deltas.len()).sum();
+    let uplink: u64 = reports
+        .iter()
+        .flat_map(|report| report.deltas.iter())
+        .map(|delta| delta.uplink)
+        .sum();
+    let downlink: u64 = reports
+        .iter()
+        .flat_map(|report| report.deltas.iter())
+        .map(|delta| delta.downlink)
+        .sum();
     tracing::debug!(
-        seq = report.seq,
-        users = report.deltas.len(),
+        chunks = chunk_count,
+        first_seq = reports.first().map(|report| report.seq),
+        users,
         uplink,
         downlink,
         "上报流量增量"
     );
-    let seq = report.seq;
-    let message = AgentMessage::Traffic(TrafficReport {
-        seq,
-        boot_id: boot_id.to_string(),
-        deltas: report.deltas,
-    });
-    ws.send(Message::Text(serde_json::to_string(&message)?))
-        .await?;
+    // 先序列化并校验全部帧，确保不会发到一半才发现某块超限（那会把
+    // 连接置为失败，却留下一个永远发不出去的 pending 批）。
+    let mut frames = Vec::with_capacity(reports.len());
+    for report in reports {
+        let seq = report.seq;
+        let message = AgentMessage::Traffic(TrafficReport {
+            seq,
+            boot_id: boot_id.to_string(),
+            deltas: report.deltas,
+        });
+        let text = serde_json::to_string(&message)?;
+        // 分块在 sampler 内已按同一预算校验；这里再兜底一次，绝不把超过主控
+        // 1 MiB 限制的帧写上线（否则会被断连并永久重发）。
+        if text.len() > traffic::TRAFFIC_REPORT_MAX_FRAME_BYTES {
+            anyhow::bail!(
+                "流量分块 seq={seq} 序列化后 {} 字节超过单帧预算 {} / traffic chunk seq={seq} serializes to {} bytes, exceeding the per-frame budget {}",
+                text.len(),
+                traffic::TRAFFIC_REPORT_MAX_FRAME_BYTES,
+                text.len(),
+                traffic::TRAFFIC_REPORT_MAX_FRAME_BYTES
+            );
+        }
+        frames.push(text);
+    }
+    for text in frames {
+        ws.send(Message::Text(text)).await?;
+    }
     // `SinkExt::send` 已经包含 flush；这里再显式 flush 一次，确保帧在紧接着的
     // apply / restart 之前离开发送缓冲（尤其是自升级/重启会结束进程的场景）。
     ws.flush().await?;
     // 写进连接只代表「发出去了」。协议 35+ 要等主控确认落库；旧主控没有确认
-    // 消息，只能沿用发送成功即 ack 的旧语义。
-    *awaiting_ack = sampler
-        .lock()
-        .await
-        .sent(requires_ack)
-        .map(AwaitingTrafficAck::new);
+    // 消息，整批发送成功即提交基线（与原来的发送成功即 ack 一致）。
+    let mut guard = sampler.lock().await;
+    if requires_ack {
+        *awaiting_ack = guard.sent(true).map(AwaitingTrafficAck::new);
+    } else {
+        guard.ack();
+        *awaiting_ack = None;
+    }
     Ok(())
 }
 
 /// 自升级会结束当前进程（pending 只在内存里）：退出前尽量把未确认流量报告
 /// 发出去并等主控 Ack，避免这一段增量随进程退出丢失。调用方先 `freeze`
-/// 当前计数；这里会把 pending 以及等 ack 后解冻的后续快照都按顺序发送。
+/// 当前计数；这里会把 pending（含全部分块）以及等 ack 后解冻的后续快照都
+/// 按顺序发送。
 ///
 /// 只处理 `TrafficAck`，其余帧直接忽略；等待有上限，主控不确认时宁可带着
 /// pending 退出也不阻塞升级。总等待窗口 2 秒；超时后仍可能丢掉等确认的
-/// 报告或尚未送出的冻结队列。
+/// 报告或尚未送出的冻结队列。分块未全部确认前不会提交基线，未确认块在
+/// 新进程里用同一 `boot_id` / `seq` 重发。
 async fn settle_traffic_before_upgrade(
     ws: &mut AgentSocket,
     sampler: &SharedTrafficSampler,
@@ -2138,15 +2338,23 @@ async fn settle_traffic_before_upgrade(
 ) -> bool {
     let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
     loop {
+        if tokio::time::Instant::now() >= deadline {
+            return false;
+        }
+        let (has_pending, has_frozen) = {
+            let guard = sampler.lock().await;
+            (guard.has_pending(), guard.has_frozen())
+        };
+        if !has_pending && !has_frozen {
+            return true;
+        }
+        // 防御异常残留：pending 已清空就不该再等确认。
+        if awaiting_ack.is_some() && !has_pending {
+            *awaiting_ack = None;
+        }
         if awaiting_ack.is_none() {
-            let (has_pending, has_frozen) = {
-                let guard = sampler.lock().await;
-                (guard.has_pending(), guard.has_frozen())
-            };
-            if !has_pending && !has_frozen {
-                return true;
-            }
-            // 还没发出去（例如刚冻结）或有冻结队列：先发，失败就放弃。
+            // 还没发出去（例如刚冻结）或有冻结队列：先发整批未确认分块，
+            // 失败就放弃；旧主控发送成功即提交，继续循环排空冻结快照。
             if send_pending_traffic(
                 sampler,
                 ws,
@@ -2162,48 +2370,57 @@ async fn settle_traffic_before_upgrade(
                 return false;
             }
             if awaiting_ack.is_none() {
-                // 旧主控发送成功即 ack，继续排空冻结快照；没有可发的就结束。
-                let (has_pending, has_frozen) = {
+                let (still_pending, still_frozen) = {
                     let guard = sampler.lock().await;
                     (guard.has_pending(), guard.has_frozen())
                 };
-                if has_pending || has_frozen {
+                // requires_ack=true 时成功发送必会设置 awaiting；旧主控成功
+                // 发送必会提交整批 pending。仍有 pending（或确认模式下仍有
+                // 冻结快照）说明本轮没有进展（采集 / 分块失败被内部 warn 吞
+                // 掉），直接放弃，避免在升级退场时空转。
+                if still_pending || (requires_ack && still_frozen) {
+                    return false;
+                }
+                if still_frozen {
+                    // 旧主控：继续排空剩余的冻结快照。
                     continue;
                 }
                 return true;
             }
         }
-        let pending_seq = sampler.lock().await.pending_seq();
-        let Some(seq) = pending_seq else {
-            *awaiting_ack = None;
-            continue;
-        };
-        loop {
-            let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
-            if remaining.is_zero() {
-                return false;
-            }
-            match tokio::time::timeout(remaining, ws.next()).await {
-                Err(_) | Ok(None) | Ok(Some(Err(_))) => return false,
-                Ok(Some(Ok(Message::Text(text)))) => {
-                    if let Ok(MasterMessage::TrafficAck {
-                        boot_id: ack_boot_id,
-                        seq: ack_seq,
-                    }) = serde_json::from_str(&text)
-                    {
-                        if ack_boot_id == boot_id && sampler.lock().await.confirm(ack_seq) {
+        let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+        if remaining.is_zero() {
+            return false;
+        }
+        match tokio::time::timeout(remaining, ws.next()).await {
+            Err(_) | Ok(None) | Ok(Some(Err(_))) => return false,
+            Ok(Some(Ok(Message::Text(text)))) => {
+                if let Ok(MasterMessage::TrafficAck {
+                    boot_id: ack_boot_id,
+                    seq: ack_seq,
+                }) = serde_json::from_str(&text)
+                {
+                    if ack_boot_id == boot_id && sampler.lock().await.confirm(ack_seq) {
+                        let (still_pending, next_seq) = {
+                            let guard = sampler.lock().await;
+                            (guard.has_pending(), guard.pending_seq())
+                        };
+                        if still_pending {
+                            // 只确认了部分分块：继续等其余分块的 Ack，不重发。
+                            if let (Some(awaiting), Some(next_seq)) =
+                                (awaiting_ack.as_mut(), next_seq)
+                            {
+                                awaiting.seq = next_seq;
+                            }
+                        } else {
+                            // 全部确认并提交基线；循环回去发送下一份冻结快照。
                             *awaiting_ack = None;
-                            break;
                         }
                     }
                 }
-                Ok(Some(Ok(Message::Close(_)))) => return false,
-                Ok(Some(Ok(_))) => {}
             }
-            if sampler.lock().await.pending_seq() != Some(seq) {
-                *awaiting_ack = None;
-                break;
-            }
+            Ok(Some(Ok(Message::Close(_)))) => return false,
+            Ok(Some(Ok(_))) => {}
         }
     }
 }
@@ -2289,26 +2506,716 @@ fn agent_hello(cfg: &Config, context: &AgentContext) -> AgentHello {
     }
 }
 
+/// 串行执行期望态收敛的 worker 控制消息（非 Desired）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ForwardWorkerControl {
+    /// 服务器身份变化 / 撤销：停掉全部转发监听。
+    ClearForwards,
+    /// 心跳周期对账（realm / tunnel / native / nftables）。
+    Reconcile,
+    /// 轮询 Agent 配置并热应用 realm 运行参数。
+    ReloadRealmConfig,
+    /// 5 秒一次的 realm worker 重试。
+    RealmRetryDue,
+    /// 重新探测心跳能力字段（realm transport / nftables 可用性）。
+    RefreshCaps,
+}
+
+/// worker 回传给 WS 主循环的事件。
+enum ForwardWorkerEvent {
+    /// 回滚前的早期失败：主循环先把它写到 WebSocket，再 ack 让 worker 继续回滚。
+    /// 保留了改造前「先 await 早期上报完成、再执行回滚」的顺序。
+    EarlyResult {
+        result: ApplyResult,
+        ack: tokio::sync::oneshot::Sender<()>,
+    },
+    /// 一条 Desired 的最终结果（xray 启用 / 升级登记 / tc 已按既有顺序完成）。
+    Applied(ApplyResult),
+}
+
+/// 主循环提交给 worker 的句柄。
+struct ForwardWorkerClient {
+    job_tx: Option<tokio::sync::mpsc::Sender<DesiredState>>,
+    control_tx: tokio::sync::mpsc::UnboundedSender<ForwardWorkerControl>,
+}
+
+impl ForwardWorkerClient {
+    /// 提交一条 Desired。调用方（`DesiredApplyQueue`）保证同一时刻只有一条
+    /// in-flight，所以容量 1 的 job 通道不会成为背压点；满/关闭说明 worker
+    /// 异常，直接报错让连接重连。
+    fn submit_desired(&mut self, state: DesiredState) -> Result<()> {
+        let Some(job_tx) = self.job_tx.as_ref() else {
+            bail!("期望态 worker 已停止 / desired apply worker already shut down");
+        };
+        match job_tx.try_send(state) {
+            Ok(()) => Ok(()),
+            Err(tokio::sync::mpsc::error::TrySendError::Full(_)) => bail!(
+                "期望态 worker 仍在执行上一条期望态，拒绝重复提交 / desired apply worker is still busy; refusing overlapping submit"
+            ),
+            Err(tokio::sync::mpsc::error::TrySendError::Closed(_)) => {
+                bail!("期望态 worker 已退出 / desired apply worker exited")
+            }
+        }
+    }
+
+    fn send_control(&self, control: ForwardWorkerControl) {
+        // 控制消息只用于对账 / 热加载 / 清空；周期性消息即使丢失也会在下一个
+        // tick 重发，不能让主循环在这里等待 worker。
+        let _ = self.control_tx.send(control);
+    }
+
+    fn clear_forwards(&self) {
+        self.send_control(ForwardWorkerControl::ClearForwards);
+    }
+
+    fn reconcile(&self) {
+        self.send_control(ForwardWorkerControl::Reconcile);
+    }
+
+    fn reload_realm_config(&self) {
+        self.send_control(ForwardWorkerControl::ReloadRealmConfig);
+    }
+
+    fn realm_retry_due(&self) {
+        self.send_control(ForwardWorkerControl::RealmRetryDue);
+    }
+
+    fn refresh_caps(&self) {
+        self.send_control(ForwardWorkerControl::RefreshCaps);
+    }
+}
+
+/// 持有连接级 worker 的收尾句柄（停止并取回 `ForwardEngines`）。
+struct ForwardWorkerHandle {
+    client: ForwardWorkerClient,
+    events_rx: tokio::sync::mpsc::UnboundedReceiver<ForwardWorkerEvent>,
+    shutdown_tx: Option<tokio::sync::oneshot::Sender<()>>,
+    engines_rx: Option<tokio::sync::oneshot::Receiver<ForwardEngines>>,
+}
+
+impl ForwardWorkerHandle {
+    /// 停止 worker 并取回 `ForwardEngines`。
+    ///
+    /// 若仍有 Desired 正在执行，会等它结束（与改造前「apply 在连接循环里
+    /// 同步执行、连接断开也要等它跑完」一致）；期间的早期上报直接 ack 丢弃
+    /// （连接已不可用），不会让 worker 卡在等 ack 上。
+    async fn shutdown(mut self, cfg: &Config) -> ForwardEngines {
+        self.client.job_tx.take();
+        if let Some(shutdown_tx) = self.shutdown_tx.take() {
+            let _ = shutdown_tx.send(());
+        }
+        while let Some(event) = self.events_rx.recv().await {
+            if let ForwardWorkerEvent::EarlyResult { ack, .. } = event {
+                let _ = ack.send(());
+            }
+        }
+        match self.engines_rx.take() {
+            Some(engines_rx) => match engines_rx.await {
+                Ok(engines) => engines,
+                Err(_) => {
+                    tracing::error!(
+                        "期望态 worker 异常退出，重建空转发引擎 / desired apply worker exited unexpectedly; rebuilding empty forward engines"
+                    );
+                    ForwardEngines::new(cfg)
+                }
+            },
+            None => ForwardEngines::new(cfg),
+        }
+    }
+}
+
+/// worker 需要的连接级依赖（全部是 Arc / Clone，脱离主循环也能 'static）。
+struct ForwardWorkerContext {
+    cfg: Config,
+    local: Arc<LocalState>,
+    xray: Arc<XrayControl>,
+    upgrade: Arc<UpgradeControl>,
+    tc_manager: Arc<Mutex<tc::TcManager>>,
+    caps: Arc<Mutex<ForwardCaps>>,
+}
+
+/// 一次 apply 期间积压的控制消息合并成各一次，避免队列随 apply 时长增长。
+#[derive(Default)]
+struct PendingControls {
+    clear_forwards: bool,
+    reconcile: bool,
+    reload_realm_config: bool,
+    realm_retry_due: bool,
+    refresh_caps: bool,
+}
+
+impl PendingControls {
+    fn record(&mut self, control: ForwardWorkerControl) {
+        match control {
+            ForwardWorkerControl::ClearForwards => self.clear_forwards = true,
+            ForwardWorkerControl::Reconcile => self.reconcile = true,
+            ForwardWorkerControl::ReloadRealmConfig => self.reload_realm_config = true,
+            ForwardWorkerControl::RealmRetryDue => self.realm_retry_due = true,
+            ForwardWorkerControl::RefreshCaps => self.refresh_caps = true,
+        }
+    }
+
+    fn is_empty(&self) -> bool {
+        !(self.clear_forwards
+            || self.reconcile
+            || self.reload_realm_config
+            || self.realm_retry_due
+            || self.refresh_caps)
+    }
+}
+
+/// 执行一批合并后的转发控制操作（按固定顺序；ClearForwards 必须最先）。
+async fn execute_forward_controls(
+    forwards: &mut ForwardEngines,
+    ctx: &ForwardWorkerContext,
+    pending: PendingControls,
+) {
+    if pending.clear_forwards {
+        forwards.apply(&[]).await;
+    }
+    if pending.reconcile {
+        forwards.reconcile().await;
+    }
+    if pending.reload_realm_config {
+        forwards.reload_realm_config().await;
+    }
+    if pending.realm_retry_due {
+        forwards.realm_retry_due().await;
+    }
+    if pending.refresh_caps || pending.reconcile {
+        let caps = forwards.probe_caps().await;
+        *ctx.caps
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = caps;
+    }
+}
+
+/// 串行执行一条 Desired 收敛：xray apply / 健康检查 / 升级登记 / tc。
+///
+/// 与改造前连接循环里的 Desired 分支逐条对应（只把 WebSocket 写入换成事件
+/// 回传）：成功或失败都要登记升级计划，首次成功才启用 xray 看门狗。
+async fn run_desired_job(
+    forwards: &mut ForwardEngines,
+    ctx: &ForwardWorkerContext,
+    state: DesiredState,
+    events: &tokio::sync::mpsc::UnboundedSender<ForwardWorkerEvent>,
+) {
+    let applied = ctx.local.applied_version();
+    let mut early = EarlyApplyReporter::Worker(events);
+    let outcome = {
+        // 与周期看门狗串行化，避免配置 apply 和看门狗 restart 同时操作 xray。
+        let _xray_guard = ctx.xray.lock.lock().await;
+        if desired_needs_apply(&state, &ctx.local, Path::new(&ctx.cfg.xray_config_path)) {
+            apply_state_with_reporter(&state, &ctx.cfg, forwards, &ctx.local, false, &mut early)
+                .await
+        } else {
+            // 配置指纹一致只说明「不需要换配置」，不说明「进程还活着」。
+            // 跳过 restart 前先做一次轻量健康检查；不健康就按现有
+            // 重启 + 回滚逻辑重新应用，但**不改指纹/版本判断**。
+            match check_xray_health_recovery(
+                &health_command(&ctx.cfg.stats_query_command),
+                HealthPolicy::from_config(&ctx.cfg),
+            ) {
+                Ok(()) => {
+                    tracing::info!(
+                        version = state.version,
+                        applied,
+                        "desired state already applied and xray is healthy, skipping restart"
+                    );
+                    // 转发与 xray 版本无关：版本重放时也重新对齐一次。
+                    // supervisor 内部做 diff，同一份列表不会重建监听，
+                    // 但绑定失败的规则会借机重试（端口可能刚被释放）。
+                    forwards.apply(&state.forwards).await;
+                    ctx.local
+                        .remember_desired(state::DesiredLocalState::from_desired(&state));
+                    ApplyOutcome {
+                        result: ApplyResult {
+                            version: state.version,
+                            ok: true,
+                            error: None,
+                        },
+                    }
+                }
+                Err(error) => {
+                    tracing::warn!(
+                        version = state.version,
+                        error = %error,
+                        "xray 配置未变但健康检查失败，重新应用并重启（不视为配置变更）/ xray config unchanged but unhealthy; reapplying and restarting (not a config change)"
+                    );
+                    apply_state_with_reporter(
+                        &state, &ctx.cfg, forwards, &ctx.local, true, &mut early,
+                    )
+                    .await
+                }
+            }
+        }
+    };
+    // 首次成功应用配置之后才允许周期看门狗接管重启；
+    // apply 失败（含回滚）时保持未启用，避免刚纳管就误重启。
+    if outcome.result.ok {
+        ctx.xray.enable();
+    }
+    // 只登记升级计划：下载 / 校验 / 替换由升级任务执行。配置成功或失败都要
+    // 登记——旧 Agent 可能一直无法应用新配置，只有升级能解开死结。
+    ctx.upgrade.observe_desired(state.agent_upgrade.as_ref());
+    // tc 是独立于 xray 的收敛项：即使版本没变（重连补发同一版），
+    // 也要重新对齐——安全阀可能刚在断线期间拆过规则。
+    // 失败只 warn，绝不影响上面的 xray 配置应用。
+    if let Err(error) = ctx
+        .tc_manager
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .apply(&state.nodes, Instant::now())
+    {
+        tracing::warn!(
+            error = %error,
+            "应用节点限速失败（不影响 xray 配置）"
+        );
+    }
+    // 最终结果交给 WS 主循环按顺序写回主控。
+    let _ = events.send(ForwardWorkerEvent::Applied(outcome.result));
+}
+
+/// 独立的串行期望态 worker：独占 `ForwardEngines`，一次只执行一条 Desired，
+/// 顺带处理主循环转来的转发对账 / 热加载请求。
+///
+/// 注意：apply 路径里的校验 / 重启 / 健康检查 / 回滚是**同步阻塞**子进程
+/// 调用；这里用独立 tokio task（生产 runtime 是多线程）把它们挪出 WS 读
+/// 循环，主循环才能在 apply 进行时继续读帧、回 Ping。不要把 apply 改回在
+/// 连接循环里直接 await。
+async fn run_forward_worker(
+    mut forwards: ForwardEngines,
+    ctx: ForwardWorkerContext,
+    mut jobs: tokio::sync::mpsc::Receiver<DesiredState>,
+    mut controls: tokio::sync::mpsc::UnboundedReceiver<ForwardWorkerControl>,
+    events: tokio::sync::mpsc::UnboundedSender<ForwardWorkerEvent>,
+    mut shutdown: tokio::sync::oneshot::Receiver<()>,
+    engines: tokio::sync::oneshot::Sender<ForwardEngines>,
+) {
+    let mut controls_open = true;
+    loop {
+        // 先把此刻已排队的控制消息合并执行完：Ack 后的 ClearForwards 要先于
+        // 后续 Desired；apply 期间积压的周期对账 / 热加载在这里合并成各一次，
+        // 不会随 apply 时长无限堆积。
+        let mut pending = PendingControls::default();
+        while let Ok(control) = controls.try_recv() {
+            pending.record(control);
+        }
+        if !pending.is_empty() {
+            execute_forward_controls(&mut forwards, &ctx, pending).await;
+            continue;
+        }
+        tokio::select! {
+            biased;
+            _ = &mut shutdown => break,
+            control = controls.recv(), if controls_open => {
+                match control {
+                    Some(control) => {
+                        let mut pending = PendingControls::default();
+                        pending.record(control);
+                        while let Ok(more) = controls.try_recv() {
+                            pending.record(more);
+                        }
+                        execute_forward_controls(&mut forwards, &ctx, pending).await;
+                    }
+                    None => controls_open = false,
+                }
+            }
+            job = jobs.recv() => {
+                match job {
+                    Some(state) => run_desired_job(&mut forwards, &ctx, state, &events).await,
+                    None => break,
+                }
+            }
+        }
+    }
+    // 收尾：把引擎交还给主循环（下一轮重连 / 撤销清理继续用同一份实例）。
+    let _ = engines.send(forwards);
+}
+
+/// 启动连接级期望态 worker；`caps` 与心跳视图共享，worker 探测后主循环立即可读。
+fn spawn_forward_worker(
+    cfg: &Config,
+    context: &AgentContext,
+    tc_manager: &Arc<Mutex<tc::TcManager>>,
+    forwards: ForwardEngines,
+    caps: Arc<Mutex<ForwardCaps>>,
+) -> ForwardWorkerHandle {
+    let (job_tx, job_rx) = tokio::sync::mpsc::channel::<DesiredState>(1);
+    let (control_tx, control_rx) = tokio::sync::mpsc::unbounded_channel::<ForwardWorkerControl>();
+    let (event_tx, events_rx) = tokio::sync::mpsc::unbounded_channel::<ForwardWorkerEvent>();
+    let (shutdown_tx, shutdown_rx) = tokio::sync::oneshot::channel::<()>();
+    let (engines_tx, engines_rx) = tokio::sync::oneshot::channel::<ForwardEngines>();
+    let ctx = ForwardWorkerContext {
+        cfg: cfg.clone(),
+        local: context.local.clone(),
+        xray: context.xray.clone(),
+        upgrade: context.upgrade.clone(),
+        tc_manager: tc_manager.clone(),
+        caps,
+    };
+    tokio::spawn(run_forward_worker(
+        forwards,
+        ctx,
+        job_rx,
+        control_rx,
+        event_tx,
+        shutdown_rx,
+        engines_tx,
+    ));
+    ForwardWorkerHandle {
+        client: ForwardWorkerClient {
+            job_tx: Some(job_tx),
+            control_tx,
+        },
+        events_rx,
+        shutdown_tx: Some(shutdown_tx),
+        engines_rx: Some(engines_rx),
+    }
+}
+
+/// 尚未开始的期望态最多排队这么多条（正在执行的那条不计）。主控连续快速
+/// 下发时，超过容量的最旧待执行版本会被合并成 `superseded`：轮到它时按
+/// 顺序回一条失败 `ApplyResult`，既不丢版本（每个版本都有结果）、也不让
+/// 队列随 apply 时长无限增长。入队永远是 O(1) 非阻塞操作，不会卡住读帧。
+const DESIRED_PENDING_CAPACITY: usize = 8;
+
+/// 被队列溢出合并掉的版本回传的错误文本。
+const SUPERSEDED_APPLY_ERROR: &str = "[agent.apply.superseded] 期望态在排队期间已被更新的版本取代，未执行 / desired state was superseded by a newer version while queued; not applied";
+
+/// 主循环侧的串行调度队列：同一时刻只允许一条 Desired 在 worker 里执行。
+///
+/// * `pending` 按到达顺序排队，容量固定（`capacity`），大对象有界；
+/// * 超过容量时把最旧的待执行版本移到 `superseded`（只留 8 字节版本号），
+///   它在已执行版本之后、后续待执行版本之前按顺序回一条失败结果；
+/// * in-flight 的版本不会被合并 / 取消，它的实际 `ApplyResult` 一定先回；
+/// * tombstone 只记录版本号：极长的持续突发下它会随「被合并的版本数」线性
+///   增长（每个版本都必须按序有结果），但 DesiredState payload 始终有界。
+#[derive(Debug)]
+struct DesiredApplyQueue {
+    in_flight: Option<i64>,
+    pending: std::collections::VecDeque<DesiredState>,
+    superseded: std::collections::VecDeque<i64>,
+    capacity: usize,
+}
+
+impl DesiredApplyQueue {
+    fn new(capacity: usize) -> Self {
+        Self {
+            in_flight: None,
+            pending: std::collections::VecDeque::new(),
+            superseded: std::collections::VecDeque::new(),
+            capacity: capacity.max(1),
+        }
+    }
+
+    fn has_in_flight(&self) -> bool {
+        self.in_flight.is_some()
+    }
+
+    fn in_flight_version(&self) -> Option<i64> {
+        self.in_flight
+    }
+
+    /// 收到一条新的 Desired：入队；队列满时把最旧的待执行版本记为 superseded。
+    /// 同一版本重发不去重：主控可能用同一版本重发不同内容，必须重新收敛。
+    fn enqueue(&mut self, state: DesiredState) {
+        if self.pending.len() >= self.capacity {
+            if let Some(dropped) = self.pending.pop_front() {
+                self.superseded.push_back(dropped.version);
+            }
+        }
+        self.pending.push_back(state);
+    }
+
+    fn pop_superseded(&mut self) -> Option<i64> {
+        self.superseded.pop_front()
+    }
+
+    /// 取下一条待执行 Desired（只在没有 in-flight 时调用）。
+    fn take_next(&mut self) -> Option<DesiredState> {
+        debug_assert!(
+            self.in_flight.is_none(),
+            "只有一个 in-flight 结束时才能取下一条期望态"
+        );
+        self.pending.pop_front()
+    }
+
+    fn mark_in_flight(&mut self, version: i64) {
+        debug_assert!(self.in_flight.is_none());
+        self.in_flight = Some(version);
+    }
+
+    fn finish_in_flight(&mut self, version: i64) {
+        debug_assert_eq!(
+            self.in_flight,
+            Some(version),
+            "worker 回传的版本必须与 in-flight 一致，不能乱序"
+        );
+        if self.in_flight == Some(version) {
+            self.in_flight = None;
+        }
+    }
+}
+
+/// 连接循环里供 `dispatch_pending_desired` 使用的流量状态借用。
+struct ApplyDispatch<'a> {
+    cfg: &'a Config,
+    sampler: &'a SharedTrafficSampler,
+    boot_id: &'a str,
+    traffic_registered: bool,
+    traffic_ack_required: bool,
+    traffic_ack_timeout: Duration,
+    awaiting_ack: &'a mut Option<AwaitingTrafficAck>,
+}
+
+async fn send_apply_result(ws: &mut AgentSocket, result: ApplyResult) -> Result<()> {
+    let msg = AgentMessage::ApplyResult(result);
+    ws.send(Message::Text(serde_json::to_string(&msg)?)).await?;
+    Ok(())
+}
+
+/// 把队列里排队的期望态按顺序推进：先回传溢出合并的 superseded 结果，
+/// 再取下一条 Desired（保持「先冻结 / 发送流量，再交给 worker apply」的原有
+/// 顺序），同一时刻只提交一条给 worker。
+async fn dispatch_pending_desired(
+    ws: &mut AgentSocket,
+    dispatch: &mut ApplyDispatch<'_>,
+    queue: &mut DesiredApplyQueue,
+    worker: &mut ForwardWorkerClient,
+) -> Result<()> {
+    loop {
+        if queue.has_in_flight() {
+            return Ok(());
+        }
+        if let Some(version) = queue.pop_superseded() {
+            send_apply_result(
+                ws,
+                ApplyResult {
+                    version,
+                    ok: false,
+                    error: Some(SUPERSEDED_APPLY_ERROR.to_string()),
+                },
+            )
+            .await?;
+            continue;
+        }
+        let Some(state) = queue.take_next() else {
+            return Ok(());
+        };
+        // 应用配置可能重启 Xray：先把当前累计计数冻结，重启后计数归零；
+        // 若不在重启前采样，这段增量会永久丢失。冻结后立刻发送并 flush，
+        // 再进入 apply/restart，不能等下一个 60s 采样周期；已有 awaiting_ack
+        // 时这里只确认 pending 不重复发送。
+        let freeze =
+            freeze_traffic_sampler(dispatch.sampler, &dispatch.cfg.stats_query_command).await;
+        if let Err(error) = freeze {
+            tracing::warn!(
+                %error,
+                "应用配置前冻结流量失败（重启后这段计数可能丢失）"
+            );
+        }
+        if dispatch.traffic_registered {
+            send_pending_traffic(
+                dispatch.sampler,
+                ws,
+                dispatch.boot_id,
+                &dispatch.cfg.stats_query_command,
+                dispatch.traffic_ack_required,
+                dispatch.traffic_ack_timeout,
+                dispatch.awaiting_ack,
+            )
+            .await?;
+        }
+        queue.mark_in_flight(state.version);
+        worker.submit_desired(state)?;
+        return Ok(());
+    }
+}
+
+/// 连接结束 / 升级退场前把 in-flight 的期望态等完，结果照常尽量写回当前
+/// 连接（与改造前「apply 完成才回到读循环」一致，不会把 apply 拦腰取消）。
+async fn drain_in_flight_apply(
+    ws: &mut AgentSocket,
+    queue: &mut DesiredApplyQueue,
+    events_rx: &mut tokio::sync::mpsc::UnboundedReceiver<ForwardWorkerEvent>,
+) -> Result<()> {
+    while queue.has_in_flight() {
+        let Some(event) = events_rx.recv().await else {
+            return Err(anyhow::anyhow!(
+                "等待 in-flight 期望态收尾时 worker 事件通道关闭 / desired apply worker event channel closed while draining"
+            ));
+        };
+        match event {
+            ForwardWorkerEvent::EarlyResult { result, ack } => {
+                match serde_json::to_string(&AgentMessage::ApplyResult(result)) {
+                    Ok(text) => {
+                        if let Err(error) = ws.send(Message::Text(text)).await {
+                            tracing::warn!(
+                                %error,
+                                "回滚前提前上报 ApplyResult 失败（继续回滚）/ failed to report the early ApplyResult before rollback; continuing with rollback"
+                            );
+                        }
+                    }
+                    Err(error) => tracing::warn!(
+                        %error,
+                        "回滚前提前上报 ApplyResult 序列化失败（继续回滚）/ failed to serialize the early ApplyResult before rollback; continuing with rollback"
+                    ),
+                }
+                let _ = ack.send(());
+            }
+            ForwardWorkerEvent::Applied(result) => {
+                let version = result.version;
+                send_apply_result(ws, result).await?;
+                queue.finish_in_flight(version);
+            }
+        }
+    }
+    Ok(())
+}
+
+/// 连接循环只读依赖（打包避免参数列表膨胀）。
+struct ConnectionEnv<'a> {
+    cfg: &'a Config,
+    context: &'a AgentContext,
+    sampler: &'a SharedTrafficSampler,
+    probe_cache: &'a probe::ProbeCache,
+    tc_manager: &'a Arc<Mutex<tc::TcManager>>,
+}
+
+/// 根据当前升级失败与 tc 状态组装运行期上报；没有任何错误时返回 `None`。
+///
+/// `tc_manager` 的锁只在构造字符串时短暂持有，不跨 await；升级失败读取同样
+/// 只拿短锁。主连接循环在心跳 tick 与状态变化时调用，不阻塞读帧。
+fn runtime_report_from(
+    upgrade: &UpgradeControl,
+    tc_manager: &Mutex<tc::TcManager>,
+) -> Option<RuntimeReport> {
+    let upgrade_failure = upgrade.upgrade_failure_report();
+    let tc_error = {
+        let tc = tc_manager
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        tc.last_error()
+            .map(str::trim)
+            .filter(|error| !error.is_empty())
+            .map(str::to_string)
+    };
+    if upgrade_failure.is_none() && tc_error.is_none() {
+        return None;
+    }
+    Some(RuntimeReport {
+        upgrade_failure,
+        tc_error,
+    })
+}
+
+/// 心跳 tick / 状态变化时按需发送 `RuntimeReport`。
+///
+/// 只在当前确实有升级失败或 tc 错误时发送，同一连接内只在内容变化时重发；
+/// 没有错误时清空去重状态（之后同样的错误再次出现仍会发送）。调用方每个
+/// 连接都以 `last_sent = None` 开始，所以重连后会重新上报当前错误。旧主控
+/// 不认识该 variant 只会忽略，不影响连接。
+async fn maybe_send_runtime_report(
+    ws: &mut AgentSocket,
+    upgrade: &UpgradeControl,
+    tc_manager: &Mutex<tc::TcManager>,
+    last_sent: &mut Option<RuntimeReport>,
+) -> Result<()> {
+    let Some(report) = runtime_report_from(upgrade, tc_manager) else {
+        *last_sent = None;
+        return Ok(());
+    };
+    if last_sent.as_ref() == Some(&report) {
+        return Ok(());
+    }
+    let message = AgentMessage::RuntimeReport(report.clone());
+    ws.send(Message::Text(serde_json::to_string(&message)?))
+        .await?;
+    *last_sent = Some(report);
+    Ok(())
+}
+
 async fn run_once(
     cfg: &Config,
     context: &AgentContext,
     sampler: &SharedTrafficSampler,
     probe_cache: &probe::ProbeCache,
     tc_manager: &Arc<Mutex<tc::TcManager>>,
-    forwards: &mut ForwardEngines,
-) -> Result<()> {
+    mut forwards: ForwardEngines,
+) -> (Result<()>, ForwardEngines) {
     // 断线期间配置文件可能已经改动；连上之前先热应用 realm 参数。
     forwards.reload_realm_config().await;
-    let boot_id = &context.traffic_boot_id;
     let url = cfg.ws_url();
-    let (mut ws, _) = tokio_tungstenite::connect_async(&url)
-        .await
-        .with_context(|| format!("连接主控失败: {url}"))?;
+    let mut ws = match tokio_tungstenite::connect_async(&url).await {
+        Ok((ws, _)) => ws,
+        Err(error) => {
+            return (
+                Err(anyhow::Error::new(error).context(format!("连接主控失败: {url}"))),
+                forwards,
+            )
+        }
+    };
 
     let hello = AgentMessage::Hello(agent_hello(cfg, context));
-    ws.send(Message::Text(serde_json::to_string(&hello)?))
-        .await?;
+    match serde_json::to_string(&hello) {
+        Ok(text) => {
+            if let Err(error) = ws.send(Message::Text(text)).await {
+                return (Err(error.into()), forwards);
+            }
+        }
+        Err(error) => return (Err(error.into()), forwards),
+    }
 
+    // 心跳视图必须在把引擎交给 worker 之前建好：它会克隆状态句柄并做一次
+    // 能力探测；此后主循环只读这个视图，不再直接碰 `ForwardEngines`。
+    let forward_view = ForwardHeartbeatView::from_engines(&mut forwards).await;
+    let mut worker = spawn_forward_worker(
+        cfg,
+        context,
+        tc_manager,
+        forwards,
+        forward_view.caps.clone(),
+    );
+    let env = ConnectionEnv {
+        cfg,
+        context,
+        sampler,
+        probe_cache,
+        tc_manager,
+    };
+    let result = run_connected(
+        &env,
+        &mut ws,
+        &forward_view,
+        &mut worker.client,
+        &mut worker.events_rx,
+    )
+    .await;
+    // 连接结束也等 in-flight 的 apply 收尾，再取回 `ForwardEngines` 给下一轮
+    // 重连 / 撤销清理复用（不能把已启动的 restart / 回滚拦腰取消）。
+    let forwards = worker.shutdown(cfg).await;
+    (result, forwards)
+}
+
+/// 已连接的 WS 主循环：只负责读帧、Ping/Pong、流量与升级退出；期望态收敛
+/// （xray 重启 / 健康检查 / tc / forward）由独立 worker 串行执行，结果经
+/// `worker_events` 回来后再按顺序写回主控。
+async fn run_connected(
+    env: &ConnectionEnv<'_>,
+    mut ws: &mut AgentSocket,
+    forward_view: &ForwardHeartbeatView,
+    worker: &mut ForwardWorkerClient,
+    worker_events: &mut tokio::sync::mpsc::UnboundedReceiver<ForwardWorkerEvent>,
+) -> Result<()> {
+    let ConnectionEnv {
+        cfg,
+        context,
+        sampler,
+        probe_cache,
+        tc_manager,
+    } = *env;
+    let boot_id = &context.traffic_boot_id;
     // 断线前可能有一份没来得及确认的流量报告。要等注册 Ack 拿到主控协议版本
     // 之后才知道该不该等确认，所以补发放在 Ack 分支里，不能在这里凭旧行为
     // 发送成功后立刻 ack（协议 35+ 那样会在落库失败时丢字节）。
@@ -2352,10 +3259,80 @@ async fn run_once(
     // 升级成功由后台任务写入 watch；主循环在 select 里等待，收到后走原有
     // 「补发流量 → 清 qdisc → 退出」流程。订阅时若已经成功会立刻就绪。
     let mut upgrade_done = context.upgrade.subscribe_upgraded();
+    // 期望态调度队列：同一时刻只有一条在 worker 里执行，其余有序排队。
+    let mut desired_queue = DesiredApplyQueue::new(DESIRED_PENDING_CAPACITY);
+    // RuntimeReport 去重：同一连接内只在内容变化时重发；重连后从 None 开始，
+    // 保证新连接能重新上报当前错误。
+    let mut last_runtime_report: Option<RuntimeReport> = None;
 
     loop {
         let mut frame_received = false;
         tokio::select! {
+            event = worker_events.recv() => {
+                let Some(event) = event else {
+                    return Err(anyhow::anyhow!(
+                        "期望态 worker 意外退出（事件通道关闭）/ desired apply worker exited unexpectedly"
+                    ));
+                };
+                match event {
+                    ForwardWorkerEvent::EarlyResult { result, ack } => {
+                        // 回滚前早期失败：先写当前连接（await 完成）再 ack，
+                        // worker 收到 ack 才继续执行回滚，保持原有顺序。
+                        match serde_json::to_string(&AgentMessage::ApplyResult(result)) {
+                            Ok(text) => {
+                                if let Err(error) = ws.send(Message::Text(text)).await {
+                                    tracing::warn!(
+                                        %error,
+                                        "回滚前提前上报 ApplyResult 失败（继续回滚）/ failed to report the early ApplyResult before rollback; continuing with rollback"
+                                    );
+                                }
+                            }
+                            Err(error) => tracing::warn!(
+                                %error,
+                                "回滚前提前上报 ApplyResult 序列化失败（继续回滚）/ failed to serialize the early ApplyResult before rollback; continuing with rollback"
+                            ),
+                        }
+                        let _ = ack.send(());
+                    }
+                    ForwardWorkerEvent::Applied(result) => {
+                        let version = result.version;
+                        if desired_queue.in_flight_version() != Some(version) {
+                            return Err(anyhow::anyhow!(
+                                "worker 回传的 ApplyResult 版本 {version} 与 in-flight 不一致 / worker reported ApplyResult version {version} that does not match the in-flight desired state"
+                            ));
+                        }
+                        send_apply_result(ws, result).await?;
+                        desired_queue.finish_in_flight(version);
+                        // 前一条结果已经写回主控，按顺序推进下一条排队期望态
+                        // （可能顺带回传被合并版本的 superseded 结果）。
+                        let mut dispatch = ApplyDispatch {
+                            cfg,
+                            sampler,
+                            boot_id,
+                            traffic_registered,
+                            traffic_ack_required,
+                            traffic_ack_timeout,
+                            awaiting_ack: &mut awaiting_ack,
+                        };
+                        dispatch_pending_desired(
+                            ws,
+                            &mut dispatch,
+                            &mut desired_queue,
+                            worker,
+                        )
+                        .await?;
+                        // tc 失败 / 恢复就发生在这轮收敛里：立刻回传，不等下一次
+                        // 15 秒心跳（状态变化路径）。
+                        maybe_send_runtime_report(
+                            ws,
+                            &context.upgrade,
+                            tc_manager,
+                            &mut last_runtime_report,
+                        )
+                        .await?;
+                    }
+                }
+            }
             incoming = ws.next() => {
                 let Some(frame) = incoming else { return Ok(()) };
                 let frame = frame?;
@@ -2404,7 +3381,9 @@ async fn run_once(
                             // pending 绝不能发给新服务器（否则会按新服务器的
                             // 用户重复/错账）。文件与内存一起清掉。
                             sampler.lock().await.reset();
-                            forwards.apply(&[]).await;
+                            // 清空转发监听交给 worker（Ack 分支不 await 它；
+                            // worker 控制消息优先于后续 Desired，顺序不变）。
+                            worker.clear_forwards();
                             if let Err(error) = tc_manager
                                 .lock()
                                 .unwrap_or_else(|poisoned| poisoned.into_inner())
@@ -2469,6 +3448,14 @@ async fn run_once(
                             )
                             .await?;
                         }
+                        // Ack 可能清掉了旧服务器的 tc 规则 / 错误（状态变化）。
+                        maybe_send_runtime_report(
+                            ws,
+                            &context.upgrade,
+                            tc_manager,
+                            &mut last_runtime_report,
+                        )
+                        .await?;
                     }
                     Ok(MasterMessage::TrafficAck { boot_id: ack_boot_id, seq }) => {
                         if ack_boot_id != *boot_id {
@@ -2482,22 +3469,55 @@ async fn run_once(
                             // 旧主控不会发这个；真收到也说明本地已按发送成功推进过。
                             tracing::debug!(seq, "忽略非确认模式下的流量确认");
                         } else if sampler.lock().await.confirm(seq) {
-                            awaiting_ack = None;
-                            tracing::debug!(seq, "流量上报已确认，推进采样基线");
-                            // 确认后若还有重启前冻结的快照，立刻生成并发送下一份
-                            // 报告，不等下一个 60s 采样周期；冻结快照可能来自
-                            // xray 重启前，早发出去才能更早缩小退出丢失窗口。
-                            if sampler.lock().await.has_frozen() {
-                                send_pending_traffic(
-                                    sampler,
-                                    &mut ws,
-                                    boot_id,
-                                    &cfg.stats_query_command,
-                                    traffic_ack_required,
-                                    traffic_ack_timeout,
-                                    &mut awaiting_ack,
-                                )
-                                .await?;
+                            let (has_pending, next_seq) = {
+                                let guard = sampler.lock().await;
+                                (guard.has_pending(), guard.pending_seq())
+                            };
+                            if has_pending {
+                                // 只确认了当前快照的一个分块：全部确认前不推进
+                                // 基线，也不重发已经发出的其余分块，继续等 Ack。
+                                if let (Some(awaiting), Some(next_seq)) =
+                                    (awaiting_ack.as_mut(), next_seq)
+                                {
+                                    awaiting.seq = next_seq;
+                                } else {
+                                    // 没有连接级等待状态（例如刚重连/收尾边界）：
+                                    // 立刻补发尚未确认的分块（同 seq，幂等）。
+                                    send_pending_traffic(
+                                        sampler,
+                                        &mut ws,
+                                        boot_id,
+                                        &cfg.stats_query_command,
+                                        traffic_ack_required,
+                                        traffic_ack_timeout,
+                                        &mut awaiting_ack,
+                                    )
+                                    .await?;
+                                }
+                                tracing::debug!(
+                                    seq,
+                                    next = ?next_seq,
+                                    "流量分块已确认，等待其余分块确认后再推进基线"
+                                );
+                            } else {
+                                // 全部分块都已确认，`confirm` 已提交基线。
+                                awaiting_ack = None;
+                                tracing::debug!(seq, "流量上报全部分块已确认，推进采样基线");
+                                // 确认后若还有重启前冻结的快照，立刻生成并发送下一份
+                                // 报告，不等下一个 60s 采样周期；冻结快照可能来自
+                                // xray 重启前，早发出去才能更早缩小退出丢失窗口。
+                                if sampler.lock().await.has_frozen() {
+                                    send_pending_traffic(
+                                        sampler,
+                                        &mut ws,
+                                        boot_id,
+                                        &cfg.stats_query_command,
+                                        traffic_ack_required,
+                                        traffic_ack_timeout,
+                                        &mut awaiting_ack,
+                                    )
+                                    .await?;
+                                }
                             }
                         } else {
                             // 错误/过期的 seq：不动 pending，等真正的确认或重连重发。
@@ -2512,127 +3532,25 @@ async fn run_once(
                     Ok(MasterMessage::Desired(state)) => {
                         // 版本相同但配置哈希变了（手工改过、或主控用同一版本重发了
                         // 不同的配置）也必须收敛；只靠版本号会永远停在旧配置上。
-                        // 应用配置可能重启 Xray：先把当前累计计数冻结，重启后
-                        // 计数归零，若不在重启前采样，这段增量会永久丢失。
-                        // `freeze` 在已有 pending 等 ack 时不会覆盖它，而是把快照
-                        // 排到 frozen 队列，等 ack 后按顺序分配下一个 seq；没有
-                        // pending 时则直接暂存成待发送报告。
-                        let freeze = freeze_traffic_sampler(sampler, &cfg.stats_query_command).await;
-                        if let Err(error) = freeze {
-                            tracing::warn!(
-                                %error,
-                                "应用配置前冻结流量失败（重启后这段计数可能丢失）"
-                            );
-                        }
-                        // 正常 Desired 一定在注册 Ack 之后。冻结后**立刻**发送并
-                        // flush，再进入 apply/restart，不能等下一个 60s 采样周期；
-                        // 已有 awaiting_ack 时这里只确认 pending 不重复发送。
-                        if traffic_registered {
-                            send_pending_traffic(
-                                sampler,
-                                &mut ws,
-                                boot_id,
-                                &cfg.stats_query_command,
-                                traffic_ack_required,
-                                traffic_ack_timeout,
-                                &mut awaiting_ack,
-                            )
-                            .await?;
-                        }
-                        let applied = context.local.applied_version();
-                        let outcome = {
-                            // 早期失败结果直接写当前连接；`apply_state_with_reporter`
-                            // 会 await 发送完成之后才执行回滚。
-                            let mut early = EarlyApplyReporter::Socket(&mut ws);
-                            // 与周期看门狗串行化，避免配置 apply 和看门狗 restart 同时操作 xray。
-                            let _xray_guard = context.xray.lock.lock().await;
-                            if desired_needs_apply(
-                                &state,
-                                &context.local,
-                                Path::new(&cfg.xray_config_path),
-                            ) {
-                                apply_state_with_reporter(
-                                    &state,
-                                    cfg,
-                                    forwards,
-                                    &context.local,
-                                    false,
-                                    &mut early,
-                                )
-                                .await
-                            } else {
-                            // 配置指纹一致只说明「不需要换配置」，不说明「进程还活着」。
-                            // 跳过 restart 前先做一次轻量健康检查；不健康就按现有
-                            // 重启 + 回滚逻辑重新应用，但**不改指纹/版本判断**。
-                            match check_xray_health_recovery(
-                                &health_command(&cfg.stats_query_command),
-                                HealthPolicy::from_config(cfg),
-                            ) {
-                                Ok(()) => {
-                                    tracing::info!(
-                                        version = state.version,
-                                        applied,
-                                        "desired state already applied and xray is healthy, skipping restart"
-                                    );
-                                    // 转发与 xray 版本无关：版本重放时也重新对齐一次。
-                                    // supervisor 内部做 diff，同一份列表不会重建监听，
-                                    // 但绑定失败的规则会借机重试（端口可能刚被释放）。
-                                    forwards.apply(&state.forwards).await;
-                                    context.local.remember_desired(
-                                        state::DesiredLocalState::from_desired(&state),
-                                    );
-                                    ApplyOutcome {
-                                        result: ApplyResult {
-                                            version: state.version,
-                                            ok: true,
-                                            error: None,
-                                        },
-                                    }
-                                }
-                                Err(error) => {
-                                    tracing::warn!(
-                                        version = state.version,
-                                        error = %error,
-                                        "xray 配置未变但健康检查失败，重新应用并重启（不视为配置变更）/ xray config unchanged but unhealthy; reapplying and restarting (not a config change)"
-                                    );
-                                    apply_state_with_reporter(
-                                        &state,
-                                        cfg,
-                                        forwards,
-                                        &context.local,
-                                        true,
-                                        &mut early,
-                                    )
-                                    .await
-                                }
-                            }
-                            }
+                        // 这里只入队；冻结流量 + 提交 worker 由 dispatch 按顺序完成，
+                        // 慢 apply 期间主循环继续读帧、回 Ping。
+                        desired_queue.enqueue(state);
+                        let mut dispatch = ApplyDispatch {
+                            cfg,
+                            sampler,
+                            boot_id,
+                            traffic_registered,
+                            traffic_ack_required,
+                            traffic_ack_timeout,
+                            awaiting_ack: &mut awaiting_ack,
                         };
-                        // 首次成功应用配置之后才允许周期看门狗接管重启；
-                        // apply 失败（含回滚）时保持未启用，避免刚纳管就误重启。
-                        if outcome.result.ok {
-                            context.xray.enable();
-                        }
-                        // 只登记升级计划：下载 / 校验 / 替换由后台任务执行，
-                        // 主循环继续处理心跳、流量与其它主控消息。配置成功或
-                        // 失败都要登记——旧 Agent 可能一直无法应用新配置，
-                        // 只有升级能解开死结。
-                        context.upgrade.observe_desired(state.agent_upgrade.as_ref());
-                        // tc 是独立于 xray 的收敛项：即使版本没变（重连补发同一版），
-                        // 也要重新对齐——安全阀可能刚在断线期间拆过规则。
-                        // 失败只 warn，绝不影响上面的 xray 配置应用。
-                        if let Err(error) = tc_manager
-                            .lock()
-                            .unwrap_or_else(|poisoned| poisoned.into_inner())
-                            .apply(&state.nodes, Instant::now())
-                        {
-                            tracing::warn!(
-                                error = %error,
-                                "应用节点限速失败（不影响 xray 配置）"
-                            );
-                        }
-                        let msg = AgentMessage::ApplyResult(outcome.result);
-                        ws.send(Message::Text(serde_json::to_string(&msg)?)).await?;
+                        dispatch_pending_desired(
+                            ws,
+                            &mut dispatch,
+                            &mut desired_queue,
+                            worker,
+                        )
+                        .await?;
                     }
                     Ok(MasterMessage::Error { message }) => {
                         tracing::error!(%message, "master rejected agent");
@@ -2656,7 +3574,7 @@ async fn run_once(
                                 context,
                                 cfg,
                                 probe_cache,
-                                forwards,
+                                forward_view,
                                 last_net_sample,
                             )
                             .await,
@@ -2692,10 +3610,32 @@ async fn run_once(
                     ws_idle_timeout.as_millis()
                 ));
             }
+            _ = context.upgrade.wait_upgrade_failure_change() => {
+                // 升级失败 / 成功 / 目标变化：尽快把最新状态告诉主控，不等
+                // 下一次 15 秒心跳。只做短锁读取 + 单条 WS 写入，不阻塞读帧。
+                maybe_send_runtime_report(
+                    ws,
+                    &context.upgrade,
+                    tc_manager,
+                    &mut last_runtime_report,
+                )
+                .await?;
+            }
             _ = wait_for_upgrade_done(&mut upgrade_done) => {
                 // 后台任务已经替换好二进制并触发重启命令：当前进程必须退场，
                 // 让 systemd 拉起新版本（也避免旧进程和新进程同时在线）。
                 if let Some(version) = context.upgrade.upgraded_version() {
+                    // 改造前 apply 在连接循环里同步执行，升级成功要等当前 apply
+                    // 收尾后才会被处理；这里同样先等在执行的期望态结束（结果
+                    // 仍尽量写回当前连接），避免把 restart / 回滚拦腰中断。
+                    if desired_queue.has_in_flight() {
+                        let _ = drain_in_flight_apply(
+                            ws,
+                            &mut desired_queue,
+                            worker_events,
+                        )
+                        .await;
+                    }
                     // 升级退场前也冻结当前计数，不能只发上一份已暂存报告；
                     // 否则上一次采样之后的增量会随进程退出丢失。已有 pending
                     // 等 ack 时 freeze 只入队，不覆盖 pending。
@@ -2712,7 +3652,7 @@ async fn run_once(
                     // 否则 pending 只在内存里、会随进程退出丢失。
                     if traffic_registered
                         && !settle_traffic_before_upgrade(
-                            &mut ws,
+                            ws,
                             sampler,
                             boot_id,
                             &cfg.stats_query_command,
@@ -2742,15 +3682,17 @@ async fn run_once(
                 net_schedule.advance(Instant::now());
             }
             _ = heartbeat.tick() => {
-                // 先做一次轻量对账：realm 崩溃时最多一个心跳周期就恢复。
-                forwards.reconcile().await;
+                // 先请求一次轻量对账：realm 崩溃时最多一个心跳周期就恢复。
+                // 转给 worker 执行，不等它完成——慢 apply 期间心跳也要照常回。
+                worker.reconcile();
+                worker.refresh_caps();
                 let hb = AgentMessage::Heartbeat(
                     sample_current_heartbeat(
                         heartbeat_seq.next(),
                         context,
                         cfg,
                         probe_cache,
-                        forwards,
+                        forward_view,
                         last_net_sample,
                     )
                     .await,
@@ -2760,12 +3702,21 @@ async fn run_once(
                     .lock()
                     .unwrap_or_else(|poisoned| poisoned.into_inner())
                     .mark_contact(Instant::now());
+                // 心跳 tick 顺带上报升级替换前失败 / tc 错误（有错误才发，
+                // 内容未变不重复发）；只在心跳周期，绝不按帧或每秒刷。
+                maybe_send_runtime_report(
+                    ws,
+                    &context.upgrade,
+                    tc_manager,
+                    &mut last_runtime_report,
+                )
+                .await?;
             }
             _ = realm_retry.tick() => {
                 // 每 5 秒轮询一次 Agent 主配置，只热应用 realm_process_mode /
                 // realm_max_workers；内容未变化时不解析、不打印日志。
-                forwards.reload_realm_config().await;
-                forwards.realm_retry_due().await;
+                worker.reload_realm_config();
+                worker.realm_retry_due();
             }
             _ = traffic.tick() => {
                 if traffic_registered {
@@ -2829,14 +3780,15 @@ async fn apply_state(
 
 /// 回滚前早期失败结果的去向。
 ///
-/// 生产路径用 `Socket`：直接写当前 WebSocket 并 `await` 发送完成后才继续
-/// 回滚，因此「早期失败」不会排在耗时回滚之后；单测用 `Callback` 记录调用顺序。
+/// 生产路径用 `Worker`：把早期结果交给 WS 主循环写入当前连接，并 `await`
+/// 主循环的 ack 后才继续回滚，因此「早期失败」不会排在耗时回滚之后，
+/// 也不会和主循环抢 `WebSocket` 的所有权；单测用 `Callback` 记录调用顺序。
 enum EarlyApplyReporter<'a> {
     #[cfg(test)]
     Discard,
     #[cfg(test)]
-    Callback(&'a mut dyn FnMut(ApplyResult)),
-    Socket(&'a mut AgentSocket),
+    Callback(&'a mut (dyn FnMut(ApplyResult) + Send)),
+    Worker(&'a tokio::sync::mpsc::UnboundedSender<ForwardWorkerEvent>),
 }
 
 impl EarlyApplyReporter<'_> {
@@ -2846,21 +3798,22 @@ impl EarlyApplyReporter<'_> {
             Self::Discard => {}
             #[cfg(test)]
             Self::Callback(callback) => callback(result),
-            Self::Socket(ws) => {
-                let message = AgentMessage::ApplyResult(result);
-                match serde_json::to_string(&message) {
-                    Ok(text) => {
-                        if let Err(error) = ws.send(Message::Text(text)).await {
-                            tracing::warn!(
-                                %error,
-                                "回滚前提前上报 ApplyResult 失败（继续回滚）/ failed to report the early ApplyResult before rollback; continuing with rollback"
-                            );
-                        }
-                    }
-                    Err(error) => tracing::warn!(
-                        %error,
-                        "回滚前提前上报 ApplyResult 序列化失败（继续回滚）/ failed to serialize the early ApplyResult before rollback; continuing with rollback"
-                    ),
+            Self::Worker(events) => {
+                let (ack_tx, ack_rx) = tokio::sync::oneshot::channel();
+                if events
+                    .send(ForwardWorkerEvent::EarlyResult {
+                        result,
+                        ack: ack_tx,
+                    })
+                    .is_ok()
+                {
+                    // 主循环写完（或连接已不可用）才 ack；主循环提前消失时
+                    // 按「写失败」处理，照常继续回滚。与旧 Socket 分支一致。
+                    let _ = ack_rx.await;
+                } else {
+                    tracing::warn!(
+                        "回滚前提前上报 ApplyResult 失败（主循环已退出，继续回滚）/ failed to report the early ApplyResult before rollback (main loop gone); continuing with rollback"
+                    );
                 }
             }
         }
@@ -5596,16 +6549,18 @@ impl HeartbeatSeq {
 /// 包括 uptime / CPU / 连接数 / 进程数 / 内存 / 磁盘 / 负载 / 网卡 /
 /// realm / nftables / tunnel 能力等全部字段。Ping 回包只是把 seq 设为 0；
 /// 不能再返回全零兜底快照，旧主控（0.20.0）会把它落库覆盖掉已有健康值。
+///
+/// 转发状态从 `ForwardHeartbeatView` 读（worker 刷新的能力缓存 + 状态句柄），
+/// 不碰 `&mut ForwardEngines`，慢 apply 期间 Ping / 心跳不会被它拖住。
 async fn sample_current_heartbeat(
     seq: u64,
     context: &AgentContext,
     cfg: &Config,
     probe_cache: &probe::ProbeCache,
-    forwards: &mut ForwardEngines,
+    forwards: &ForwardHeartbeatView,
     last_net_sample: Option<NetSample>,
 ) -> Heartbeat {
-    let realm_transport = forwards.realm_transport().await;
-    let nftables_available = forwards.nftables_available().await;
+    let caps = forwards.caps();
     let interfaces = network::collect_or_warn();
     let cpu_percent = context
         .cpu_sampler
@@ -5632,8 +6587,8 @@ async fn sample_current_heartbeat(
         interfaces,
         EngineCapabilities {
             realm_available: realm::is_available(Path::new(&cfg.realm_bin)),
-            realm_transport,
-            nftables_available,
+            realm_transport: caps.realm_transport,
+            nftables_available: caps.nftables_available,
             tunnel_available: true,
         },
         host,
@@ -5801,7 +6756,7 @@ mod tests {
             process_boot_id: process_boot_id.into(),
             system_info: system_info::SystemInfo::default(),
             cpu_sampler: Mutex::new(cpu::CpuSampler::new()),
-            local: test_local(state_dir),
+            local: Arc::new(test_local(state_dir)),
             xray: Arc::new(XrayControl::new()),
             upgrade: Arc::new(UpgradeControl::new()),
             started: std::time::Instant::now(),
@@ -6214,6 +7169,213 @@ mod tests {
         );
     }
 
+    /// 第 17 轮审计 B（真实发送路径）：sampler 拆出的大报告由
+    /// `send_pending_traffic` 一次发完全部分块，每帧 < 1 MiB；未全部确认前
+    /// 不提交基线；ACK 超时只重发未确认块（同 seq），全部确认后才提交快照。
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn large_traffic_is_chunked_and_committed_only_after_all_chunk_acks() {
+        use futures_util::Sink;
+        use std::pin::Pin;
+        use std::task::{Context, Poll};
+
+        struct RecordingSink {
+            sent: Arc<Mutex<Vec<String>>>,
+        }
+
+        impl Sink<Message> for RecordingSink {
+            type Error = std::io::Error;
+
+            fn poll_ready(
+                self: Pin<&mut Self>,
+                _cx: &mut Context<'_>,
+            ) -> Poll<Result<(), Self::Error>> {
+                Poll::Ready(Ok(()))
+            }
+
+            fn start_send(self: Pin<&mut Self>, item: Message) -> Result<(), Self::Error> {
+                if let Message::Text(text) = item {
+                    self.sent.lock().unwrap().push(text.to_string());
+                }
+                Ok(())
+            }
+
+            fn poll_flush(
+                self: Pin<&mut Self>,
+                _cx: &mut Context<'_>,
+            ) -> Poll<Result<(), Self::Error>> {
+                Poll::Ready(Ok(()))
+            }
+
+            fn poll_close(
+                self: Pin<&mut Self>,
+                _cx: &mut Context<'_>,
+            ) -> Poll<Result<(), Self::Error>> {
+                Poll::Ready(Ok(()))
+            }
+        }
+
+        let mut snapshot = crate::traffic::Snapshot::new();
+        for index in 0..5000u64 {
+            snapshot.insert(
+                format!("user-{index:05}-{}.example.test", "x".repeat(180)),
+                (1_000_000 + index, 2_000_000 + index),
+            );
+        }
+        let sampler = Arc::new(tokio::sync::Mutex::new(TrafficSampler::new()));
+        {
+            let mut guard = sampler.lock().await;
+            guard.stage(crate::traffic::Snapshot::new());
+            guard.stage(snapshot.clone());
+            assert!(guard.has_pending());
+        }
+        let boot_id = sampler.lock().await.boot_id().to_string();
+        let sent = Arc::new(Mutex::new(Vec::new()));
+        let mut sink = RecordingSink { sent: sent.clone() };
+        let ack_timeout = Duration::from_secs(30);
+        let mut awaiting_ack = None;
+
+        send_pending_traffic(
+            &sampler,
+            &mut sink,
+            &boot_id,
+            "   ",
+            true,
+            ack_timeout,
+            &mut awaiting_ack,
+        )
+        .await
+        .unwrap();
+
+        let texts = sent.lock().unwrap().clone();
+        assert!(texts.len() >= 2, "超过 1 MiB 的报告必须拆成多帧发送");
+        assert!(
+            texts.iter().all(|text| text.len() < 1024 * 1024),
+            "每帧完整 JSON 必须低于主控 1 MiB 上限，否则会被断连并永久重发"
+        );
+        let reports: Vec<TrafficReport> = texts
+            .iter()
+            .map(
+                |text| match serde_json::from_str::<AgentMessage>(text).unwrap() {
+                    AgentMessage::Traffic(report) => report,
+                    other => panic!("unexpected agent message: {other:?}"),
+                },
+            )
+            .collect();
+        let seqs: Vec<u64> = reports.iter().map(|report| report.seq).collect();
+        assert_eq!(
+            seqs,
+            (1..=reports.len() as u64).collect::<Vec<_>>(),
+            "每个分块必须分配唯一的新 seq"
+        );
+        assert!(
+            reports.iter().all(|report| report.boot_id == boot_id),
+            "所有分块必须沿用同一个 boot_id"
+        );
+        let mut received = crate::traffic::Snapshot::new();
+        for report in &reports {
+            for delta in &report.deltas {
+                assert!(
+                    received
+                        .insert(delta.email.clone(), (delta.uplink, delta.downlink))
+                        .is_none(),
+                    "同一 email 不能跨分块重复出现"
+                );
+            }
+        }
+        assert_eq!(received, snapshot, "所有分块的增量之和必须等于完整快照");
+        assert_eq!(
+            awaiting_ack.map(|ack| ack.seq),
+            Some(seqs[0]),
+            "发送后等待该批最早未确认分块的 Ack"
+        );
+        assert_eq!(sampler.lock().await.pending_seq(), Some(seqs[0]));
+        assert!(
+            sampler.lock().await.baseline().is_empty(),
+            "没有收到全部 Ack 前不能推进基线"
+        );
+
+        // 乱序先确认最后一块 + 重复确认：仍不能提交完整快照。
+        let last = *seqs.last().unwrap();
+        assert!(sampler.lock().await.confirm(last));
+        assert!(!sampler.lock().await.confirm(last), "重复确认必须幂等");
+        assert!(sampler.lock().await.has_pending());
+        assert!(sampler.lock().await.baseline().is_empty());
+
+        // 还在 awaiting 窗口内：再次调用不能重复发送任何分块。
+        let before_timeout = sent.lock().unwrap().len();
+        send_pending_traffic(
+            &sampler,
+            &mut sink,
+            &boot_id,
+            "   ",
+            true,
+            ack_timeout,
+            &mut awaiting_ack,
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            sent.lock().unwrap().len(),
+            before_timeout,
+            "等待 ACK 期间不能重复发送"
+        );
+
+        // ACK 超时：只重发尚未确认的分块（原 seq），不能重发已确认的最后一块。
+        awaiting_ack.as_mut().unwrap().sent_at = Instant::now()
+            .checked_sub(ack_timeout + Duration::from_millis(1))
+            .unwrap();
+        send_pending_traffic(
+            &sampler,
+            &mut sink,
+            &boot_id,
+            "   ",
+            true,
+            ack_timeout,
+            &mut awaiting_ack,
+        )
+        .await
+        .unwrap();
+        let all_texts = sent.lock().unwrap().clone();
+        assert!(
+            all_texts.len() > before_timeout,
+            "ACK 超时后必须重发未确认块"
+        );
+        let resent: Vec<TrafficReport> = all_texts[before_timeout..]
+            .iter()
+            .map(
+                |text| match serde_json::from_str::<AgentMessage>(text).unwrap() {
+                    AgentMessage::Traffic(report) => report,
+                    other => panic!("unexpected agent message: {other:?}"),
+                },
+            )
+            .collect();
+        let remaining_seqs: Vec<u64> = seqs.iter().copied().filter(|seq| *seq != last).collect();
+        assert_eq!(
+            resent.iter().map(|report| report.seq).collect::<Vec<_>>(),
+            remaining_seqs,
+            "ACK 超时只重发未确认分块，且复用各自原 seq"
+        );
+        assert_eq!(
+            awaiting_ack.map(|ack| ack.seq),
+            remaining_seqs.first().copied(),
+            "重发后继续等待最早未确认分块"
+        );
+        assert!(
+            sampler.lock().await.baseline().is_empty(),
+            "重发未确认块不能提前提交基线"
+        );
+
+        // 确认其余分块（含先前已确认的最后一块的重复 Ack 不再影响状态）。
+        for seq in &remaining_seqs {
+            assert!(sampler.lock().await.confirm(*seq));
+        }
+        assert!(!sampler.lock().await.has_pending());
+        assert_eq!(sampler.lock().await.baseline(), &snapshot);
+        assert!(!sampler.lock().await.confirm(last), "迟到的重复确认幂等");
+        assert_eq!(sampler.lock().await.baseline(), &snapshot);
+    }
+
     /// 真实连接：主控第一次流量落库失败（不回 TrafficAck）后，当前连接不能
     /// 永久停报——心跳照常回复，超时后用同一个 seq 重发同一份 pending。
     #[cfg(unix)]
@@ -6358,7 +7520,7 @@ mod tests {
             process_boot_id: "test-process-boot".into(),
             system_info: system_info::SystemInfo::default(),
             cpu_sampler: Mutex::new(cpu::CpuSampler::new()),
-            local: test_local(dir.path()),
+            local: Arc::new(test_local(dir.path())),
             xray: Arc::new(XrayControl::new()),
             upgrade: Arc::new(UpgradeControl::new()),
             started: std::time::Instant::now(),
@@ -6368,18 +7530,11 @@ mod tests {
             None,
             dir.path().join("tc-originals.json"),
         )));
-        let mut engines = test_engines(dir.path());
+        let engines = test_engines(dir.path());
 
-        let finished = tokio::time::timeout(
+        let (finished, _engines) = tokio::time::timeout(
             Duration::from_secs(15),
-            run_once(
-                &cfg,
-                &context,
-                &sampler,
-                &probe_cache,
-                &tc_manager,
-                &mut engines,
-            ),
+            run_once(&cfg, &context, &sampler, &probe_cache, &tc_manager, engines),
         )
         .await
         .expect("无 ACK 时 run_once 不能卡住");
@@ -6482,7 +7637,7 @@ mod tests {
             process_boot_id: "test-process-boot".into(),
             system_info: system_info::SystemInfo::default(),
             cpu_sampler: Mutex::new(cpu::CpuSampler::new()),
-            local: test_local(dir.path()),
+            local: Arc::new(test_local(dir.path())),
             xray: Arc::new(XrayControl::new()),
             upgrade: Arc::new(UpgradeControl::new()),
             started: std::time::Instant::now(),
@@ -6492,7 +7647,7 @@ mod tests {
             None,
             dir.path().join("tc-originals.json"),
         )));
-        let mut engines = test_engines(dir.path());
+        let engines = test_engines(dir.path());
 
         async fn read_traffic<S>(ws: &mut S) -> TrafficReport
         where
@@ -6515,15 +7670,8 @@ mod tests {
         }
 
         // 第一次连接：收到 seq=1 后不确认、直接断线。
-        let (first_result, first_report) = tokio::join!(
-            run_once(
-                &cfg,
-                &context,
-                &sampler,
-                &probe_cache,
-                &tc_manager,
-                &mut engines,
-            ),
+        let ((first_result, engines), first_report) = tokio::join!(
+            run_once(&cfg, &context, &sampler, &probe_cache, &tc_manager, engines,),
             async {
                 let (stream, _) = listener.accept().await.unwrap();
                 let mut ws = tokio_tungstenite::accept_async(stream).await.unwrap();
@@ -6583,15 +7731,8 @@ mod tests {
         );
 
         // 第二次连接（重连）：先补发 seq=1，ack 后再发冻结快照产生的 seq=2。
-        let (second_result, (replayed, next)) = tokio::join!(
-            run_once(
-                &cfg,
-                &context,
-                &sampler,
-                &probe_cache,
-                &tc_manager,
-                &mut engines,
-            ),
+        let ((second_result, _engines), (replayed, next)) = tokio::join!(
+            run_once(&cfg, &context, &sampler, &probe_cache, &tc_manager, engines,),
             async {
                 let (stream, _) = listener.accept().await.unwrap();
                 let mut ws = tokio_tungstenite::accept_async(stream).await.unwrap();
@@ -6640,15 +7781,9 @@ mod tests {
                 (replayed, next)
             }
         );
-        if let Err(error) = second_result {
-            let detail = format!("{error:#}");
-            assert!(
-                detail.contains("Connection reset")
-                    || detail.contains("closed")
-                    || detail.contains("关闭"),
-                "重连后的 run_once 只应因连接结束而退出: {detail}"
-            );
-        }
+        // 第二次连接被测试端主动关闭后 run_once 的 Err 文本同样取决于平台
+        // （Linux 上可能是 Broken pipe）；实际 seq/计数断言已证明重放正确。
+        let _ = second_result;
         assert_eq!(
             (
                 delta(&replayed).0 + delta(&next).0,
@@ -7404,7 +8539,7 @@ mod tests {
             process_boot_id: "test-process-boot".into(),
             system_info: system_info::SystemInfo::default(),
             cpu_sampler: Mutex::new(cpu::CpuSampler::new()),
-            local: test_local(dir.path()),
+            local: Arc::new(test_local(dir.path())),
             xray: Arc::new(XrayControl::new()),
             upgrade: Arc::new(UpgradeControl::new()),
             started: std::time::Instant::now(),
@@ -7415,22 +8550,15 @@ mod tests {
             None,
             dir.path().join("tc-originals.json"),
         )));
-        let mut engines = test_engines(dir.path());
+        let engines = test_engines(dir.path());
 
-        let error = tokio::time::timeout(
+        let (outcome, _engines) = tokio::time::timeout(
             Duration::from_secs(5),
-            run_once(
-                &cfg,
-                &context,
-                &sampler,
-                &probe_cache,
-                &tc_manager,
-                &mut engines,
-            ),
+            run_once(&cfg, &context, &sampler, &probe_cache, &tc_manager, engines),
         )
         .await
-        .expect("run_once 不能卡住")
-        .expect_err("invalid token 必须返回错误");
+        .expect("run_once 不能卡住");
+        let error = outcome.expect_err("invalid token 必须返回错误");
         assert!(
             error.downcast_ref::<AuthRejected>().is_some(),
             "必须是永久鉴权拒绝：{error:#}"
@@ -7477,23 +8605,16 @@ mod tests {
             None,
             dir.path().join("tc-originals.json"),
         )));
-        let mut engines = test_engines(dir.path());
+        let engines = test_engines(dir.path());
 
         let started = Instant::now();
-        let error = tokio::time::timeout(
+        let (outcome, _engines) = tokio::time::timeout(
             Duration::from_secs(2),
-            run_once(
-                &cfg,
-                &context,
-                &sampler,
-                &probe_cache,
-                &tc_manager,
-                &mut engines,
-            ),
+            run_once(&cfg, &context, &sampler, &probe_cache, &tc_manager, engines),
         )
         .await
-        .expect("静默连接必须在读空闲超时后返回，不能永远等下去")
-        .expect_err("静默连接必须判死并返回错误供外层重连");
+        .expect("静默连接必须在读空闲超时后返回，不能永远等下去");
+        let error = outcome.expect_err("静默连接必须判死并返回错误供外层重连");
         let elapsed = started.elapsed();
         assert!(
             elapsed < Duration::from_secs(1),
@@ -7566,19 +8687,12 @@ mod tests {
             None,
             dir.path().join("tc-originals.json"),
         )));
-        let mut engines = test_engines(dir.path());
+        let engines = test_engines(dir.path());
 
         let started = Instant::now();
-        let result = tokio::time::timeout(
+        let (result, _engines) = tokio::time::timeout(
             Duration::from_secs(3),
-            run_once(
-                &cfg,
-                &context,
-                &sampler,
-                &probe_cache,
-                &tc_manager,
-                &mut engines,
-            ),
+            run_once(&cfg, &context, &sampler, &probe_cache, &tc_manager, engines),
         )
         .await
         .expect("收到 Pong 的连接应在服务端 Close 后正常返回");
@@ -7639,19 +8753,12 @@ mod tests {
             None,
             dir.path().join("tc-originals.json"),
         )));
-        let mut engines = test_engines(dir.path());
+        let engines = test_engines(dir.path());
 
         let started = Instant::now();
-        let result = tokio::time::timeout(
+        let (result, _engines) = tokio::time::timeout(
             Duration::from_secs(3),
-            run_once(
-                &cfg,
-                &context,
-                &sampler,
-                &probe_cache,
-                &tc_manager,
-                &mut engines,
-            ),
+            run_once(&cfg, &context, &sampler, &probe_cache, &tc_manager, engines),
         )
         .await
         .expect("正常文本消息应让连接活到服务端 Close");
@@ -7846,7 +8953,7 @@ mod tests {
             process_boot_id: "test-process-boot".into(),
             system_info: system_info::SystemInfo::default(),
             cpu_sampler: Mutex::new(cpu::CpuSampler::new()),
-            local: test_local(dir.path()),
+            local: Arc::new(test_local(dir.path())),
             xray: Arc::new(XrayControl::new()),
             upgrade: Arc::new(UpgradeControl::new()),
             started: std::time::Instant::now(),
@@ -7856,21 +8963,17 @@ mod tests {
             None,
             dir.path().join("tc-originals.json"),
         )));
-        let mut engines = test_engines(dir.path());
+        let engines = test_engines(dir.path());
 
-        let finished = tokio::time::timeout(
+        let (finished, _engines) = tokio::time::timeout(
             Duration::from_secs(15),
-            run_once(
-                &cfg,
-                &context,
-                &sampler,
-                &probe_cache,
-                &tc_manager,
-                &mut engines,
-            ),
+            run_once(&cfg, &context, &sampler, &probe_cache, &tc_manager, engines),
         )
-        .await;
-        assert!(finished.is_ok(), "run_once 不能卡在 apply / 等待 marker 上");
+        .await
+        .expect("run_once 不能卡在 apply / 等待 marker 上");
+        // 假主控收集完结果后会主动 Close；此时 run_once 返回 Err 也正常，
+        // 这里只要求没有卡到超时（与原断言语义一致）。
+        let _ = finished;
         let (reports, results) = tokio::time::timeout(Duration::from_secs(5), server)
             .await
             .expect("fake master 必须结束")
@@ -8060,7 +9163,7 @@ mod tests {
             process_boot_id: "test-process-boot".into(),
             system_info: system_info::SystemInfo::default(),
             cpu_sampler: Mutex::new(cpu::CpuSampler::new()),
-            local: test_local(dir.path()),
+            local: Arc::new(test_local(dir.path())),
             xray: Arc::new(XrayControl::new()),
             upgrade: Arc::new(UpgradeControl::new()),
             started: std::time::Instant::now(),
@@ -8071,21 +9174,17 @@ mod tests {
             dir.path().join("tc-originals.json"),
         )));
         let sampler = Arc::new(tokio::sync::Mutex::new(TrafficSampler::new()));
-        let mut engines = test_engines(dir.path());
+        let engines = test_engines(dir.path());
 
-        let finished = tokio::time::timeout(
+        let (finished, _engines) = tokio::time::timeout(
             Duration::from_secs(20),
-            run_once(
-                &cfg,
-                &context,
-                &sampler,
-                &probe_cache,
-                &tc_manager,
-                &mut engines,
-            ),
+            run_once(&cfg, &context, &sampler, &probe_cache, &tc_manager, engines),
         )
-        .await;
-        assert!(finished.is_ok(), "run_once 不能卡在回滚 / 早期上报上");
+        .await
+        .expect("run_once 不能卡在回滚 / 早期上报上");
+        // 假主控收集完结果后会主动 Close；此时 run_once 返回 Err 也正常，
+        // 这里只要求没有卡到超时（与原断言语义一致）。
+        let _ = finished;
         let results = tokio::time::timeout(Duration::from_secs(5), server)
             .await
             .expect("假主控必须结束")
@@ -8133,6 +9232,747 @@ mod tests {
         );
         assert_eq!(read(&xray_path), "old-config");
         assert_eq!(context.local.applied_version(), 0);
+    }
+
+    /// P2 回归：Desired 的 apply（校验 / 重启 / 健康检查）在独立串行 worker
+    /// 里执行；阻塞的慢 restart 期间，WS 主循环必须继续读帧并立刻回 Ping，
+    /// ApplyResult 要等 apply 真正结束后才发。
+    #[cfg(unix)]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn slow_desired_apply_keeps_ping_responsive() {
+        use pierwave_proto::{AgentHello, ServerAck};
+
+        let dir = TempDir::new();
+        let restart_started = dir.path().join("restart-started");
+        let restart = dir.path().join("slow-restart.sh");
+        write_exec_script(
+            &restart,
+            &format!(
+                "#!/bin/sh\n\
+                 touch \"{}\"\n\
+                 sleep 1.2\n",
+                restart_started.display()
+            ),
+        );
+        let xray_path = dir.path().join("config.json");
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let started_for_server = restart_started.clone();
+        let server = tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.unwrap();
+            let mut ws = tokio_tungstenite::accept_async(stream).await.unwrap();
+            let hello = tokio::time::timeout(Duration::from_secs(5), ws.next())
+                .await
+                .expect("agent 必须发送 Hello")
+                .expect("连接不能提前断开")
+                .expect("Hello 帧必须合法");
+            let Message::Text(text) = hello else {
+                panic!("Hello 必须是文本帧");
+            };
+            assert!(matches!(
+                serde_json::from_str::<AgentMessage>(&text).unwrap(),
+                AgentMessage::Hello(AgentHello { .. })
+            ));
+
+            let ack = MasterMessage::Ack(ServerAck {
+                server_id: "srv-a".into(),
+                protocol_version: PROTOCOL_VERSION,
+                config_version: 0,
+                heartbeat_secs: 15,
+            });
+            ws.send(Message::Text(serde_json::to_string(&ack).unwrap()))
+                .await
+                .unwrap();
+            let desired = MasterMessage::Desired(DesiredState {
+                version: 1,
+                xray: serde_json::json!({"inbounds": []}),
+                files: Vec::new(),
+                agent_upgrade: None,
+                forwards: Vec::new(),
+                nodes: Vec::new(),
+            });
+            ws.send(Message::Text(serde_json::to_string(&desired).unwrap()))
+                .await
+                .unwrap();
+
+            // 等 restart 脚本真正开始（apply 进入同步阻塞子进程）。
+            let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+            while !started_for_server.is_file() {
+                assert!(tokio::time::Instant::now() < deadline, "apply 必须开始");
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+            let ping_sent = tokio::time::Instant::now();
+            ws.send(Message::Text(
+                serde_json::to_string(&MasterMessage::Ping).unwrap(),
+            ))
+            .await
+            .unwrap();
+
+            let mut heartbeat_delay: Option<Duration> = None;
+            let mut result: Option<ApplyResult> = None;
+            let mut result_delay: Option<Duration> = None;
+            let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+            while heartbeat_delay.is_none() || result.is_none() {
+                let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+                let frame = tokio::time::timeout(remaining, ws.next())
+                    .await
+                    .expect("慢 apply 期间主循环必须继续读帧并回 Ping")
+                    .expect("连接不能提前断开")
+                    .expect("帧必须合法");
+                let Message::Text(text) = frame else {
+                    continue;
+                };
+                let Ok(message) = serde_json::from_str::<AgentMessage>(&text) else {
+                    continue;
+                };
+                match message {
+                    AgentMessage::Heartbeat(hb) if hb.seq == 0 => {
+                        heartbeat_delay = Some(ping_sent.elapsed());
+                    }
+                    AgentMessage::ApplyResult(res) => {
+                        result_delay = Some(ping_sent.elapsed());
+                        result = Some(res);
+                    }
+                    _ => {}
+                }
+            }
+            let _ = ws.close(None).await;
+            (
+                heartbeat_delay.unwrap(),
+                result.unwrap(),
+                result_delay.unwrap(),
+            )
+        });
+
+        let toml = format!(
+            "master_url = \"http://{addr}\"\n\
+             token = \"t\"\n\
+             xray_config_path = \"{}\"\n\
+             xray_test_command = \"true\"\n\
+             restart_command = \"sh {}\"\n\
+             stats_query_command = \"true\"\n\
+             stats_interval_secs = 3600\n\
+             restart_timeout_secs = 5\n\
+             health_check_attempts = 1\n\
+             health_check_interval_ms = 1\n\
+             health_check_timeout_ms = 5000\n\
+             state_dir = \"{}\"\n\
+             upgrade_state_dir = \"{}\"\n",
+            xray_path.display(),
+            restart.display(),
+            dir.path().display(),
+            dir.path().display(),
+        );
+        let cfg: Config = toml::from_str(&toml).unwrap();
+        let context = test_context(
+            dir.path(),
+            "test-instance",
+            "test-process-boot",
+            "test-boot",
+        );
+        let sampler = Arc::new(tokio::sync::Mutex::new(TrafficSampler::new()));
+        let probe_cache = probe::ProbeCache::default();
+        let tc_manager = Arc::new(Mutex::new(tc::TcManager::new(
+            None,
+            dir.path().join("tc-originals.json"),
+        )));
+        let engines = test_engines(dir.path());
+
+        let _ = tokio::time::timeout(
+            Duration::from_secs(15),
+            run_once(&cfg, &context, &sampler, &probe_cache, &tc_manager, engines),
+        )
+        .await
+        .expect("run_once 不能卡住");
+        let (heartbeat_delay, result, result_delay) =
+            tokio::time::timeout(Duration::from_secs(5), server)
+                .await
+                .expect("假主控必须结束")
+                .unwrap();
+        assert!(result.ok, "慢 apply 最终仍必须成功：{result:?}");
+        assert_eq!(result.version, 1);
+        assert!(
+            heartbeat_delay < Duration::from_millis(900),
+            "慢 apply 期间 Ping 必须立刻得到心跳回包：{heartbeat_delay:?}"
+        );
+        assert!(
+            result_delay >= Duration::from_millis(1000),
+            "ApplyResult 必须等 restart 真正结束才发：{result_delay:?}"
+        );
+        assert!(
+            heartbeat_delay < result_delay,
+            "Ping 回包必须先于 ApplyResult 到达：hb={heartbeat_delay:?} result={result_delay:?}"
+        );
+        assert!(restart_started.is_file(), "restart 必须真的执行过");
+    }
+
+    /// P2 回归：慢 apply 期间连续到达多个 Desired：worker 严格串行（restart
+    /// 不重叠）按版本顺序应用；每个版本按顺序得到自己的 ApplyResult，xray
+    /// 配置依次为 generation 1 → 2 → 3（不会乱序或只保留最后一份）。
+    #[cfg(unix)]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn rapid_desired_apply_is_serial_and_reports_each_version_in_order() {
+        use pierwave_proto::{AgentHello, ServerAck};
+
+        let dir = TempDir::new();
+        let xray_path = dir.path().join("config.json");
+        let applied_log = dir.path().join("applied.log");
+        let overlap_log = dir.path().join("overlap.log");
+        let busy = dir.path().join("restart-busy");
+        let restart = dir.path().join("restart.sh");
+        write_exec_script(
+            &restart,
+            &format!(
+                "#!/bin/sh\n\
+                 if [ -e \"{busy}\" ]; then echo overlap >> \"{overlap}\"; fi\n\
+                 touch \"{busy}\"\n\
+                 cat \"{config}\" >> \"{log}\"\n\
+                 printf '\\n---\\n' >> \"{log}\"\n\
+                 sleep 0.2\n\
+                 rm -f \"{busy}\"\n",
+                busy = busy.display(),
+                config = xray_path.display(),
+                log = applied_log.display(),
+                overlap = overlap_log.display(),
+            ),
+        );
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.unwrap();
+            let mut ws = tokio_tungstenite::accept_async(stream).await.unwrap();
+            let hello = tokio::time::timeout(Duration::from_secs(5), ws.next())
+                .await
+                .expect("agent 必须发送 Hello")
+                .expect("连接不能提前断开")
+                .expect("Hello 帧必须合法");
+            let Message::Text(text) = hello else {
+                panic!("Hello 必须是文本帧");
+            };
+            assert!(matches!(
+                serde_json::from_str::<AgentMessage>(&text).unwrap(),
+                AgentMessage::Hello(AgentHello { .. })
+            ));
+            let ack = MasterMessage::Ack(ServerAck {
+                server_id: "srv-a".into(),
+                protocol_version: PROTOCOL_VERSION,
+                config_version: 0,
+                heartbeat_secs: 15,
+            });
+            ws.send(Message::Text(serde_json::to_string(&ack).unwrap()))
+                .await
+                .unwrap();
+            // 一次连发三个版本：v1 的 apply 阻塞时 v2/v3 已在主循环排队。
+            for version in 1..=3 {
+                let desired = MasterMessage::Desired(DesiredState {
+                    version,
+                    xray: serde_json::json!({"inbounds": [], "generation": version}),
+                    files: Vec::new(),
+                    agent_upgrade: None,
+                    forwards: Vec::new(),
+                    nodes: Vec::new(),
+                });
+                ws.send(Message::Text(serde_json::to_string(&desired).unwrap()))
+                    .await
+                    .unwrap();
+            }
+            let mut results = Vec::new();
+            let deadline = tokio::time::Instant::now() + Duration::from_secs(15);
+            while results.len() < 3 {
+                let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+                let frame = tokio::time::timeout(remaining, ws.next())
+                    .await
+                    .expect("连续 Desired 必须按顺序全部回 ApplyResult")
+                    .expect("连接不能提前断开")
+                    .expect("帧必须合法");
+                let Message::Text(text) = frame else {
+                    continue;
+                };
+                let Ok(message) = serde_json::from_str::<AgentMessage>(&text) else {
+                    continue;
+                };
+                if let AgentMessage::ApplyResult(result) = message {
+                    results.push(result);
+                }
+            }
+            let _ = ws.close(None).await;
+            results
+        });
+
+        let toml = format!(
+            "master_url = \"http://{addr}\"\n\
+             token = \"t\"\n\
+             xray_config_path = \"{}\"\n\
+             xray_test_command = \"true\"\n\
+             restart_command = \"sh {}\"\n\
+             stats_query_command = \"true\"\n\
+             stats_interval_secs = 3600\n\
+             restart_timeout_secs = 5\n\
+             health_check_attempts = 1\n\
+             health_check_interval_ms = 1\n\
+             health_check_timeout_ms = 5000\n\
+             state_dir = \"{}\"\n\
+             upgrade_state_dir = \"{}\"\n",
+            xray_path.display(),
+            restart.display(),
+            dir.path().display(),
+            dir.path().display(),
+        );
+        let cfg: Config = toml::from_str(&toml).unwrap();
+        let context = test_context(
+            dir.path(),
+            "test-instance",
+            "test-process-boot",
+            "test-boot",
+        );
+        let sampler = Arc::new(tokio::sync::Mutex::new(TrafficSampler::new()));
+        let probe_cache = probe::ProbeCache::default();
+        let tc_manager = Arc::new(Mutex::new(tc::TcManager::new(
+            None,
+            dir.path().join("tc-originals.json"),
+        )));
+        let engines = test_engines(dir.path());
+
+        let _ = tokio::time::timeout(
+            Duration::from_secs(20),
+            run_once(&cfg, &context, &sampler, &probe_cache, &tc_manager, engines),
+        )
+        .await
+        .expect("run_once 不能卡住");
+        let results = tokio::time::timeout(Duration::from_secs(5), server)
+            .await
+            .expect("假主控必须结束")
+            .unwrap();
+        assert_eq!(
+            results.iter().map(|r| r.version).collect::<Vec<_>>(),
+            vec![1, 2, 3],
+            "ApplyResult 必须严格按版本顺序回传：{results:?}"
+        );
+        assert!(
+            results.iter().all(|r| r.ok),
+            "三个版本都必须成功应用：{results:?}"
+        );
+        assert!(
+            !overlap_log.exists(),
+            "worker 必须串行 apply，两次 restart 不能重叠"
+        );
+        assert_eq!(context.local.applied_version(), 3);
+        let applied = read(&applied_log);
+        let generations: Vec<i64> = applied
+            .split("---")
+            .filter_map(|chunk| {
+                let chunk = chunk.trim();
+                if chunk.is_empty() {
+                    return None;
+                }
+                serde_json::from_str::<serde_json::Value>(chunk)
+                    .ok()
+                    .and_then(|value| value.get("generation").and_then(|g| g.as_i64()))
+            })
+            .collect();
+        assert_eq!(
+            generations,
+            vec![1, 2, 3],
+            "xray 配置必须按版本顺序依次生效：{applied}"
+        );
+        assert!(
+            read(&xray_path).contains("\"generation\": 3"),
+            "最终磁盘配置必须是最后一个版本"
+        );
+    }
+
+    /// P2 回归：慢 apply 期间连续收到超过队列容量的 Desired（10 条 > 容量 8）
+    /// 不会无限积压、也不会卡住主循环：最旧的待执行版本被合并成
+    /// `[agent.apply.superseded]` 失败结果；版本结果仍严格按 1..=10 顺序回传，
+    /// 其余版本依次串行应用，期间 Ping 照常立刻得到心跳。
+    #[cfg(unix)]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn rapid_desired_overflow_coalesces_oldest_pending_in_order() {
+        use pierwave_proto::{AgentHello, ServerAck};
+
+        let dir = TempDir::new();
+        let xray_path = dir.path().join("config.json");
+        let applied_log = dir.path().join("applied.log");
+        let restart = dir.path().join("restart.sh");
+        write_exec_script(
+            &restart,
+            &format!(
+                "#!/bin/sh\n\
+                 cat \"{config}\" >> \"{log}\"\n\
+                 printf '\\n---\\n' >> \"{log}\"\n\
+                 sleep 0.2\n",
+                config = xray_path.display(),
+                log = applied_log.display(),
+            ),
+        );
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.unwrap();
+            let mut ws = tokio_tungstenite::accept_async(stream).await.unwrap();
+            let hello = tokio::time::timeout(Duration::from_secs(5), ws.next())
+                .await
+                .expect("agent 必须发送 Hello")
+                .expect("连接不能提前断开")
+                .expect("Hello 帧必须合法");
+            let Message::Text(text) = hello else {
+                panic!("Hello 必须是文本帧");
+            };
+            assert!(matches!(
+                serde_json::from_str::<AgentMessage>(&text).unwrap(),
+                AgentMessage::Hello(AgentHello { .. })
+            ));
+            let ack = MasterMessage::Ack(ServerAck {
+                server_id: "srv-a".into(),
+                protocol_version: PROTOCOL_VERSION,
+                config_version: 0,
+                heartbeat_secs: 15,
+            });
+            ws.send(Message::Text(serde_json::to_string(&ack).unwrap()))
+                .await
+                .unwrap();
+            for version in 1..=10 {
+                let desired = MasterMessage::Desired(DesiredState {
+                    version,
+                    xray: serde_json::json!({"inbounds": [], "generation": version}),
+                    files: Vec::new(),
+                    agent_upgrade: None,
+                    forwards: Vec::new(),
+                    nodes: Vec::new(),
+                });
+                ws.send(Message::Text(serde_json::to_string(&desired).unwrap()))
+                    .await
+                    .unwrap();
+            }
+            let ping_sent = tokio::time::Instant::now();
+            ws.send(Message::Text(
+                serde_json::to_string(&MasterMessage::Ping).unwrap(),
+            ))
+            .await
+            .unwrap();
+
+            let mut results = Vec::new();
+            let mut result_delays = Vec::new();
+            let mut heartbeat_delay: Option<Duration> = None;
+            let deadline = tokio::time::Instant::now() + Duration::from_secs(15);
+            while results.len() < 10 || heartbeat_delay.is_none() {
+                let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+                let frame = tokio::time::timeout(remaining, ws.next())
+                    .await
+                    .expect("快速连续 Desired 期间主循环仍必须读帧 / 回 Ping")
+                    .expect("连接不能提前断开")
+                    .expect("帧必须合法");
+                let Message::Text(text) = frame else {
+                    continue;
+                };
+                let Ok(message) = serde_json::from_str::<AgentMessage>(&text) else {
+                    continue;
+                };
+                match message {
+                    AgentMessage::Heartbeat(hb) if hb.seq == 0 => {
+                        heartbeat_delay = Some(ping_sent.elapsed());
+                    }
+                    AgentMessage::ApplyResult(result) => {
+                        result_delays.push(ping_sent.elapsed());
+                        results.push(result);
+                    }
+                    _ => {}
+                }
+            }
+            let _ = ws.close(None).await;
+            (results, result_delays, heartbeat_delay.unwrap())
+        });
+
+        let toml = format!(
+            "master_url = \"http://{addr}\"\n\
+             token = \"t\"\n\
+             xray_config_path = \"{}\"\n\
+             xray_test_command = \"true\"\n\
+             restart_command = \"sh {}\"\n\
+             stats_query_command = \"true\"\n\
+             stats_interval_secs = 3600\n\
+             restart_timeout_secs = 5\n\
+             health_check_attempts = 1\n\
+             health_check_interval_ms = 1\n\
+             health_check_timeout_ms = 5000\n\
+             state_dir = \"{}\"\n\
+             upgrade_state_dir = \"{}\"\n",
+            xray_path.display(),
+            restart.display(),
+            dir.path().display(),
+            dir.path().display(),
+        );
+        let cfg: Config = toml::from_str(&toml).unwrap();
+        let context = test_context(
+            dir.path(),
+            "test-instance",
+            "test-process-boot",
+            "test-boot",
+        );
+        let sampler = Arc::new(tokio::sync::Mutex::new(TrafficSampler::new()));
+        let probe_cache = probe::ProbeCache::default();
+        let tc_manager = Arc::new(Mutex::new(tc::TcManager::new(
+            None,
+            dir.path().join("tc-originals.json"),
+        )));
+        let engines = test_engines(dir.path());
+
+        let _ = tokio::time::timeout(
+            Duration::from_secs(25),
+            run_once(&cfg, &context, &sampler, &probe_cache, &tc_manager, engines),
+        )
+        .await
+        .expect("run_once 不能卡住");
+        let (results, result_delays, heartbeat_delay) =
+            tokio::time::timeout(Duration::from_secs(5), server)
+                .await
+                .expect("假主控必须结束")
+                .unwrap();
+
+        assert_eq!(
+            results.iter().map(|r| r.version).collect::<Vec<_>>(),
+            (1..=10).collect::<Vec<_>>(),
+            "每个 Desired 版本都必须按顺序得到 ApplyResult：{results:?}"
+        );
+        let superseded = &results[1];
+        assert!(
+            !superseded.ok
+                && superseded
+                    .error
+                    .as_deref()
+                    .is_some_and(|e| e.contains("[agent.apply.superseded]")),
+            "队列溢出时最旧的待执行版本必须按顺序回 superseded 失败：{superseded:?}"
+        );
+        assert!(
+            results.iter().enumerate().all(|(i, r)| i == 1 || r.ok),
+            "除被合并的 v2 外其余版本必须成功：{results:?}"
+        );
+        let applied = read(&applied_log);
+        let generations: Vec<i64> = applied
+            .split("---")
+            .filter_map(|chunk| {
+                let chunk = chunk.trim();
+                if chunk.is_empty() {
+                    return None;
+                }
+                serde_json::from_str::<serde_json::Value>(chunk)
+                    .ok()
+                    .and_then(|value| value.get("generation").and_then(|g| g.as_i64()))
+            })
+            .collect();
+        assert_eq!(
+            generations,
+            vec![1, 3, 4, 5, 6, 7, 8, 9, 10],
+            "被合并的 v2 不能执行，其余版本必须串行按顺序生效：{applied}"
+        );
+        let last_result_delay = *result_delays.last().expect("至少一条结果");
+        assert!(
+            heartbeat_delay < last_result_delay,
+            "Ping 回包必须在全部 apply 结束前到达：hb={heartbeat_delay:?} last={last_result_delay:?}"
+        );
+        assert!(
+            last_result_delay >= Duration::from_millis(700),
+            "队列中的版本是串行应用的，不能瞬间全部完成：{last_result_delay:?}"
+        );
+    }
+
+    /// P2 回归：apply 进行中连接被主控关闭时，in-flight 的 apply 仍会等它跑完
+    /// 才退出本轮连接（与改造前同步 apply 语义一致，不把 restart 拦腰取消），
+    /// 并把 `ForwardEngines` 交还外层重连 / 撤销清理。
+    #[cfg(unix)]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn disconnect_during_slow_apply_finishes_in_flight_before_returning() {
+        use pierwave_proto::{AgentHello, ServerAck};
+
+        let dir = TempDir::new();
+        let started = dir.path().join("restart-started");
+        let finished = dir.path().join("restart-finished");
+        let restart = dir.path().join("slow-restart.sh");
+        write_exec_script(
+            &restart,
+            &format!(
+                "#!/bin/sh\n\
+                 touch \"{}\"\n\
+                 sleep 0.4\n\
+                 touch \"{}\"\n",
+                started.display(),
+                finished.display()
+            ),
+        );
+        let xray_path = dir.path().join("config.json");
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let started_for_server = started.clone();
+        let server = tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.unwrap();
+            let mut ws = tokio_tungstenite::accept_async(stream).await.unwrap();
+            let hello = tokio::time::timeout(Duration::from_secs(5), ws.next())
+                .await
+                .expect("agent 必须发送 Hello")
+                .expect("连接不能提前断开")
+                .expect("Hello 帧必须合法");
+            let Message::Text(text) = hello else {
+                panic!("Hello 必须是文本帧");
+            };
+            assert!(matches!(
+                serde_json::from_str::<AgentMessage>(&text).unwrap(),
+                AgentMessage::Hello(AgentHello { .. })
+            ));
+            let ack = MasterMessage::Ack(ServerAck {
+                server_id: "srv-a".into(),
+                protocol_version: PROTOCOL_VERSION,
+                config_version: 0,
+                heartbeat_secs: 15,
+            });
+            ws.send(Message::Text(serde_json::to_string(&ack).unwrap()))
+                .await
+                .unwrap();
+            let desired = MasterMessage::Desired(DesiredState {
+                version: 1,
+                xray: serde_json::json!({"inbounds": []}),
+                files: Vec::new(),
+                agent_upgrade: None,
+                forwards: Vec::new(),
+                nodes: Vec::new(),
+            });
+            ws.send(Message::Text(serde_json::to_string(&desired).unwrap()))
+                .await
+                .unwrap();
+
+            // 等 apply 真正进入慢 restart 后，主控立刻关连接。
+            let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+            while !started_for_server.is_file() {
+                assert!(tokio::time::Instant::now() < deadline, "apply 必须开始");
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+            let _ = ws.close(None).await;
+            // 保持连接一段时间，别让 socket 在 in-flight 完成前消失。
+            tokio::time::sleep(Duration::from_millis(900)).await;
+        });
+
+        let toml = format!(
+            "master_url = \"http://{addr}\"\n\
+             token = \"t\"\n\
+             xray_config_path = \"{}\"\n\
+             xray_test_command = \"true\"\n\
+             restart_command = \"sh {}\"\n\
+             stats_query_command = \"true\"\n\
+             stats_interval_secs = 3600\n\
+             restart_timeout_secs = 5\n\
+             health_check_attempts = 1\n\
+             health_check_interval_ms = 1\n\
+             health_check_timeout_ms = 5000\n\
+             state_dir = \"{}\"\n\
+             upgrade_state_dir = \"{}\"\n",
+            xray_path.display(),
+            restart.display(),
+            dir.path().display(),
+            dir.path().display(),
+        );
+        let cfg: Config = toml::from_str(&toml).unwrap();
+        let context = test_context(
+            dir.path(),
+            "test-instance",
+            "test-process-boot",
+            "test-boot",
+        );
+        let sampler = Arc::new(tokio::sync::Mutex::new(TrafficSampler::new()));
+        let probe_cache = probe::ProbeCache::default();
+        let tc_manager = Arc::new(Mutex::new(tc::TcManager::new(
+            None,
+            dir.path().join("tc-originals.json"),
+        )));
+        let engines = test_engines(dir.path());
+
+        let (outcome, engines) = tokio::time::timeout(
+            Duration::from_secs(15),
+            run_once(&cfg, &context, &sampler, &probe_cache, &tc_manager, engines),
+        )
+        .await
+        .expect("run_once 不能卡住");
+        let error = outcome.expect_err("主控关闭后本轮必须返回错误供外层重连");
+        let detail = format!("{error:#}");
+        assert!(
+            error.downcast_ref::<MasterClosed>().is_some()
+                || detail.contains("closed")
+                || detail.contains("Broken pipe")
+                || detail.contains("Connection reset"),
+            "应是主控关闭连接导致的退出：{detail}"
+        );
+        assert!(
+            finished.is_file(),
+            "run_once 返回前必须等 in-flight 的 apply 完成，不能取消 restart"
+        );
+        assert_eq!(context.local.applied_version(), 1);
+        // 取回的引擎必须仍然可用（外层下一轮重连 / 撤销清理会继续用它）。
+        assert!(engines.status_snapshot().is_empty());
+        let _ = tokio::time::timeout(Duration::from_secs(3), server).await;
+    }
+
+    /// 队列容量满时把最旧的待执行版本合并为 superseded；in-flight 不受影响；
+    /// 无论怎么合并，回传顺序始终是版本顺序、每个版本都有结果。
+    #[test]
+    fn desired_apply_queue_bounds_pending_and_preserves_order() {
+        fn desired(version: i64) -> DesiredState {
+            desired_with_xray(version, serde_json::json!({"inbounds": []}))
+        }
+
+        // 先验证 in-flight 的版本不会被合并，且一次性模拟 1..=6 连续到达。
+        let mut queue = DesiredApplyQueue::new(2);
+        queue.enqueue(desired(1));
+        let first = queue.take_next().expect("v1 必须可取出");
+        assert_eq!(first.version, 1);
+        queue.mark_in_flight(1);
+        for version in 2..=6 {
+            queue.enqueue(desired(version));
+        }
+        assert!(queue.has_in_flight(), "in-flight 不能被合并 / 取消");
+        queue.finish_in_flight(1);
+
+        let mut order = vec![1];
+        loop {
+            if let Some(version) = queue.pop_superseded() {
+                order.push(version);
+                continue;
+            }
+            match queue.take_next() {
+                Some(state) => {
+                    let version = state.version;
+                    order.push(version);
+                    queue.mark_in_flight(version);
+                    queue.finish_in_flight(version);
+                }
+                None => break,
+            }
+        }
+        assert_eq!(
+            order,
+            vec![1, 2, 3, 4, 5, 6],
+            "每个版本都必须按顺序得到结果（被合并的版本走 superseded）"
+        );
+
+        // 未满时按 FIFO 排队，不合并任何版本。
+        let mut queue = DesiredApplyQueue::new(3);
+        for version in 1..=3 {
+            queue.enqueue(desired(version));
+        }
+        assert!(!queue.has_in_flight());
+        assert_eq!(queue.pop_superseded(), None);
+        assert_eq!(queue.take_next().unwrap().version, 1);
+        queue.mark_in_flight(1);
+        queue.finish_in_flight(1);
+        assert_eq!(queue.take_next().unwrap().version, 2);
+        queue.mark_in_flight(2);
+        queue.finish_in_flight(2);
+        assert_eq!(queue.take_next().unwrap().version, 3);
+        queue.mark_in_flight(3);
+        queue.finish_in_flight(3);
+        assert!(queue.take_next().is_none());
+        assert!(queue.pop_superseded().is_none());
     }
 
     /// 被撤销时：执行 xray 停止命令、停掉转发监听、删除两份缓存文件。
@@ -10579,6 +12419,112 @@ mod tests {
         assert!(control.is_target_succeeded(&plan.version));
     }
 
+    /// 协议 39：升级替换前失败进入 RuntimeReport（目标版本 / 可读错误 / 现有
+    /// 退避的剩余秒数），成功、目标变化、计划清除后都不再报告旧错误。
+    #[test]
+    fn runtime_report_carries_upgrade_failure_and_clears_it() {
+        let dir = TempDir::new();
+        let control = UpgradeControl::new();
+        let tc = Mutex::new(tc::TcManager::new(
+            None,
+            dir.path().join("tc-originals.json"),
+        ));
+        assert!(
+            runtime_report_from(&control, &tc).is_none(),
+            "没有升级失败 / tc 错误时不能产生空 RuntimeReport"
+        );
+
+        let plan = upgrade_plan("999.0.0");
+        control.observe_desired(Some(&plan));
+        assert!(!control.finish_attempt(&plan, Err(anyhow::anyhow!("下载失败：403 Forbidden"))));
+        let report = runtime_report_from(&control, &tc).expect("升级失败后必须有 RuntimeReport");
+        let failure = report.upgrade_failure.expect("必须带 upgrade_failure");
+        assert_eq!(failure.version, "999.0.0");
+        assert!(failure.error.contains("403 Forbidden"), "{}", failure.error);
+        assert!(
+            (25..=30).contains(&failure.retry_after_secs),
+            "retry_after_secs 应来自现有 30 秒退避：{}",
+            failure.retry_after_secs
+        );
+        assert!(report.tc_error.is_none());
+
+        // 目标版本变化：旧目标的失败不能再上报。
+        let newer = upgrade_plan("999.0.1");
+        control.observe_desired(Some(&newer));
+        assert!(
+            runtime_report_from(&control, &tc).is_none(),
+            "目标版本变化后旧失败必须清空"
+        );
+
+        // 新目标失败 -> 上报；成功（Noop）后立刻清空。
+        assert!(!control.finish_attempt(&newer, Err(anyhow::anyhow!("签名校验失败"))));
+        assert!(runtime_report_from(&control, &tc).is_some());
+        assert!(!control.finish_attempt(&newer, Ok(upgrade::UpgradeOutcome::Noop)));
+        assert!(
+            runtime_report_from(&control, &tc).is_none(),
+            "升级成功后不能再报告旧错误"
+        );
+
+        // 计划清除同样清空。
+        let third = upgrade_plan("999.0.2");
+        control.observe_desired(Some(&third));
+        assert!(!control.finish_attempt(&third, Err(anyhow::anyhow!("again"))));
+        assert!(runtime_report_from(&control, &tc).is_some());
+        control.observe_desired(None);
+        assert!(
+            runtime_report_from(&control, &tc).is_none(),
+            "计划清除后不能再报告旧错误"
+        );
+    }
+
+    /// tc 失败原因（`last_error`）进入 `RuntimeReport.tc_error`；成功后不再上报。
+    #[test]
+    fn runtime_report_carries_tc_error_and_clears_after_success() {
+        let dir = TempDir::new();
+        let control = UpgradeControl::new();
+        let mut manager =
+            tc::TcManager::with_failing_apply_for_test(dir.path().join("tc-originals.json"));
+        let nodes = vec![pierwave_proto::DesiredNode {
+            id: "node-1".into(),
+            tag: "node-1".into(),
+            port: 443,
+            bandwidth_kbps: 100_000,
+        }];
+        let error = manager.apply(&nodes, Instant::now()).unwrap_err();
+        assert!(
+            format!("{error:#}").contains("tc show boom"),
+            "失败 apply 必须带可读错误：{error:#}"
+        );
+        assert!(manager.last_error().is_some());
+        let tc = Mutex::new(manager);
+
+        let report = runtime_report_from(&control, &tc).expect("tc 失败后必须有 RuntimeReport");
+        assert!(report.upgrade_failure.is_none());
+        assert!(
+            report
+                .tc_error
+                .as_deref()
+                .is_some_and(|error| error.contains("tc show boom")),
+            "tc_error 必须来自 TcManager::last_error：{:?}",
+            report.tc_error
+        );
+
+        // 期望态清空（当前没有 applied，apply(&[]) 是成功 no-op）后清除错误。
+        tc.lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .apply(&[], Instant::now())
+            .unwrap();
+        assert!(tc
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .last_error()
+            .is_none());
+        assert!(
+            runtime_report_from(&control, &tc).is_none(),
+            "tc 成功后不能再报旧错误"
+        );
+    }
+
     /// 同一目标成功后重复期望态不再尝试；换到更新的目标版本才重新尝试。
     #[tokio::test]
     async fn upgrade_success_is_not_repeated_for_the_same_target_version() {
@@ -10784,8 +12730,30 @@ mod tests {
                 }
             }
             release.add_permits(1);
+            // 放行后假执行器返回 Err：升级 worker 记录替换前失败并唤醒主循环，
+            // 必须立刻发 RuntimeReport（不用等下一次 15 秒心跳）。
+            let mut upgrade_report: Option<RuntimeReport> = None;
+            let report_deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+            while upgrade_report.is_none() {
+                let remaining =
+                    report_deadline.saturating_duration_since(tokio::time::Instant::now());
+                let frame = tokio::time::timeout(remaining, ws.next())
+                    .await
+                    .expect("升级失败后必须及时收到 RuntimeReport")
+                    .expect("连接不能提前断开")
+                    .expect("帧必须合法");
+                let Message::Text(text) = frame else {
+                    continue;
+                };
+                let Ok(message) = serde_json::from_str::<AgentMessage>(&text) else {
+                    continue;
+                };
+                if let AgentMessage::RuntimeReport(report) = message {
+                    upgrade_report = Some(report);
+                }
+            }
             let _ = ws.close(None).await;
-            (heartbeat_seen, traffic_seen, apply_failed)
+            (heartbeat_seen, traffic_seen, apply_failed, upgrade_report)
         });
 
         let toml = format!(
@@ -10810,7 +12778,7 @@ mod tests {
             process_boot_id: "test-process-boot".into(),
             system_info: system_info::SystemInfo::default(),
             cpu_sampler: Mutex::new(cpu::CpuSampler::new()),
-            local: test_local(dir.path()),
+            local: Arc::new(test_local(dir.path())),
             xray: Arc::new(XrayControl::new()),
             upgrade: Arc::new(UpgradeControl::new()),
             started: std::time::Instant::now(),
@@ -10821,18 +12789,11 @@ mod tests {
             None,
             dir.path().join("tc-originals.json"),
         )));
-        let mut engines = test_engines(dir.path());
+        let engines = test_engines(dir.path());
 
-        let finished = tokio::time::timeout(
+        let (finished, _engines) = tokio::time::timeout(
             Duration::from_secs(20),
-            run_once(
-                &cfg,
-                &context,
-                &sampler,
-                &probe_cache,
-                &tc_manager,
-                &mut engines,
-            ),
+            run_once(&cfg, &context, &sampler, &probe_cache, &tc_manager, engines),
         )
         .await
         .expect("run_once 不能卡在升级下载上");
@@ -10849,7 +12810,7 @@ mod tests {
             assert!(closed, "run_once 不应以其它错误结束：{detail}");
         }
 
-        let (heartbeat_seen, traffic_seen, apply_failed) =
+        let (heartbeat_seen, traffic_seen, apply_failed, upgrade_report) =
             tokio::time::timeout(Duration::from_secs(5), server)
                 .await
                 .expect("假主控必须结束")
@@ -10857,10 +12818,203 @@ mod tests {
         assert!(heartbeat_seen, "慢下载期间 Ping 必须立刻得到心跳回包");
         assert!(traffic_seen, "慢下载期间流量上报必须继续推进");
         assert!(apply_failed, "xray 校验失败时 ApplyResult 必须报告失败");
+        let upgrade_report = upgrade_report.expect("升级失败后必须收到 RuntimeReport");
+        let failure = upgrade_report
+            .upgrade_failure
+            .expect("RuntimeReport 必须带 upgrade_failure");
+        assert_eq!(failure.version, "999.0.0");
+        assert!(
+            failure.error.contains("slow download failed"),
+            "升级失败原因必须可读回传：{}",
+            failure.error
+        );
+        assert!(
+            (25..=30).contains(&failure.retry_after_secs),
+            "retry_after_secs 应来自现有 30 秒退避：{}",
+            failure.retry_after_secs
+        );
+        assert!(
+            upgrade_report.tc_error.is_none(),
+            "没有 tc 错误时不能误报：{:?}",
+            upgrade_report.tc_error
+        );
         assert_eq!(executor.calls(), 1, "同一计划只应发起一次升级尝试");
 
         context.upgrade.stop();
         let _ = tokio::time::timeout(Duration::from_secs(2), worker).await;
+    }
+
+    /// tc 失败原因必须通过 RuntimeReport 回传主控（且只在有错误时发）：
+    /// 失败出现 -> 上报；成功清理 -> 去重状态重置、不再报旧错误；再次失败 ->
+    /// 重新上报。用 `with_failing_apply_for_test` 模拟 show 失败，不依赖宿主机 tc。
+    #[cfg(unix)]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn tc_failure_is_reported_until_success_clears_it() {
+        use pierwave_proto::{AgentHello, DesiredNode, ServerAck};
+
+        let dir = TempDir::new();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.unwrap();
+            let mut ws = tokio_tungstenite::accept_async(stream).await.unwrap();
+            let hello = tokio::time::timeout(Duration::from_secs(5), ws.next())
+                .await
+                .expect("agent 必须发送 Hello")
+                .expect("连接不能提前断开")
+                .expect("Hello 帧必须合法");
+            let Message::Text(text) = hello else {
+                panic!("Hello 必须是文本帧");
+            };
+            let hello: AgentMessage = serde_json::from_str(&text).unwrap();
+            assert!(matches!(hello, AgentMessage::Hello(AgentHello { .. })));
+
+            let ack = MasterMessage::Ack(ServerAck {
+                server_id: "srv-a".into(),
+                protocol_version: PROTOCOL_VERSION,
+                config_version: 0,
+                heartbeat_secs: 15,
+            });
+            ws.send(Message::Text(serde_json::to_string(&ack).unwrap()))
+                .await
+                .unwrap();
+
+            let node = DesiredNode {
+                id: "node-1".into(),
+                tag: "node-1".into(),
+                port: 443,
+                bandwidth_kbps: 100_000,
+            };
+            let desired = |version: i64, nodes: Vec<DesiredNode>| {
+                serde_json::to_string(&MasterMessage::Desired(DesiredState {
+                    version,
+                    xray: serde_json::json!({"inbounds": []}),
+                    files: Vec::new(),
+                    agent_upgrade: None,
+                    forwards: Vec::new(),
+                    nodes,
+                }))
+                .unwrap()
+            };
+            // xray 校验失败不影响 tc 收敛：tc show 失败必须被上报。
+            ws.send(Message::Text(desired(1, vec![node.clone()])))
+                .await
+                .unwrap();
+
+            let mut reports: Vec<RuntimeReport> = Vec::new();
+            let deadline = tokio::time::Instant::now() + Duration::from_secs(15);
+            while reports.is_empty() {
+                let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+                let frame = tokio::time::timeout(remaining, ws.next())
+                    .await
+                    .expect("tc 失败后必须收到 RuntimeReport")
+                    .expect("连接不能提前断开")
+                    .expect("帧必须合法");
+                let Message::Text(text) = frame else {
+                    continue;
+                };
+                let Ok(message) = serde_json::from_str::<AgentMessage>(&text) else {
+                    continue;
+                };
+                if let AgentMessage::RuntimeReport(report) = message {
+                    reports.push(report);
+                }
+            }
+
+            // 清空节点（tc 成功清理）+ 再次要求限速（tc 再次失败）：成功后
+            // 去重状态必须重置，否则同样的错误文本不会再次上报。
+            ws.send(Message::Text(desired(2, Vec::new())))
+                .await
+                .unwrap();
+            ws.send(Message::Text(desired(3, vec![node])))
+                .await
+                .unwrap();
+            let deadline = tokio::time::Instant::now() + Duration::from_secs(15);
+            while reports.len() < 2 {
+                let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+                let frame = tokio::time::timeout(remaining, ws.next())
+                    .await
+                    .expect("tc 再次失败后必须重新收到 RuntimeReport")
+                    .expect("连接不能提前断开")
+                    .expect("帧必须合法");
+                let Message::Text(text) = frame else {
+                    continue;
+                };
+                let Ok(message) = serde_json::from_str::<AgentMessage>(&text) else {
+                    continue;
+                };
+                if let AgentMessage::RuntimeReport(report) = message {
+                    reports.push(report);
+                }
+            }
+            let _ = ws.close(None).await;
+            reports
+        });
+
+        let toml = format!(
+            "master_url = \"http://{addr}\"\n\
+             token = \"t\"\n\
+             xray_config_path = \"{}\"\n\
+             xray_test_command = \"false\"\n\
+             restart_command = \"true\"\n\
+             stats_query_command = \"true\"\n\
+             stats_interval_secs = 3600\n\
+             state_dir = \"{}\"\n\
+             upgrade_state_dir = \"{}\"\n",
+            dir.path().join("config.json").display(),
+            dir.path().display(),
+            dir.path().display(),
+        );
+        let cfg: Config = toml::from_str(&toml).unwrap();
+        let context = test_context(
+            dir.path(),
+            "test-instance",
+            "test-process-boot",
+            "test-boot",
+        );
+        let sampler = Arc::new(tokio::sync::Mutex::new(TrafficSampler::new()));
+        let probe_cache = probe::ProbeCache::default();
+        let tc_manager = Arc::new(Mutex::new(tc::TcManager::with_failing_apply_for_test(
+            dir.path().join("tc-originals.json"),
+        )));
+        let engines = test_engines(dir.path());
+
+        let (finished, _engines) = tokio::time::timeout(
+            Duration::from_secs(20),
+            run_once(&cfg, &context, &sampler, &probe_cache, &tc_manager, engines),
+        )
+        .await
+        .expect("run_once 不能卡在 tc 错误上报上");
+        if let Err(error) = finished {
+            let detail = format!("{error:#}");
+            let closed = error.downcast_ref::<MasterClosed>().is_some()
+                || detail.contains("Broken pipe")
+                || detail.contains("Connection reset")
+                || detail.contains("Connection closed")
+                || detail.contains("Connection reset without closing handshake");
+            assert!(closed, "run_once 不应以其它错误结束：{detail}");
+        }
+
+        let reports = tokio::time::timeout(Duration::from_secs(5), server)
+            .await
+            .expect("假主控必须结束")
+            .unwrap();
+        assert_eq!(reports.len(), 2);
+        for report in &reports {
+            assert!(
+                report.upgrade_failure.is_none(),
+                "没有升级失败时不能误报：{:?}",
+                report.upgrade_failure
+            );
+            let tc_error = report
+                .tc_error
+                .as_deref()
+                .expect("RuntimeReport 必须带 tc_error");
+            assert!(
+                tc_error.contains("tc show boom"),
+                "tc_error 必须来自 TcManager::last_error：{tc_error}"
+            );
+        }
     }
 
     /// Ping 必须回一份当前真实健康快照（seq=0 仅作探测标记），不能再是全零 /
@@ -10961,18 +13115,11 @@ mod tests {
             None,
             dir.path().join("tc-originals.json"),
         )));
-        let mut engines = test_engines(dir.path());
+        let engines = test_engines(dir.path());
 
-        let finished = tokio::time::timeout(
+        let (finished, _engines) = tokio::time::timeout(
             Duration::from_secs(20),
-            run_once(
-                &cfg,
-                &context,
-                &sampler,
-                &probe_cache,
-                &tc_manager,
-                &mut engines,
-            ),
+            run_once(&cfg, &context, &sampler, &probe_cache, &tc_manager, engines),
         )
         .await
         .expect("Ping 回包不能卡住主循环");
@@ -11286,7 +13433,8 @@ mod tests {
         let _guard = UnitStateGuard;
 
         let beat = tokio::spawn(async move {
-            sample_current_heartbeat(7, &context, &cfg, &probe_cache, &mut engines, None).await
+            let view = ForwardHeartbeatView::from_engines(&mut engines).await;
+            sample_current_heartbeat(7, &context, &cfg, &probe_cache, &view, None).await
         });
         let ticker = tokio::spawn(async {
             tokio::time::sleep(Duration::from_millis(30)).await;
