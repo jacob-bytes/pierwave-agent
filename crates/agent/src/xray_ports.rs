@@ -485,27 +485,44 @@ mod tests {
 
     #[test]
     fn udp_is_checked_only_when_the_inbound_supports_it() {
-        let occupied = UdpSocket::bind(("127.0.0.1", 0)).unwrap();
-        let port = occupied.local_addr().unwrap().port();
+        // 这是进程内并行测试：仅用 UDP 绑定取得端口后，TCP 可能恰好被另一个
+        // 测试占用，导致「只支持 TCP 的入站不应探测 UDP」这一前提不成立。
+        // 每次换一个 UDP 端口重试，直到 TCP 也确实空闲；UDP 仍由本测试占用。
+        for _ in 0..50 {
+            let Ok(occupied) = UdpSocket::bind(("127.0.0.1", 0)) else {
+                continue;
+            };
+            let port = occupied.local_addr().unwrap().port();
+            let Ok(tcp_probe) = TcpListener::bind(("127.0.0.1", port)) else {
+                continue;
+            };
+            drop(tcp_probe);
 
-        let tcp_only = json!({
-            "inbounds": [{
-                "listen": "127.0.0.1", "port": port,
-                "settings": { "network": "tcp" }
-            }]
-        });
-        preflight(&tcp_only, None).expect("只支持 TCP 的入站不应去探测 UDP 端口");
+            let tcp_only = json!({
+                "inbounds": [{
+                    "listen": "127.0.0.1", "port": port,
+                    "settings": { "network": "tcp" }
+                }]
+            });
+            if preflight(&tcp_only, None).is_err() {
+                // 释放 TCP 后又被并行测试抢占；换一个端口重来。
+                continue;
+            }
 
-        let with_udp = json!({
-            "inbounds": [{
-                "listen": "127.0.0.1", "port": port,
-                "settings": { "network": "tcp,udp" }
-            }]
-        });
-        let error = preflight(&with_udp, None).expect_err("声明 udp 后必须检测 UDP 占用");
-        assert!(error.contains(&port.to_string()), "{error}");
-        assert!(error.contains("address in use"), "{error}");
-        assert!(error.contains("udp"), "{error}");
+            let with_udp = json!({
+                "inbounds": [{
+                    "listen": "127.0.0.1", "port": port,
+                    "settings": { "network": "tcp,udp" }
+                }]
+            });
+            let error = preflight(&with_udp, None).expect_err("声明 udp 后必须检测 UDP 占用");
+            assert!(error.contains(&port.to_string()), "{error}");
+            assert!(error.contains("address in use"), "{error}");
+            assert!(error.contains("udp"), "{error}");
+            drop(occupied);
+            return;
+        }
+        panic!("未能找到 TCP/UDP 同时空闲的测试端口");
     }
 
     #[test]

@@ -136,6 +136,32 @@ pub struct Config {
     /// Ping 间隔的 2 倍，避免 Ping 还没发出去就误判。
     #[serde(default = "default_ws_idle_timeout_ms")]
     pub ws_idle_timeout_ms: u64,
+    /// WebSocket 建连（TCP + TLS + HTTP upgrade）超时（毫秒）；默认 12000，0 按默认处理。
+    ///
+    /// 对端吸收连接后不完成握手（半开 / 黑洞链路）时，`connect_async` 会永远等下去；
+    /// 这个预算同时用于建连后的 Hello 发送，超时直接返回错误走外层重连退避。
+    #[serde(default = "default_ws_connect_timeout_ms")]
+    pub ws_connect_timeout_ms: u64,
+    /// native TCP 转发全局限额（所有规则合计的活跃连接数）；默认 8192，0 按默认处理。
+    ///
+    /// 与 unit 的 `LimitNOFILE` 配套：子进程 fd 上限 65535，留出监听 / 隧道 / UDP
+    /// 与进程自身的余量后给 native TCP 8192。
+    #[serde(default = "default_forward_tcp_max_connections")]
+    pub forward_tcp_max_connections: usize,
+    /// native TCP 转发单条规则的活跃连接上限；默认 2048，0 按默认处理。
+    #[serde(default = "default_forward_tcp_max_connections_per_rule")]
+    pub forward_tcp_max_connections_per_rule: usize,
+    /// native TCP 转发连接空闲超时（秒）；默认 600，0 按默认处理（不是关闭）。
+    ///
+    /// 两个方向在这么长时间内都没有转发出任何字节即关闭连接，避免半开连接长期
+    /// 占用 fd / 连接名额。
+    #[serde(default = "default_forward_tcp_idle_timeout_secs")]
+    pub forward_tcp_idle_timeout_secs: u64,
+    /// native TCP 转发连接最长存活时间（秒）；默认 0 = 不限制。
+    ///
+    /// 非 0 时即使连接一直有流量，超过该时长也会被关闭（生命周期硬上限）。
+    #[serde(default = "default_forward_tcp_max_lifetime_secs")]
+    pub forward_tcp_max_lifetime_secs: u64,
     /// 端口转发的监听地址；默认监听所有网卡。
     /// 只对内网开放转发时改成内网 IP（例如 `192.168.1.10` 或 `10.0.0.5`）。
     #[serde(default = "default_forward_bind")]
@@ -183,6 +209,13 @@ pub struct Config {
     /// 看门狗延迟（秒）；0 = 显式关闭（容器/测试）
     #[serde(default = "default_upgrade_watchdog_secs")]
     pub upgrade_watchdog_secs: u64,
+    /// 升级确认前的稳定运行窗口（秒）；0 = 使用默认值。
+    ///
+    /// 新版本连上主控并收到 Ack 后还要稳定运行这么久才写 `upgrade-ok`
+    /// 并停掉看门狗；窗口必须小于看门狗延迟（默认 120s / 60s），否则会被
+    /// 自动收窄并告警，避免看门狗提前回滚。
+    #[serde(default = "default_upgrade_confirm_stable_secs")]
+    pub upgrade_confirm_stable_secs: u64,
     /// systemd-run 程序名；空 = 关闭看门狗
     #[serde(default = "default_upgrade_systemd_run")]
     pub upgrade_systemd_run: String,
@@ -257,11 +290,30 @@ fn default_traffic_ack_timeout_ms() -> u64 {
 }
 pub const DEFAULT_WS_PING_INTERVAL_MS: u64 = 30_000;
 pub const DEFAULT_WS_IDLE_TIMEOUT_MS: u64 = 90_000;
+pub const DEFAULT_WS_CONNECT_TIMEOUT_MS: u64 = 12_000;
+pub const DEFAULT_FORWARD_TCP_MAX_CONNECTIONS: usize = 8192;
+pub const DEFAULT_FORWARD_TCP_MAX_CONNECTIONS_PER_RULE: usize = 2048;
+pub const DEFAULT_FORWARD_TCP_IDLE_TIMEOUT_SECS: u64 = 600;
 fn default_ws_ping_interval_ms() -> u64 {
     DEFAULT_WS_PING_INTERVAL_MS
 }
 fn default_ws_idle_timeout_ms() -> u64 {
     DEFAULT_WS_IDLE_TIMEOUT_MS
+}
+fn default_ws_connect_timeout_ms() -> u64 {
+    DEFAULT_WS_CONNECT_TIMEOUT_MS
+}
+fn default_forward_tcp_max_connections() -> usize {
+    DEFAULT_FORWARD_TCP_MAX_CONNECTIONS
+}
+fn default_forward_tcp_max_connections_per_rule() -> usize {
+    DEFAULT_FORWARD_TCP_MAX_CONNECTIONS_PER_RULE
+}
+fn default_forward_tcp_idle_timeout_secs() -> u64 {
+    DEFAULT_FORWARD_TCP_IDLE_TIMEOUT_SECS
+}
+fn default_forward_tcp_max_lifetime_secs() -> u64 {
+    0
 }
 fn default_restart_timeout_secs() -> u64 {
     60
@@ -328,6 +380,9 @@ fn default_upgrade_restart_command() -> String {
 }
 fn default_upgrade_watchdog_secs() -> u64 {
     120
+}
+fn default_upgrade_confirm_stable_secs() -> u64 {
+    crate::upgrade::DEFAULT_UPGRADE_CONFIRM_STABLE_SECS
 }
 fn default_upgrade_systemd_run() -> String {
     "systemd-run".into()
@@ -463,6 +518,11 @@ mod tests {
             traffic_ack_timeout_ms: default_traffic_ack_timeout_ms(),
             ws_ping_interval_ms: default_ws_ping_interval_ms(),
             ws_idle_timeout_ms: default_ws_idle_timeout_ms(),
+            ws_connect_timeout_ms: default_ws_connect_timeout_ms(),
+            forward_tcp_max_connections: default_forward_tcp_max_connections(),
+            forward_tcp_max_connections_per_rule: default_forward_tcp_max_connections_per_rule(),
+            forward_tcp_idle_timeout_secs: default_forward_tcp_idle_timeout_secs(),
+            forward_tcp_max_lifetime_secs: default_forward_tcp_max_lifetime_secs(),
             forward_bind: default_forward_bind(),
             realm_bin: default_realm_bin(),
             realm_log_level: default_realm_log_level(),
@@ -477,6 +537,7 @@ mod tests {
             upgrade_state_dir: default_upgrade_state_dir(),
             upgrade_restart_command: default_upgrade_restart_command(),
             upgrade_watchdog_secs: default_upgrade_watchdog_secs(),
+            upgrade_confirm_stable_secs: default_upgrade_confirm_stable_secs(),
             upgrade_systemd_run: default_upgrade_systemd_run(),
             unit_path: default_unit_path(),
         }
@@ -642,6 +703,7 @@ mod tests {
             toml::from_str("master_url = \"http://127.0.0.1:8787\"\ntoken = \"t\"\n").unwrap();
         assert_eq!(parsed.ws_ping_interval_ms, 30_000);
         assert_eq!(parsed.ws_idle_timeout_ms, 90_000);
+        assert_eq!(parsed.ws_connect_timeout_ms, 12_000);
 
         let parsed: Config = toml::from_str(
             "master_url = \"http://127.0.0.1:8787\"\ntoken = \"t\"\n\
@@ -660,6 +722,74 @@ mod tests {
         .unwrap();
         assert_eq!(parsed.ws_ping_interval_ms, 20);
         assert_eq!(parsed.ws_idle_timeout_ms, 100);
+    }
+
+    #[test]
+    fn websocket_connect_timeout_defaults_and_can_be_overridden() {
+        let parsed: Config =
+            toml::from_str("master_url = \"http://127.0.0.1:8787\"\ntoken = \"t\"\n").unwrap();
+        assert_eq!(
+            crate::ws_connect_timeout(&parsed),
+            std::time::Duration::from_millis(12_000)
+        );
+        let parsed: Config = toml::from_str(
+            "master_url = \"http://127.0.0.1:8787\"\ntoken = \"t\"\n\
+             ws_connect_timeout_ms = 0\n",
+        )
+        .unwrap();
+        assert_eq!(
+            crate::ws_connect_timeout(&parsed),
+            std::time::Duration::from_millis(12_000),
+            "0 必须按默认 12s 处理"
+        );
+        let parsed: Config = toml::from_str(
+            "master_url = \"http://127.0.0.1:8787\"\ntoken = \"t\"\n\
+             ws_connect_timeout_ms = 250\n",
+        )
+        .unwrap();
+        assert_eq!(
+            crate::ws_connect_timeout(&parsed),
+            std::time::Duration::from_millis(250)
+        );
+    }
+
+    #[test]
+    fn forward_tcp_limit_defaults_and_can_be_overridden() {
+        let parsed: Config =
+            toml::from_str("master_url = \"http://127.0.0.1:8787\"\ntoken = \"t\"\n").unwrap();
+        assert_eq!(parsed.forward_tcp_max_connections, 8192);
+        assert_eq!(parsed.forward_tcp_max_connections_per_rule, 2048);
+        assert_eq!(parsed.forward_tcp_idle_timeout_secs, 600);
+        assert_eq!(parsed.forward_tcp_max_lifetime_secs, 0);
+        assert_eq!(
+            crate::tcp_forward_limits(&parsed).max_connections,
+            8192,
+            "0 / 旧配置必须回落到默认限额"
+        );
+        let parsed: Config = toml::from_str(
+            "master_url = \"http://127.0.0.1:8787\"\ntoken = \"t\"\n\
+             forward_tcp_max_connections = 3\n\
+             forward_tcp_max_connections_per_rule = 2\n\
+             forward_tcp_idle_timeout_secs = 7\n\
+             forward_tcp_max_lifetime_secs = 9\n",
+        )
+        .unwrap();
+        let limits = crate::tcp_forward_limits(&parsed);
+        assert_eq!(limits.max_connections, 3);
+        assert_eq!(limits.max_connections_per_rule, 2);
+        assert_eq!(limits.idle_timeout, std::time::Duration::from_secs(7));
+        assert_eq!(limits.max_lifetime, Some(std::time::Duration::from_secs(9)));
+        let zero: Config = toml::from_str(
+            "master_url = \"http://127.0.0.1:8787\"\ntoken = \"t\"\n\
+             forward_tcp_max_connections = 0\n\
+             forward_tcp_max_connections_per_rule = 0\n\
+             forward_tcp_idle_timeout_secs = 0\n",
+        )
+        .unwrap();
+        let limits = crate::tcp_forward_limits(&zero);
+        assert_eq!(limits.max_connections, 8192);
+        assert_eq!(limits.max_connections_per_rule, 2048);
+        assert_eq!(limits.idle_timeout, std::time::Duration::from_secs(600));
     }
 
     /// 重启/健康检查必须有有限预算：默认单次 2s × 5 次，而不是旧的总共 1.2s；
@@ -711,6 +841,7 @@ mod tests {
             "systemctl restart pierwave-agent"
         );
         assert_eq!(parsed.upgrade_watchdog_secs, 120);
+        assert_eq!(parsed.upgrade_confirm_stable_secs, 60);
         assert_eq!(parsed.upgrade_systemd_run, "systemd-run");
     }
 
@@ -721,12 +852,14 @@ mod tests {
              upgrade_state_dir = \"/tmp/pierwave-state\"\n\
              upgrade_restart_command = \"true\"\n\
              upgrade_watchdog_secs = 0\n\
+             upgrade_confirm_stable_secs = 45\n\
              upgrade_systemd_run = \"\"\n",
         )
         .unwrap();
         assert_eq!(parsed.upgrade_state_dir, "/tmp/pierwave-state");
         assert_eq!(parsed.upgrade_restart_command, "true");
         assert_eq!(parsed.upgrade_watchdog_secs, 0);
+        assert_eq!(parsed.upgrade_confirm_stable_secs, 45);
         assert!(parsed.upgrade_systemd_run.is_empty());
     }
 

@@ -65,11 +65,27 @@ pub struct AppliedConfig {
     pub restart_pending: bool,
 }
 
-/// 一个受管文件的内容哈希。只存哈希与路径，不存内容（证书/私钥不重复落盘）。
+/// 一个受管文件的内容哈希与期望权限。只存哈希、路径与 mode，不存内容
+/// （证书/私钥不重复落盘）。
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AppliedFile {
     pub path: String,
     pub sha256: String,
+    /// 期望权限位（已把 `ManagedFile.mode == 0` 归一成 0600）。
+    ///
+    /// `0` = 旧版本写的缓存没有该字段：加载兼容，但无法据此校验权限漂移；
+    /// 下一次成功 apply 会写回真实 mode。
+    #[serde(default)]
+    pub mode: u32,
+}
+
+/// 受管文件的生效 mode：旧主控 `mode == 0` 按最保守的 0600 处理。
+pub fn managed_file_mode(mode: u32) -> u32 {
+    if mode == 0 {
+        0o600
+    } else {
+        mode
+    }
 }
 
 /// Agent **曾经受管写入**过的文件清单。
@@ -141,6 +157,7 @@ impl AppliedConfig {
                 .map(|file| AppliedFile {
                     path: file.path.clone(),
                     sha256: sha256_hex(file.content.as_bytes()),
+                    mode: managed_file_mode(file.mode),
                 })
                 .collect(),
             // 身份由 LocalState 写盘前补齐；这里保持纯函数语义。
@@ -152,16 +169,37 @@ impl AppliedConfig {
 
     /// 缓存是否仍然描述磁盘上的真实状态。
     ///
-    /// 只校验内容哈希，不校验权限：权限由 `harden_existing_secret_files` 在
-    /// 启动时统一收紧；被手工改过的配置文件必须让「不重启」的判断失效，
-    /// 否则下一次期望态会被误判成「已经应用」而永远修不回来。
+    /// 校验 xray 配置内容、受管文件内容与受管文件权限。权限被 chmod 放宽
+    /// （例如私钥 0600 → 0644）时缓存不再完整，下一次期望态会重新落盘并从
+    /// 文件 mode 修复。旧缓存（`mode == 0`）只校验内容，保持升级兼容。
+    /// 被手工改过的配置文件必须让「不重启」的判断失效，否则下一次期望态会
+    /// 被误判成「已经应用」而永远修不回来。
     pub fn is_intact(&self, xray_config: &Path) -> bool {
         if file_sha256(xray_config).as_deref() != Some(self.config_sha256.as_str()) {
             return false;
         }
-        self.files
-            .iter()
-            .all(|file| file_sha256(Path::new(&file.path)).as_deref() == Some(file.sha256.as_str()))
+        self.files.iter().all(|file| {
+            let path = Path::new(&file.path);
+            file_sha256(path).as_deref() == Some(file.sha256.as_str())
+                && (file.mode == 0 || file_mode(path) == Some(file.mode))
+        })
+    }
+}
+
+/// 文件权限位（只取低 12 位）；非 Unix 或读取失败返回 `None`。
+pub fn file_mode(path: &Path) -> Option<u32> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::symlink_metadata(path)
+            .ok()
+            .filter(|metadata| !metadata.file_type().is_symlink())
+            .map(|metadata| metadata.permissions().mode() & 0o7777)
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = path;
+        None
     }
 }
 
@@ -533,6 +571,12 @@ mod tests {
         let cert = dir.join("cert.pem");
         std::fs::write(&xray, "{\"x\":1}").unwrap();
         std::fs::write(&cert, "CERT").unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            // 受管文件权限也是完整性的一部分：夹具按期望的 0600 创建。
+            std::fs::set_permissions(&cert, std::fs::Permissions::from_mode(0o600)).unwrap();
+        }
 
         let state = DesiredState {
             version: 7,
@@ -761,5 +805,56 @@ mod tests {
         assert_ne!(rebuilt_again, rebuilt);
         assert_eq!(backups().len(), 2);
         assert_eq!(load_or_create_instance_id(&dir).unwrap(), rebuilt_again);
+    }
+
+    /// 第 4 轮 P1：旧版 `xray-applied.json` / `managed-files.json` 没有 `mode`
+    /// 字段，仍必须能反序列化加载；此时跳过权限校验（按内容哈希判断），
+    /// 新缓存写入的 mode 则必须参与完整性判断。
+    #[test]
+    fn legacy_applied_cache_without_mode_loads_and_checks_mode_when_present() {
+        let dir = temp_dir();
+        let xray = dir.join("config.json");
+        let key = dir.join("server.key");
+        std::fs::write(&xray, "{}").unwrap();
+        std::fs::write(&key, "KEY").unwrap();
+        let applied = AppliedConfig {
+            version: 3,
+            config_sha256: sha256_hex(b"{}"),
+            fingerprint: "fp".into(),
+            files: vec![AppliedFile {
+                path: key.display().to_string(),
+                sha256: sha256_hex(b"KEY"),
+                mode: 0o600,
+            }],
+            server_id: "srv-a".into(),
+            token_fingerprint: "tok".into(),
+            restart_pending: false,
+        };
+        // 序列化后删掉 mode 字段，模拟旧版本写的缓存。
+        let json = serde_json::to_string(&applied).unwrap();
+        let legacy_json = json.replace(",\"mode\":384", "");
+        assert_ne!(legacy_json, json, "必须确实删掉了 mode 字段");
+        let legacy: AppliedConfig = serde_json::from_str(&legacy_json).unwrap();
+        assert_eq!(legacy.files[0].mode, 0, "缺省 mode 必须是 0（未知）");
+        assert!(
+            legacy.is_intact(&xray),
+            "旧缓存只按内容哈希判断，必须能加载"
+        );
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let set = |mode: u32| {
+                std::fs::set_permissions(&key, std::fs::Permissions::from_mode(mode)).unwrap();
+            };
+            set(0o600);
+            assert!(applied.is_intact(&xray), "新缓存 mode 一致时必须判完整");
+            set(0o644);
+            assert!(
+                !applied.is_intact(&xray),
+                "受管文件权限漂移必须让新缓存判不完整"
+            );
+            assert_eq!(file_mode(&key), Some(0o644));
+        }
     }
 }

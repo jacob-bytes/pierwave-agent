@@ -34,6 +34,9 @@ Type=simple
 ExecStart=/usr/local/bin/pierwave-agent -c /etc/pierwave-agent/config.toml
 Restart=always
 RestartSec=5
+# native TCP 转发 / 隧道 / UDP 需要较多 fd（默认全局连接上限 8192）；
+# 65535 给监听、UDP 会话与进程自身留出余量。
+LimitNOFILE=65535
 
 [Install]
 WantedBy=multi-user.target
@@ -43,7 +46,8 @@ WantedBy=multi-user.target
 ///
 /// 第一条是 0.19.x 之前的安装脚本默认值（没有顶部三行注释）；带注释的当前
 /// 模板会和 `CURRENT_UNIT_TEMPLATE` 完全相等，走 `UpToDate`。
-pub const LEGACY_UNIT_TEMPLATES: &[&str] = &[r#"[Unit]
+pub const LEGACY_UNIT_TEMPLATES: &[&str] = &[
+    r#"[Unit]
 Description=pierwave Agent
 After=network-online.target
 Wants=network-online.target
@@ -56,7 +60,25 @@ RestartSec=5
 
 [Install]
 WantedBy=multi-user.target
-"#];
+"#,
+    r#"# Xray is external: install Xray-core and keep a service named xray running
+# (Agent defaults: xray run -test -config / systemctl restart xray).
+# geoip.dat / geosite.dat are not required (explicit CIDR rules are generated).
+[Unit]
+Description=pierwave Agent
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+ExecStart=/usr/local/bin/pierwave-agent -c /etc/pierwave-agent/config.toml
+Restart=always
+RestartSec=5
+
+[Install]
+WantedBy=multi-user.target
+"#,
+];
 
 /// 当前版本相对安装脚本基础配置新增的字段；升级时只补缺，不改已有值。
 ///
@@ -427,6 +449,41 @@ mod tests {
             classify_unit(&LEGACY_UNIT_TEMPLATES[0].replace('\n', "\r\n")),
             UnitMigration::Refreshed
         );
+    }
+
+    /// 新模板必须带 LimitNOFILE，且之前不带该字段的默认模板（含顶部注释版本）
+    /// 要被识别为可自动刷新，旧节点升级后无需手工编辑 unit。
+    #[test]
+    fn unit_template_sets_nofile_and_previous_default_is_refreshed() {
+        assert!(
+            CURRENT_UNIT_TEMPLATE.contains("LimitNOFILE=65535"),
+            "新默认 unit 必须提高 fd 上限"
+        );
+        assert!(
+            CURRENT_UNIT_TEMPLATE.contains("[Service]")
+                && CURRENT_UNIT_TEMPLATE.find("LimitNOFILE=65535").unwrap()
+                    > CURRENT_UNIT_TEMPLATE.find("[Service]").unwrap(),
+            "LimitNOFILE 必须位于 [Service] 段内"
+        );
+        assert!(
+            LEGACY_UNIT_TEMPLATES
+                .iter()
+                .all(|legacy| !legacy.contains("LimitNOFILE")),
+            "旧模板列表必须只包含没有 LimitNOFILE 的历史默认值（否则无法触发刷新）"
+        );
+        assert!(
+            LEGACY_UNIT_TEMPLATES
+                .iter()
+                .any(|legacy| legacy.contains("# Xray is external")),
+            "上一版带注释的默认模板也要列入迁移列表"
+        );
+        for legacy in LEGACY_UNIT_TEMPLATES {
+            assert_eq!(
+                classify_unit(legacy),
+                UnitMigration::Refreshed,
+                "已有旧默认模板必须被刷新"
+            );
+        }
     }
 
     #[test]

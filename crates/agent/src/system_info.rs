@@ -6,7 +6,7 @@
 //!
 //! 所有解析函数都是纯函数，单测直接喂字符串，不依赖真实系统。
 
-use std::process::Command;
+use std::time::Duration;
 
 /// 一台机器的静态系统信息；任何一项读不到都是 `None`，绝不用空串占位。
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -114,10 +114,11 @@ pub fn virt_from_product_name(raw: &str) -> Option<String> {
 /// 真正执行 `systemd-detect-virt --vm`。命令不存在 / 失败 / 输出不可解析都返回
 /// `None`；`none` 也返回 `None`，让调用方决定是否继续看 DMI。
 fn detect_virt_from_command() -> Option<String> {
-    let output = Command::new("systemd-detect-virt")
-        .arg("--vm")
-        .output()
-        .ok()?;
+    // 启动阶段也不能被卡住的 systemd-detect-virt 挂住：统一走有界执行（带超时
+    // 与进程组终止）。命令失败 / 超时都回退到 DMI 推断。
+    let output =
+        crate::run_program_bounded("systemd-detect-virt --vm", None, Duration::from_secs(2))
+            .ok()?;
     let stdout = String::from_utf8_lossy(&output.stdout);
     parse_detect_virt(&stdout)
 }

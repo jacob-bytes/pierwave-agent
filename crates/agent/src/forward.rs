@@ -20,7 +20,7 @@ use std::collections::{HashMap, HashSet};
 use std::io;
 use std::net::SocketAddr;
 use std::pin::Pin;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::task::{Context, Poll};
 use std::time::{Duration, Instant};
@@ -53,6 +53,37 @@ const DEFAULT_BIND_HOST: &str = "0.0.0.0";
 const TARGET_PROBE_INTERVAL: Duration = Duration::from_secs(30);
 /// 单次目标探测预算；目标黑洞时不能拖住下一轮心跳。
 const TARGET_PROBE_TIMEOUT: Duration = Duration::from_secs(2);
+
+/// native TCP 转发的连接限额与空闲 / 生命周期预算。
+///
+/// 全局与单规则上限都在 accept 处检查：第 N+1 条连接直接关闭，不 spawn task。
+/// 配额由连接任务的 RAII 守卫在结束时归还（正常断开、出错、规则重建 abort
+/// 都会归还），不会泄漏。限额为 0 表示不限制（配置入口会把 0 归一成默认值）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct TcpForwardLimits {
+    /// 所有 native 规则合计的活跃 TCP 连接上限。
+    pub max_connections: usize,
+    /// 单条规则的活跃 TCP 连接上限。
+    pub max_connections_per_rule: usize,
+    /// 两个方向都没有转发出任何字节的判定时间。
+    pub idle_timeout: Duration,
+    /// 连接最长存活时间；`None` = 不限制。
+    pub max_lifetime: Option<Duration>,
+}
+
+impl Default for TcpForwardLimits {
+    fn default() -> Self {
+        Self {
+            max_connections: crate::config::DEFAULT_FORWARD_TCP_MAX_CONNECTIONS,
+            max_connections_per_rule: crate::config::DEFAULT_FORWARD_TCP_MAX_CONNECTIONS_PER_RULE,
+            idle_timeout: Duration::from_secs(crate::config::DEFAULT_FORWARD_TCP_IDLE_TIMEOUT_SECS),
+            max_lifetime: None,
+        }
+    }
+}
+
+/// accept 被限额拒绝时的日志最小间隔：超限洪泛时不能每条连接都打一条 warn。
+const LIMIT_REJECT_LOG_INTERVAL: Duration = Duration::from_secs(5);
 
 /// 心跳可无锁读取的监听状态快照。
 ///
@@ -386,21 +417,30 @@ struct ForwardRuntime {
     /// 一直活到自然断开）。连接自然结束或被 abort 时由 [`ConnectionLease`]
     /// 自行移除，登记表大小只跟「当前活跃连接数」有关。
     connections: ConnectionRegistry,
+    /// 这条规则的连接限额（accept 时检查）。
+    tcp_limits: TcpForwardLimits,
 }
 
 /// 一条规则当前活跃的 native TCP 连接任务登记表。
 ///
 /// 必须用 `JoinHandle` 而不是只存 id：`close` 里 abort 之后要 await 任务
 /// 真正退出，才能保证两端 socket 已经 drop、端口可以立即重绑。
-#[derive(Clone, Default)]
+#[derive(Clone)]
 struct ConnectionRegistry {
     inner: Arc<Mutex<ConnectionRegistryState>>,
+    /// 所有 native 规则共享的活跃连接计数；`try_spawn` 里原子预占，守卫 Drop 归还。
+    global_active: Arc<AtomicUsize>,
+    limits: TcpForwardLimits,
+    rule_id: String,
 }
 
 #[derive(Default)]
 struct ConnectionRegistryState {
     next_id: u64,
     tasks: HashMap<u64, JoinHandle<()>>,
+    /// 被限额拒绝的连接累计数（诊断用）。
+    rejected: u64,
+    last_reject_warn: Option<Instant>,
 }
 
 /// 连接任务的 RAII 登记守卫：任务正常结束、出错或被 abort（future 被 drop）
@@ -418,22 +458,88 @@ impl Drop for ConnectionLease {
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
         let removed = state.tasks.remove(&self.id);
+        // 配额与登记表在同一把锁下归还：先减全局计数再放锁，避免并发 accept
+        // 看到「名额已释放但任务还在表里」的中间态（反向不会造成泄漏）。
+        self.registry.global_active.fetch_sub(1, Ordering::AcqRel);
         // 在锁外 drop JoinHandle：从任务自身内部丢掉自己的句柄只是 detach。
         drop(removed);
     }
 }
 
 impl ConnectionRegistry {
+    fn new(global_active: Arc<AtomicUsize>, limits: TcpForwardLimits, rule_id: String) -> Self {
+        Self {
+            inner: Arc::new(Mutex::new(ConnectionRegistryState::default())),
+            global_active,
+            limits,
+            rule_id,
+        }
+    }
+
     /// 为一条刚 accept 的客户端连接 spawn task 并登记。
     ///
     /// spawn 与插入句柄必须在同一把锁里完成：否则任务可能在登记前就结束，
     /// 清理时删不到条目，留下永远不回收的句柄（或者误删之后复用的 id）。
     /// 这里不跨 await 持锁，任务即使抢先结束也只会短暂等锁。
-    fn spawn(&self, runtime: ForwardRuntime, client: TcpStream, peer: SocketAddr) {
+    ///
+    /// 先检查单规则与全局限额：超限返回 `false`，调用方立即关闭客户端连接。
+    /// 检查、全局名额预占与任务登记都在同一把锁里完成，不会出现并发 accept
+    /// 同时通过检查再超卖的情况。
+    fn try_spawn(&self, runtime: ForwardRuntime, client: TcpStream, peer: SocketAddr) -> bool {
         let mut state = self
             .inner
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let per_rule = self.limits.max_connections_per_rule;
+        let global = self.limits.max_connections;
+        let reason = if per_rule > 0 && state.tasks.len() >= per_rule {
+            Some(("per_rule", state.tasks.len(), per_rule))
+        } else if global > 0 {
+            let mut current = self.global_active.load(Ordering::Acquire);
+            let mut reserved = false;
+            while current < global {
+                match self.global_active.compare_exchange_weak(
+                    current,
+                    current + 1,
+                    Ordering::AcqRel,
+                    Ordering::Acquire,
+                ) {
+                    Ok(_) => {
+                        reserved = true;
+                        break;
+                    }
+                    Err(actual) => current = actual,
+                }
+            }
+            if reserved {
+                None
+            } else {
+                Some(("global", current, global))
+            }
+        } else {
+            // 无限额时也要计数，保证守卫 Drop 的减一始终有对应预占。
+            self.global_active.fetch_add(1, Ordering::AcqRel);
+            None
+        };
+        if let Some((scope, active, limit)) = reason {
+            state.rejected = state.rejected.saturating_add(1);
+            let should_warn = state
+                .last_reject_warn
+                .is_none_or(|at| at.elapsed() >= LIMIT_REJECT_LOG_INTERVAL);
+            if should_warn {
+                state.last_reject_warn = Some(Instant::now());
+                tracing::warn!(
+                    id = %self.rule_id,
+                    scope,
+                    active,
+                    limit,
+                    rejected = state.rejected,
+                    peer = %peer,
+                    "native TCP 转发连接数达到上限，拒绝新连接 / native TCP forward connection limit reached; rejecting new connection"
+                );
+            }
+            return false;
+        }
         let id = state.next_id;
         state.next_id = state.next_id.wrapping_add(1);
         let lease_registry = self.clone();
@@ -445,6 +551,7 @@ impl ConnectionRegistry {
             handle_connection(runtime, client, peer).await;
         });
         state.tasks.insert(id, task);
+        true
     }
 
     /// 中止并等完所有当前连接任务：socket 随 task future drop 关闭。
@@ -561,6 +668,9 @@ pub struct ForwardSupervisor {
     /// 最近一次期望列表的顺序，保证心跳里的状态顺序稳定。
     order: Vec<String>,
     status: ForwardStatusHandle,
+    /// native TCP 连接限额 / 全局限额共享计数（所有规则共用同一个原子量）。
+    tcp_limits: TcpForwardLimits,
+    tcp_global_active: Arc<AtomicUsize>,
 }
 
 impl ForwardSupervisor {
@@ -580,7 +690,15 @@ impl ForwardSupervisor {
             last_desired: Vec::new(),
             order: Vec::new(),
             status: ForwardStatusHandle::default(),
+            tcp_limits: TcpForwardLimits::default(),
+            tcp_global_active: Arc::new(AtomicUsize::new(0)),
         }
+    }
+
+    /// 覆盖 native TCP 连接限额（默认值见 [`TcpForwardLimits`]）。
+    pub fn with_tcp_limits(mut self, limits: TcpForwardLimits) -> Self {
+        self.tcp_limits = limits;
+        self
     }
 
     /// 测试辅助：让某条失败规则的退避立即到期。
@@ -1043,7 +1161,12 @@ impl ForwardSupervisor {
                 probe_requests: probe_tx,
                 connect_failures: failures,
                 traffic,
-                connections: ConnectionRegistry::default(),
+                connections: ConnectionRegistry::new(
+                    self.tcp_global_active.clone(),
+                    self.tcp_limits,
+                    spec.id.clone(),
+                ),
+                tcp_limits: self.tcp_limits,
             };
             // 仅 UDP 模式没有 accept 循环：TCP 那一半根本不存在。
             let (task, shutdown) = match listener {
@@ -1308,7 +1431,14 @@ async fn accept_loop(
                         let runtime = runtime.clone();
                         // 每条连接独立 task：单条失败/卡住不影响 accept 循环。
                         // 任务登记在规则自己的连接表里，规则删除/重建时统一 abort。
-                        runtime.connections.spawn(runtime.clone(), client, peer);
+                        // 超限由 `try_spawn` 在 accept 处直接拒绝并关闭客户端，不 spawn。
+                        if !runtime
+                            .connections
+                            .try_spawn(runtime.clone(), client, peer)
+                        {
+                            // `client` 已在 try_spawn 内被 drop（快速关闭）；
+                            // 不在这里 sleep，避免限额洪泛拖慢 accept 循环。
+                        }
                     }
                     Err(error) => {
                         // accept 失败（EMFILE 等）不能退出监听，否则整条规则假死。
@@ -1369,12 +1499,13 @@ async fn handle_connection(runtime: ForwardRuntime, client: TcpStream, peer: Soc
     // 断开 / RST / 超时也会留下已转发字节；这里只记录这条连接的增量用于日志。
     let inbound_before = runtime.traffic.inbound.load(Ordering::Relaxed);
     let outbound_before = runtime.traffic.outbound.load(Ordering::Relaxed);
-    match proxy(
+    match proxy_with_limits(
         client,
         target.connect_host(),
         target.port,
         runtime.proxy_protocol,
         &runtime.traffic,
+        runtime.tcp_limits,
     )
     .await
     {
@@ -1478,6 +1609,8 @@ async fn write_proxy_header(
 struct CountingWriter<W> {
     inner: W,
     counter: Arc<AtomicU64>,
+    /// 这条连接自己的活动计数（空闲超时判定用，与规则级累计流量分开）。
+    activity: Arc<AtomicU64>,
 }
 
 impl<W: AsyncWrite + Unpin> AsyncWrite for CountingWriter<W> {
@@ -1491,6 +1624,7 @@ impl<W: AsyncWrite + Unpin> AsyncWrite for CountingWriter<W> {
             Poll::Ready(Ok(size)) => {
                 if size > 0 {
                     this.counter.fetch_add(size as u64, Ordering::Relaxed);
+                    this.activity.fetch_add(size as u64, Ordering::Relaxed);
                 }
                 Poll::Ready(Ok(size))
             }
@@ -1515,12 +1649,37 @@ impl<W: AsyncWrite + Unpin> AsyncWrite for CountingWriter<W> {
 /// 任一方向结束/出错都由 `copy_bidirectional` 收尾；两个方向各自包一层
 /// [`CountingWriter`]，每成功写出一块就原子累加，成功、客户端断开、RST、
 /// 超时中断都只计已经写出的字节（不重复）。
+#[cfg(test)]
 async fn proxy(
     client: TcpStream,
     target_host: &str,
     target_port: i64,
     proxy_protocol: bool,
     traffic: &TrafficCounters,
+) -> io::Result<()> {
+    proxy_with_limits(
+        client,
+        target_host,
+        target_port,
+        proxy_protocol,
+        traffic,
+        TcpForwardLimits::default(),
+    )
+    .await
+}
+
+/// 带空闲 / 生命周期上限的 [`proxy`]。
+///
+/// 空闲按**这条连接自己**转发的字节数判定（不是规则级累计值，避免别的连接
+/// 的流量让本连接永不超时）。任一方向都没有写出字节超过 `idle_timeout`
+/// 即关闭两端；`max_lifetime` 非空时即使持续有流量也会在到点后关闭。
+async fn proxy_with_limits(
+    client: TcpStream,
+    target_host: &str,
+    target_port: i64,
+    proxy_protocol: bool,
+    traffic: &TrafficCounters,
+    limits: TcpForwardLimits,
 ) -> io::Result<()> {
     let port = u16::try_from(target_port).map_err(|_| {
         io::Error::new(
@@ -1559,11 +1718,13 @@ async fn proxy(
     // 的字节记到 outbound。`copy_bidirectional` 仍然负责半关闭（FIN）语义。
     let (client_read, client_write) = client.into_split();
     let (upstream_read, upstream_write) = upstream.into_split();
+    let activity = Arc::new(AtomicU64::new(0));
     let mut client_io = tokio::io::join(
         client_read,
         CountingWriter {
             inner: client_write,
             counter: Arc::clone(&traffic.outbound),
+            activity: Arc::clone(&activity),
         },
     );
     let mut upstream_io = tokio::io::join(
@@ -1571,10 +1732,55 @@ async fn proxy(
         CountingWriter {
             inner: upstream_write,
             counter: Arc::clone(&traffic.inbound),
+            activity: Arc::clone(&activity),
         },
     );
-    copy_bidirectional(&mut client_io, &mut upstream_io).await?;
-    Ok(())
+    let copy = copy_bidirectional(&mut client_io, &mut upstream_io);
+    tokio::pin!(copy);
+    // 空闲判定粒度：空闲预算的 1/4，夹在 10ms–5s；测试可把 idle_timeout 调到
+    // 很小来验证快速关闭。
+    let check_every = (limits.idle_timeout / 4)
+        .max(Duration::from_millis(10))
+        .min(Duration::from_secs(5));
+    let mut ticker = tokio::time::interval(check_every);
+    ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    // 第一个 tick 立即就绪；先消费掉，让第一次判定在一个周期之后。
+    ticker.tick().await;
+    let lifetime_deadline = limits
+        .max_lifetime
+        .map(|limit| tokio::time::Instant::now() + limit);
+    let mut last_activity = Instant::now();
+    let mut last_total = activity.load(Ordering::Relaxed);
+    loop {
+        tokio::select! {
+            result = &mut copy => return result.map(|_| ()),
+            _ = ticker.tick() => {
+                let total = activity.load(Ordering::Relaxed);
+                if total != last_total {
+                    last_total = total;
+                    last_activity = Instant::now();
+                } else if limits.idle_timeout > Duration::ZERO
+                    && last_activity.elapsed() >= limits.idle_timeout
+                {
+                    tracing::debug!(
+                        "native TCP 转发连接空闲超时，关闭连接 / native TCP forward connection idle timeout; closing"
+                    );
+                    return Ok(());
+                }
+            }
+            _ = async {
+                match lifetime_deadline {
+                    Some(deadline) => tokio::time::sleep_until(deadline).await,
+                    None => std::future::pending::<()>().await,
+                }
+            } => {
+                tracing::debug!(
+                    "native TCP 转发连接达到生命周期上限，关闭连接 / native TCP forward connection lifetime cap reached; closing"
+                );
+                return Ok(());
+            }
+        }
+    }
 }
 
 #[cfg(test)]
@@ -4568,5 +4774,175 @@ mod tests {
 
         drop(client_end);
         let _ = tokio::time::timeout(Duration::from_secs(3), proxy_task).await;
+    }
+
+    /// 等某条规则的活跃连接数达到期望值（最多等 2 秒）。
+    async fn wait_for_active_connections(
+        supervisor: &ForwardSupervisor,
+        id: &str,
+        expected: usize,
+    ) {
+        let deadline = Instant::now() + Duration::from_secs(2);
+        loop {
+            let active = supervisor
+                .active_connections(id)
+                .map(|slots| slots.iter().sum::<usize>())
+                .unwrap_or(0);
+            if active == expected {
+                return;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "等待 {id} 活跃连接数达到 {expected} 超时（当前 {active}）"
+            );
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    }
+
+    /// 建立一条能通过回显验证的转发连接；返回 (client, 读 tag 后回显成功)。
+    async fn open_echo_connection(port: u16) -> TcpStream {
+        let mut client = TcpStream::connect(("127.0.0.1", port)).await.unwrap();
+        let mut tag = [0u8; 1];
+        timeout(Duration::from_secs(2), client.read_exact(&mut tag))
+            .await
+            .expect("读取 upstream tag 超时")
+            .expect("读取 upstream tag 失败");
+        assert_eq!(tag[0], b'L');
+        client.write_all(b"ping").await.unwrap();
+        let mut echoed = [0u8; 4];
+        timeout(Duration::from_secs(2), client.read_exact(&mut echoed))
+            .await
+            .expect("读取回显超时")
+            .expect("读取回显失败");
+        assert_eq!(&echoed, b"ping");
+        client
+    }
+
+    /// 第 4 轮 P1：native TCP 单规则并发上限——第 N+1 条连接被快速关闭，
+    /// 前 N 条仍正常转发；关闭一条后名额释放，新连接可以建立。
+    #[tokio::test]
+    async fn tcp_forward_enforces_per_rule_connection_limit_and_releases_slots() {
+        let target = spawn_tagged_echo(b'L').await;
+        let limits = TcpForwardLimits {
+            max_connections: 10,
+            max_connections_per_rule: 2,
+            idle_timeout: Duration::from_secs(30),
+            max_lifetime: None,
+        };
+        let mut supervisor = ForwardSupervisor::new("127.0.0.1").with_tcp_limits(limits);
+        supervisor.apply(&[rule("limit", 0, target)]).await;
+        let port = supervisor.bound_port("limit").unwrap();
+
+        let mut held = Vec::new();
+        for _ in 0..2 {
+            held.push(open_echo_connection(port).await);
+        }
+        wait_for_active_connections(&supervisor, "limit", 2).await;
+
+        // 第 3 条：必须被 accept 处直接关闭（读写很快返回 EOF / 错误），不能转发。
+        let mut rejected = TcpStream::connect(("127.0.0.1", port)).await.unwrap();
+        let mut buf = [0u8; 16];
+        let read = timeout(Duration::from_secs(2), rejected.read(&mut buf))
+            .await
+            .expect("超限连接必须被快速关闭，不能挂住");
+        assert!(
+            matches!(read, Ok(0) | Err(_)),
+            "第 N+1 条连接必须被拒绝，实际读到 {read:?}"
+        );
+
+        // 前 N 条仍能正常转发。
+        held[0].write_all(b"still-alive").await.unwrap();
+        let mut echoed = [0u8; 11];
+        timeout(Duration::from_secs(2), held[0].read_exact(&mut echoed))
+            .await
+            .expect("已有连接不能被限额误伤")
+            .unwrap();
+        assert_eq!(&echoed, b"still-alive");
+
+        // 关闭一条：名额释放后新连接可以建立。
+        drop(held.remove(0));
+        wait_for_active_connections(&supervisor, "limit", 1).await;
+        let (tag, echoed) = roundtrip(port, b"released").await;
+        assert_eq!(tag, b'L');
+        assert_eq!(echoed, b"released");
+    }
+
+    /// 第 4 轮 P1：native TCP 全局限额跨规则生效——两条规则合计达到全局上限后，
+    /// 另一条规则的新连接也被拒绝；任一连接关闭后全局名额归还。
+    #[tokio::test]
+    async fn tcp_forward_enforces_global_connection_limit_across_rules() {
+        let target = spawn_tagged_echo(b'L').await;
+        let limits = TcpForwardLimits {
+            max_connections: 2,
+            max_connections_per_rule: 2,
+            idle_timeout: Duration::from_secs(30),
+            max_lifetime: None,
+        };
+        let mut supervisor = ForwardSupervisor::new("127.0.0.1").with_tcp_limits(limits);
+        supervisor
+            .apply(&[rule("a", 0, target), rule("b", 0, target)])
+            .await;
+        let port_a = supervisor.bound_port("a").unwrap();
+        let port_b = supervisor.bound_port("b").unwrap();
+
+        let first = open_echo_connection(port_a).await;
+        let _second = open_echo_connection(port_a).await;
+        wait_for_active_connections(&supervisor, "a", 2).await;
+
+        // 规则 b 自身没到单规则上限，但全局名额已用完。
+        let mut rejected = TcpStream::connect(("127.0.0.1", port_b)).await.unwrap();
+        let mut buf = [0u8; 8];
+        let read = timeout(Duration::from_secs(2), rejected.read(&mut buf))
+            .await
+            .expect("全局超限连接必须被快速关闭");
+        assert!(
+            matches!(read, Ok(0) | Err(_)),
+            "全局超限时规则 b 的新连接必须被拒绝，实际 {read:?}"
+        );
+
+        drop(first);
+        wait_for_active_connections(&supervisor, "a", 1).await;
+        let (tag, echoed) = roundtrip(port_b, b"global").await;
+        assert_eq!(tag, b'L');
+        assert_eq!(echoed, b"global");
+    }
+
+    /// 第 4 轮 P1：native TCP 空闲超时——连接在预算内没有转发任何字节时被关闭，
+    /// 不再长期占用 fd / 连接名额。
+    #[tokio::test]
+    async fn tcp_forward_closes_idle_connections_after_idle_timeout() {
+        let target = spawn_tagged_echo(b'L').await;
+        let limits = TcpForwardLimits {
+            max_connections: 10,
+            max_connections_per_rule: 2,
+            idle_timeout: Duration::from_millis(150),
+            max_lifetime: None,
+        };
+        let mut supervisor = ForwardSupervisor::new("127.0.0.1").with_tcp_limits(limits);
+        supervisor.apply(&[rule("idle", 0, target)]).await;
+        let port = supervisor.bound_port("idle").unwrap();
+
+        let mut client = TcpStream::connect(("127.0.0.1", port)).await.unwrap();
+        // 先读 target 的 tag（算一次活动），之后保持完全静默。
+        let mut tag = [0u8; 1];
+        timeout(Duration::from_secs(2), client.read_exact(&mut tag))
+            .await
+            .expect("读取 tag 超时")
+            .unwrap();
+        let started = Instant::now();
+        let mut buf = [0u8; 4];
+        let read = timeout(Duration::from_secs(2), client.read(&mut buf))
+            .await
+            .expect("空闲连接必须在超时后被关闭");
+        assert!(
+            matches!(read, Ok(0) | Err(_)),
+            "空闲连接应被关闭，实际 {read:?}"
+        );
+        assert!(
+            started.elapsed() >= Duration::from_millis(60),
+            "不能刚建连就误杀：{:?}",
+            started.elapsed()
+        );
+        wait_for_active_connections(&supervisor, "idle", 0).await;
     }
 }

@@ -29,7 +29,6 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::io;
 use std::path::{Path, PathBuf};
-use std::process::Command;
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result};
@@ -46,6 +45,10 @@ const DEFAULT_RATE: &str = "100gbit";
 pub const SAFETY_TTL: Duration = Duration::from_secs(30);
 /// 认不出原始根队列时的回落类型（内核默认的主动队列管理）。
 const FALLBACK_QDISC: &str = "fq_codel";
+/// 单条 `tc` 命令的硬超时（超时整组终止）。安全阀每秒检查一次，不能被 tc 挂住。
+pub(crate) const TC_COMMAND_TIMEOUT: Duration = Duration::from_secs(5);
+/// `ip route show default` 探测网卡的硬超时。
+pub(crate) const INTERFACE_DETECT_TIMEOUT: Duration = Duration::from_secs(2);
 
 /// tc 的执行钩子；返回 stdout。测试注入假实现，生产走 [`run_tc`]。
 pub type Runner = Box<dyn Fn(&[String]) -> io::Result<String> + Send + Sync>;
@@ -275,10 +278,13 @@ struct RootQdisc {
 /// 默认路由所在网卡。先 IPv4 再 IPv6；两条命令都失败/解析不到时返回 `None`。
 pub fn detect_interface() -> Option<String> {
     for family in ["-4", "-6"] {
-        let output = Command::new("ip")
-            .args([family, "route", "show", "default"])
-            .output()
-            .ok()?;
+        // `ip` 可能因内核 / netlink 卡住；探测网卡必须有硬超时。
+        let output = crate::run_program_bounded(
+            &format!("ip {family} route show default"),
+            None,
+            INTERFACE_DETECT_TIMEOUT,
+        )
+        .ok()?;
         if !output.status.success() {
             continue;
         }
@@ -307,10 +313,22 @@ pub fn parse_default_route(raw: &str) -> Option<String> {
 }
 
 fn run_tc(args: &[String]) -> io::Result<String> {
+    run_tc_with_timeout(args, TC_COMMAND_TIMEOUT)
+}
+
+/// [`run_tc`] 的可注入超时版本（单测用短预算验证 fake `tc` 不会无限等待）。
+fn run_tc_with_timeout(args: &[String], timeout: Duration) -> io::Result<String> {
     let Some((program, rest)) = args.split_first() else {
         return Err(io::Error::new(io::ErrorKind::InvalidInput, "tc 命令为空"));
     };
-    let output = Command::new(program).args(rest).output()?;
+    // 统一带超时（并整组终止）：tc 卡住时不能把 apply / 安全阀 / SIGTERM 一起挂住。
+    let mut command = String::from(program.as_str());
+    for arg in rest {
+        command.push(' ');
+        command.push_str(arg);
+    }
+    let output = crate::run_program_bounded(&command, None, timeout)
+        .map_err(|error| io::Error::other(error.to_string()))?;
     if output.status.success() {
         return Ok(String::from_utf8_lossy(&output.stdout).into_owned());
     }
@@ -1608,5 +1626,36 @@ mod tests {
         // 同端口取更严格的档位。
         let plan = build_plan("eth0", &[node(443, 100_000), node(443, 10_000)]).unwrap();
         assert!(plan.commands[2].contains(&"10000kbit".to_string()));
+    }
+
+    /// 第 4 轮 P2：卡住的 tc 必须在预算内被终止并返回错误（错误里带超时），
+    /// 不能把 apply / 安全阀 / SIGTERM 挂住。用短预算驱动同一个执行 helper。
+    #[cfg(unix)]
+    #[test]
+    fn slow_tc_is_killed_within_the_configured_budget() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = std::env::temp_dir().join(format!("pierwave-tc-test-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let script = dir.join("hang-tc.sh");
+        std::fs::write(&script, "#!/bin/sh\nsleep 30\n").unwrap();
+        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let args = vec![
+            script.display().to_string(),
+            "qdisc".to_string(),
+            "show".to_string(),
+        ];
+        let started = Instant::now();
+        let error = run_tc_with_timeout(&args, Duration::from_millis(120)).unwrap_err();
+        assert!(
+            error.to_string().contains("超时"),
+            "错误必须说明命令超时：{error}"
+        );
+        assert!(
+            started.elapsed() < Duration::from_secs(2),
+            "120ms 预算的 tc 不能拖过 2 秒，实际 {:?}",
+            started.elapsed()
+        );
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

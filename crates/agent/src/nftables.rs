@@ -416,7 +416,9 @@ impl NftablesCleanup {
         let mut tables = vec![TABLE.to_string(), REALM_TABLE.to_string()];
         // generation 表名带规则集合哈希，只能从内核列出；list 失败时仍会
         // 尝试删两张固定表，不能因为列不出表就放弃收尾。
-        if let Some(output) = run_nft_stdout_sync(&self.bin, &["list", "tables"]) {
+        if let Some(output) =
+            run_nft_stdout_sync(&self.bin, &["list", "tables"], self.command_timeout)
+        {
             for line in output.lines() {
                 let Some(name) = line.trim().strip_prefix("table inet ") else {
                     continue;
@@ -429,11 +431,18 @@ impl NftablesCleanup {
             }
         }
         for table in tables {
-            let mut command = std::process::Command::new(&self.bin);
-            command
-                .args(["delete", "table", "inet", &table])
-                .stdin(Stdio::null());
-            let _ = spawn_with_retry(command).and_then(|child| child.wait_with_output());
+            // 删除也带超时与进程组终止：退出清理 / 撤销路径不能被卡死的 nft 挂住。
+            if let Err(error) = run_command_quiet_sync(
+                &self.bin,
+                &["delete", "table", "inet", &table],
+                self.command_timeout,
+            ) {
+                tracing::warn!(
+                    table = %table,
+                    %error,
+                    "删除 nftables 表失败（继续清理）/ failed to delete an nftables table; continuing cleanup"
+                );
+            }
         }
         let plan = conntrack_cleanup_plan(&active, &HashMap::new());
         for entry in plan {
@@ -1459,19 +1468,51 @@ fn spawn_with_retry(mut command: std::process::Command) -> io::Result<std::proce
 }
 
 /// 同步执行 nft 并取 stdout（只用于退出清理时列出 generation 表名）。
-fn run_nft_stdout_sync(bin: &Path, args: &[&str]) -> Option<String> {
+///
+/// 带硬超时：退出清理 / 撤销路径不能被卡死的 nft 挂住；超时杀掉子进程并返回
+/// `None`（调用方继续尝试删除固定表）。
+fn run_nft_stdout_sync(bin: &Path, args: &[&str], timeout: Duration) -> Option<String> {
+    use std::io::Read;
+
     let mut command = std::process::Command::new(bin);
     command
         .args(args)
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::null());
-    let child = spawn_with_retry(command).ok()?;
-    let output = child.wait_with_output().ok()?;
-    output
-        .status
-        .success()
-        .then(|| String::from_utf8_lossy(&output.stdout).into_owned())
+    let mut child = spawn_with_retry(command).ok()?;
+    let deadline = Instant::now() + timeout;
+    let status = loop {
+        match child.try_wait() {
+            Ok(Some(status)) => break status,
+            Ok(None) => {}
+            Err(error) => {
+                tracing::warn!(bin = %bin.display(), %error, "等待 nft 退出失败 / failed to wait for nft");
+                let _ = child.kill();
+                let _ = child.wait();
+                return None;
+            }
+        }
+        if Instant::now() >= deadline {
+            tracing::warn!(
+                bin = %bin.display(),
+                timeout_ms = timeout.as_millis() as u64,
+                "nft 列出表超时，已终止子进程 / nft list timed out; killed the child process"
+            );
+            let _ = child.kill();
+            let _ = child.wait();
+            return None;
+        }
+        std::thread::sleep(PROBE_POLL_INTERVAL);
+    };
+    if !status.success() {
+        return None;
+    }
+    let mut stdout = String::new();
+    if let Some(mut pipe) = child.stdout.take() {
+        let _ = pipe.read_to_string(&mut stdout);
+    }
+    Some(stdout)
 }
 
 /// 同步执行一次静默外部命令（退出清理用）：带超时，失败只返回可读原因，
@@ -3717,5 +3758,29 @@ exit 0"#,
             !script.contains("fib daddr type local tcp dport 8080"),
             "指定网卡后不能继续匹配所有本机地址：{script}"
         );
+    }
+
+    /// 第 4 轮 P2：退出清理 / 撤销路径上的同步 `nft list tables` 也必须有
+    /// 硬超时，卡死的 nft 必须在预算内被杀掉并返回 None（继续清理固定表）。
+    #[cfg(unix)]
+    #[test]
+    fn synchronous_nft_cleanup_listing_times_out_and_is_killed() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir =
+            std::env::temp_dir().join(format!("pierwave-nft-sync-test-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let script = dir.join("hang-nft.sh");
+        std::fs::write(&script, "#!/bin/sh\nsleep 30\n").unwrap();
+        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let started = Instant::now();
+        let output = run_nft_stdout_sync(&script, &["list", "tables"], Duration::from_millis(120));
+        assert!(output.is_none(), "超时的 nft 列表必须返回 None");
+        assert!(
+            started.elapsed() < Duration::from_secs(2),
+            "120ms 预算的同步 nft 清理不能拖过 2 秒，实际 {:?}",
+            started.elapsed()
+        );
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
