@@ -869,7 +869,7 @@ checksum = "9b4f627cb1b25917193a259e49bdad08f671f8d9708acfd5fe0a8c1455d87220"
 
 [[package]]
 name = "pierwave-agent"
-version = "0.21.0"
+version = "0.21.1"
 dependencies = [
  "anyhow",
  "base64",
@@ -901,8 +901,8 @@ dependencies = [
 
 [[package]]
 name = "pierwave-common"
-version = "0.18.9"
-source = "git+https://github.com/jacob-bytes/pierwave.git?tag=common-v0.2.1#329d460fe6d48852bf672b8a980a59d4b750f9d3"
+version = "0.21.2"
+source = "git+https://github.com/jacob-bytes/pierwave.git?tag=common-v0.2.2#e3ed649eda3ec5929288972f96f20ab8c9d78175"
 dependencies = [
  "anyhow",
  "base64",

@@ -61,8 +61,27 @@ jobs:
           mkdir -p dist
           cp "target/${{ matrix.target }}/release/pierwave-agent" \
              "dist/pierwave-agent-${{ matrix.target }}"
-          (cd dist && sha256sum ./* > "SHA256SUMS-${{ matrix.target }}")
+          # 旧 Agent（common-v0.2.1 及更早）不识别 `./` 前缀，清单必须写纯文件名，
+          # 否则面板升级会报「清单里没有 pierwave-agent-<target>」。
+          (cd dist && for f in pierwave-agent-*; do sha256sum "$f"; done > "SHA256SUMS-${{ matrix.target }}")
           ls -l dist
+
+      - name: Verify checksum manifest format
+        run: |
+          sums="dist/SHA256SUMS-${{ matrix.target }}"
+          expected="pierwave-agent-${{ matrix.target }}"
+          if grep -qE '[[:space:]]\./' "$sums"; then
+            echo "::error::Agent 清单必须使用纯文件名，不能带 ./ 前缀（旧 Agent 无法校验）：$sums"
+            cat "$sums"
+            exit 1
+          fi
+          if ! grep -qE "^[0-9a-f]{64}  ${expected}$" "$sums"; then
+            echo "::error::清单缺少纯文件名条目 $expected"
+            cat "$sums"
+            exit 1
+          fi
+          (cd dist && sha256sum -c "SHA256SUMS-${{ matrix.target }}")
+          cat "$sums"
 
       - name: Verify artifacts
         run: |

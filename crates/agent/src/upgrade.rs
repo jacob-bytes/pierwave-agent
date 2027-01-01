@@ -1997,6 +1997,38 @@ mod tests {
         assert!(!with_suffix(&live, NEW_SUFFIX).exists());
     }
 
+    /// 发布 workflow 用 `sha256sum ./*` 生成清单，条目带 `./` 前缀；必须能按产物名
+    /// 查到并完成整条升级（0.21.0 及更早发布因 common-v0.2.1 不归一化 `./` 而失败）。
+    #[tokio::test]
+    async fn successful_upgrade_accepts_dot_prefixed_release_manifest() {
+        let dir = TempDir::new();
+        let live = live_binary(&dir);
+        let state = dir.path().join("state");
+        let (secret, public) = keypair();
+        let asset = versioned_asset("0.6.0");
+        let (manifest, sig) = signed_manifest(&secret, &format!("./{ASSET}"), &asset);
+        assert!(
+            manifest.contains("./pierwave-agent-"),
+            "清单应保留发布流程的 ./ 前缀：{manifest}"
+        );
+        let target = plan("0.6.0");
+
+        let downloader = FakeDownloader::new()
+            .with(&target.sums_url, manifest)
+            .with(&target.sig_url, sig)
+            .with(&target.asset_url, asset.clone());
+        let ctx = context(&live, &state, "0.5.0", &public);
+        let outcome = run(&target, &ctx, &downloader).await.unwrap();
+
+        assert_eq!(
+            outcome,
+            UpgradeOutcome::Upgraded {
+                version: "0.6.0".into()
+            }
+        );
+        assert_eq!(read(&live), asset, "线上二进制应换成新版本");
+    }
+
     #[tokio::test]
     async fn successful_upgrade_replaces_binary_and_keeps_backup() {
         let dir = TempDir::new();
